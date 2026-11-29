@@ -95,6 +95,11 @@ struct Tang {
   std::vector<uint32_t> canvas = std::vector<uint32_t>(131072, 0);
   uint32_t cfg = 0;
   uint64_t link_ops = 0;
+  // M_SEL и слот (0.14): плагин ставит M_SEL, как только ядро заработало; сброс Evo его гасит. Ядро
+  // видео с M_SEL = 0 само уходит в слот 0 (личность 01, TS-Config: оверлеи выключены, LINK — его)
+  bool msel = false;
+  uint32_t personality = 5;
+  uint64_t slot0_on_writes = 0;             // включения оверлея, записанные уже ядру TS-Config
 
   void reset_stream(std::vector<Chunk> c, uint32_t base_frame)
   {
@@ -176,7 +181,8 @@ struct Tang {
     if (a >= W_AUDIO && a < W_AUDIO + 4096) return au_mem[(a - W_AUDIO) / 4];
     if (a >= 0xC0 && a < 0xE0) return ovl[(a - 0xC0) / 16][(a & 15) / 4];
     switch (a) {
-    case R_VERSION: return 0x0501012F;
+    case R_VERSION: return personality << 24 | 0x0001012F;
+    case R_STATUS: return msel ? ST_MSEL : 0;
     case 0x124: return mf_stat();
     case R_SLOTS: return slots;
     case R_ABORTS: return 512u << 16;
@@ -190,7 +196,11 @@ struct Tang {
   void set(uint32_t a, uint32_t v)
   {
     if (a >= W_CANVAS && a < W_CANVAS + 4 * 131072) { canvas[(a - W_CANVAS) / 4] = v; return; }
-    if (a >= 0xC0 && a < 0xE0) { ovl[(a - 0xC0) / 16][(a & 15) / 4] = v; return; }
+    if (a >= 0xC0 && a < 0xE0) {
+      if (personality == 1 && (a & 15) == 0 && (v & 1)) slot0_on_writes++;
+      ovl[(a - 0xC0) / 16][(a & 15) / 4] = v;
+      return;
+    }
     if (a == 0xE0) { pal[(v >> 28) & 1][(v >> 24) & 15] = v & 0x1FFFFF; return; }
     switch (a) {
     case R_AU_WP: au_rp = v & 2047; break;
@@ -477,15 +487,21 @@ int c_core_load(const char* name, uint32_t* version)
   sleep_ms(50);
   std::lock_guard<std::mutex> g(tang.m);
   tang.alive = true;
+  tang.personality = 5;
+  tang.msel = false;
   tang.vt_next = (int64_t)(now_ms() / 20 + 1) * 20;
   *version = 0x0501012F;
   return ZM_OK;
 }
+double core_back_ms = -1;
 int c_core_back(uint32_t)
 {
   say("core_back");
   core_backs++;
+  core_back_ms = now_ms();
   std::lock_guard<std::mutex> g(tang.m);
+  // как tang::backToSlot0 прошивки: Tang уже в TS-Config — BOOT не нужен, слот 0 остаётся как есть
+  if (tang.personality == 1) return ZM_OK;
   tang.alive = false;
   return ZM_OK;
 }
@@ -696,6 +712,8 @@ int main(int argc, char** argv)
   std::string shots, feed;
   uint32_t feed_base = 0;
   int volume_start = -1;     // --volume-start N: громкость N, затем клавиши громкости (0.13)
+  double evo_reset_at = -1;  // --evo-reset-at T: окно списка, затем сброс Evo (F12) в T мс ролика (0.14)
+  double core_leaves_ms = -1;  // --core-leaves-ms N: ядро уходит в слот 0 само через N мс после сброса
   for (int i = 2; i + 1 < argc; i += 2) {
     const std::string k = argv[i];
     const char* v = argv[i + 1];
@@ -712,6 +730,8 @@ int main(int argc, char** argv)
     else if (k == "--drain") sd2.drain = std::atof(v);
     else if (k == "--old-firmware") old_firmware = std::atoi(v) != 0;
     else if (k == "--volume-start") volume_start = std::atoi(v);
+    else if (k == "--evo-reset-at") evo_reset_at = std::atof(v);
+    else if (k == "--core-leaves-ms") core_leaves_ms = std::atof(v);
   }
   if (volume_start >= 0) host_volume = volume_start;
   Avi avi;
@@ -737,6 +757,7 @@ int main(int argc, char** argv)
     if (state == 2) break;
   }
   std::printf("state_loaded=%d\n", state);
+  { std::lock_guard<std::mutex> g(tang.m); tang.msel = state == 2; }   // FTVIEW4: M_SEL = 1 (wc_vmode #87)
 
   // заголовок AVI (до movi) — частями, как плагин
   const size_t hdr_len = avi.movi - 12;
@@ -825,7 +846,8 @@ int main(int argc, char** argv)
   say("поток с начала");
   bool vol_tap1 = false, vol_tap2 = false, vol_shot = false;
 
-  bool list_done = false, paused_done = false, seek_done = false, shot1 = false;
+  bool list_done = evo_reset_at >= 0, paused_done = false, seek_done = false, shot1 = false;
+  bool reset_list = false;
   double pause_until = -1;
   uint32_t audio_state_max = 0;
   std::vector<std::pair<double, std::string>> events;
@@ -869,6 +891,41 @@ int main(int argc, char** argv)
       put_str(off, "");
       cmd(0x77, off);
       events.push_back({now_ms(), "list"});
+    }
+    if (evo_reset_at >= 0 && !reset_list && t > evo_reset_at - 700) {
+      // «оверлей активный»: окно списка на экране (с ним VIDEO.ELF ждёт тишины плагина 60 с)
+      reset_list = true;
+      std::vector<uint8_t> b{1};
+      put16(b, 3); put16(b, 0); put16(b, 0); put16(b, 0);
+      put_str(b, "");
+      put_str(b, "Film 01"); put_str(b, "Film 02"); put_str(b, "Film 03");
+      cmd(0x77, b);
+    }
+    if (evo_reset_at >= 0 && t > evo_reset_at) {
+      // F12: TS-Config сброшен — M_SEL = 0; FTVIEW4 больше нет (ни STATUS, ни EXIT)
+      const double t_reset = now_ms();
+      { std::lock_guard<std::mutex> g(tang.m); tang.msel = false; }
+      say("сброс Evo");
+      bool left = false;
+      while (now_ms() - t_reset < 4000) {
+        if (core_leaves_ms >= 0 && !left && now_ms() - t_reset >= core_leaves_ms) {
+          std::lock_guard<std::mutex> g(tang.m);
+          if (tang.alive && tang.personality == 5) {
+            // ядро ушло само (правило возврата): слот 0 загружен заново — оверлеи выключены
+            left = true;
+            tang.personality = 1;
+            std::memset(tang.ovl, 0, sizeof tang.ovl);
+            say("ядро видео ушло в слот 0 само");
+          }
+        }
+        sleep_ms(10);
+      }
+      std::lock_guard<std::mutex> g(tang.m);
+      std::printf("evo_reset_leave_ms=%.0f\n", core_back_ms >= t_reset ? core_back_ms - t_reset : -1.0);
+      std::printf("core_left_itself=%d\npersonality_end=%u\n", left ? 1 : 0, tang.personality);
+      std::printf("slot0_ovl_ctrl=%u,%u\nslot0_on_writes=%llu\n", tang.ovl[0][0], tang.ovl[1][0],
+                  (unsigned long long)tang.slot0_on_writes);
+      break;
     }
     if (!paused_done && pause_at >= 0 && t > pause_at) {
       paused_done = true;

@@ -408,6 +408,44 @@ class VideoHostTest(unittest.TestCase):
         self.common(res, 44100, 2)
         self.check_sync(res, 1, 5, -40, 80, rate=44100, dma=OLD_DMA_FRAMES)
 
+    # --- сброс Evo (F12) с окном на экране (0.14, пользователь 28.11.2026: «если оверлей активный и нажать
+    # в это время F12 сброс, то оверлей так и останется висеть»)
+    def reset_avi(self) -> pathlib.Path:
+        avi = BUILD / 'reset.avi'
+        if not avi.exists():
+            frames = 150
+            make_avi(avi, frames, wfx(1, 2, 44100, 16, 176400, 4),
+                     pcm_bytes(beeps(frames * US_FRAME / 1e6, 44100, 2), 16))
+        return avi
+
+    def test_evo_reset_with_list_window_leaves_at_once(self):
+        # Окно списка на экране, F12: M_SEL гаснет, плагина больше нет. Ядро видео само не уходит —
+        # LINK ESP держит его (ESP — хозяин). До 0.14 VIDEO.ELF с окном ждал тишины плагина 60 с, и всё
+        # это время окно висело поверх перезагрузившейся Evo; теперь — назад в слот 0 за доли секунды.
+        res = run(self.reset_avi(), '--evo-reset-at', '1500')
+        self.assertEqual(res['state_loaded'], '2')
+        leave = float(res['evo_reset_leave_ms'])
+        self.assertGreaterEqual(leave, 0, 'VIDEO.ELF не вернул ядро в слот 0 после сброса Evo')
+        self.assertLess(leave, 400, f'возврат через {leave:.0f} мс после сброса Evo')
+        self.assertEqual(res['core_left_itself'], '0')
+        self.assertEqual(res['core_backs'], '1')
+        self.assertEqual(res['state_exit'], '3')
+        self.assertEqual(res['tasks_left'], '0')
+
+    def test_evo_reset_core_already_in_slot0_overlays_off(self):
+        # То же, но ядро видео ушло в слот 0 само раньше, чем VIDEO.ELF это заметил (50 мс после
+        # сброса): возврат там ничего не перезагружает — VIDEO.ELF сам выключает оверлеи 0 и 1 в
+        # TS-Config, и включений оверлея туда после ухода ядра нет.
+        res = run(self.reset_avi(), '--evo-reset-at', '1500', '--core-leaves-ms', '50')
+        self.assertEqual(res['core_left_itself'], '1')
+        self.assertEqual(res['personality_end'], '1')
+        leave = float(res['evo_reset_leave_ms'])
+        self.assertTrue(0 <= leave < 400, res['evo_reset_leave_ms'])
+        ctrl = [int(x) for x in res['slot0_ovl_ctrl'].split(',')]
+        self.assertEqual([c & 1 for c in ctrl], [0, 0], f'оверлей включён в TS-Config: {ctrl}')
+        self.assertEqual(res['slot0_on_writes'], '0')
+        self.assertEqual(res['state_exit'], '3')
+
     # --- подача с SD2 (feed.c, 0.10): ролик с карты Tang (мост) или тома VFS (флешка USB) в ядро 1.47
     def feed_avi(self) -> pathlib.Path:
         # ~3,6 МБ (PCM 44,1 кГц стерео, 20 с): больше кольца медиа-FIFO 2 МБ — подача упирается в место

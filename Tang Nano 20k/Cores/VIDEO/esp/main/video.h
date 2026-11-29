@@ -20,11 +20,14 @@
 extern "C" {
 #endif
 
-#define APP_VERSION "0.13"
+#define APP_VERSION "0.14"
 #define VIDEO_PERSONALITY 0x05u
+#define TS_PERSONALITY    0x01u   /* TS-Config (слот 0): ядро видео ушло */
 
 /* --- регистры LINK ядра видео (байтовые адреса; ts_fb_core, HAS_VIDEO) ------------------------ */
 #define R_VERSION   0x004u      /* {личность 05, протокол 01, версия} */
+#define R_STATUS    0x008u      /* флаги ядра: [12] M_SEL — Evo держит экран на ядре */
+#define ST_MSEL     (1u << 12)
 #define R_SLOTS     0x028u      /* слотов темпа с сброса потока (кадр ролика с повторами) */
 #define R_ABORTS    0x02Cu      /* {ширина холста, отменённых кадров} */
 #define R_CFG       0x040u      /* CTRL настроек: [14] 16:9, [16:15] размер 100/95/90 % */

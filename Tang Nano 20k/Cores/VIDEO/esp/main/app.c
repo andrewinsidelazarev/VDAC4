@@ -6,6 +6,7 @@
  * грузит ядро (core_load "VIDEO": с ESP 0.1.101 и BL616 35 — из слота 3 flash Tang за доли
  * секунды; слот пуст — CORES/VIDEO.BIN через кэш BL616) и ждёт плагин.
  * Плагин шлёт STATUS не реже раза в SILENCE_MS (тело — что рисовать), EXIT — назад в слот 0.
+ * Сброс Evo (F12) или плагин пропал без EXIT: M_SEL гаснет — сеанс кончается сразу (core_gone, 0.14).
  *
  * Команды (ответ — команда | 0x80):
  *   70 START [имя ядра,0]           → F0 [1 — грузим / 0 — нельзя сейчас]
@@ -34,6 +35,7 @@
 
 #define SILENCE_MS 2000u          /* плагин молчит дольше — Evo сброшена или плагин упал: назад */
 #define SILENCE_LONG_MS 60000u    /* … а с окном на экране: таблица перемотки, чтение каталога */
+#define WATCH_MS 100u             /* так часто — ядро ещё наше и M_SEL ещё 1? (core_gone) */
 
 video_app_t V;
 static volatile int state, exit_req, worker_done = 1;
@@ -129,10 +131,47 @@ static void end_session(void)
   V.core->mutex_unlock(V.link_lock);
 }
 
+/* Сеанс ещё жив? (0.14, пользователь 28.11.2026: «если оверлей активный и нажать F12 сброс, то
+   оверлей так и останется висеть».) Плагин ставит M_SEL = 1, как только ядро заработало, и держит его
+   до EXIT; сброс Evo гасит M_SEL (бит 12 STATUS ядра), а ядро с M_SEL = 0 через 0,5 с без обмена уходит
+   в слот 0 само (правило возврата ядра видео). Тишину плагина ждать нельзя: с окном на экране — 60 с
+   (SILENCE_LONG_MS), и всё это время панель и окно писали бы свои регистры оверлея уже ядру TS-Config,
+   а возврат в слот 0 там ничего не перезагружает (Tang уже в нём) — оверлей висел бы до выключения.
+   Вернёт 0 — всё в порядке, 1 — M_SEL погас (два чтения подряд: не сбой одного чтения), 2 — на Tang уже
+   не ядро видео. M_SEL ждётся только после того, как его видели 1: до него плагин ещё ждёт «работает». */
+static uint8_t msel_seen, msel_low;
+
+static int core_gone(void)
+{
+  uint32_t w[2];
+  if (vlink_read(R_VERSION, w, 2) != ZM_OK) return 0;   /* LINK занят или сбой — в следующий раз */
+  if ((w[0] >> 24) != VIDEO_PERSONALITY) return 2;
+  if (w[1] & ST_MSEL) { msel_seen = 1; msel_low = 0; return 0; }
+  return msel_seen && ++msel_low >= 2 ? 1 : 0;
+}
+
+/* Оверлеи 0 (окно) и 1 (панель) — выключить, если Tang уже в TS-Config: туда панель и окно могли успеть
+   записать свои регистры, пока ядро видео уходило само, а перезагрузки слота 0 не будет. Если же ядро
+   видео ещё на месте, его оверлеи пропадут вместе с ним при возврате в слот 0 — трогать нечего. */
+static void overlays_off_in_slot0(void)
+{
+  const zm_core_t* core = V.core;
+  uint32_t version = 0;
+  core->mutex_lock(V.link_lock);
+  if (core->link_read(R_VERSION, &version, 1) == ZM_OK && (version >> 24) == TS_PERSONALITY) {
+    const uint32_t off = 0;
+    core->link_write(R_OVL(0), &off, 1);
+    core->link_write(R_OVL(1), &off, 1);
+    core->log("video: overlays 0 and 1 off in TS-Config (the video core had left by itself)");
+  }
+  core->mutex_unlock(V.link_lock);
+}
+
 static void leave_core(void)
 {
   feed_halt();                      /* подача с SD2 — до возврата: мост TS-Config другой */
   end_session();                    /* звук и панель отпускают LINK до возврата в слот 0 */
+  overlays_off_in_slot0();          /* после end_session: панель и окно больше не пишут */
   if (V.core->core_back(10000) != ZM_OK) { fail("could not return the Tang to TS-Config (slot 0)"); return; }
   state = 3;
 }
@@ -145,14 +184,23 @@ static void worker(void* arg)
   while (V.running) {
     if (state != 1) { core->signal_wait(wake, 50); continue; }
     if (!load_core()) continue;
+    msel_seen = msel_low = 0;
+    uint32_t watch_ms = core->millis();
     while (V.running && state == 2) {
       const uint32_t quiet = core->millis() - status_ms;
       /* долгие дела плагина (таблица перемотки по idx1, чтение каталога) идут без STATUS — при
          окне сообщения или списка */
       const uint32_t limit = (V.msg.shown || V.list.shown) ? SILENCE_LONG_MS : SILENCE_MS;
-      if (exit_req || quiet > limit) {
+      int gone = 0;
+      if (core->millis() - watch_ms >= WATCH_MS) {
+        watch_ms = core->millis();
+        gone = core_gone();
+      }
+      if (exit_req || quiet > limit || gone) {
         const uint32_t now = core->millis();
         if (exit_req) core->log("video: exit — back to slot 0");
+        else if (gone == 1) core->log("video: M_SEL is 0 — the Evo was reset or the plugin left without EXIT; back to slot 0");
+        else if (gone == 2) core->log("video: the Tang is no longer in the video core (it left by itself); session ends");
         else
           core->log("video: the plugin is silent %u ms — back to slot 0 (last command %02X %u ms ago, feed %u)",
                     (unsigned)quiet, (unsigned)last_cmd, (unsigned)(now - last_cmd_ms), (unsigned)feed_state);
