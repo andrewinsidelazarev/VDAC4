@@ -1,4 +1,5 @@
 #include "zifi/weather_parse.hpp"
+#include "zifi/charset.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -155,23 +156,15 @@ bool parseNumber(const char* p, const char* end, double& out, const char** next)
   return true;
 }
 
+// Знак code — в UTF-8 в конец out (общая сборка UTF-8 — zifi/charset.h). Не помещается целиком — не
+// пишется вовсе: половина знака на конце строки — уже не UTF-8.
 void appendUtf8(char* out, size_t capacity, size_t& length, uint32_t code) {
   char buffer[4];
-  size_t count;
-  if (code < 0x80) {
-    buffer[0] = static_cast<char>(code);
-    count = 1;
-  } else if (code < 0x800) {
-    buffer[0] = static_cast<char>(0xC0 | (code >> 6));
-    buffer[1] = static_cast<char>(0x80 | (code & 0x3F));
-    count = 2;
-  } else {
-    buffer[0] = static_cast<char>(0xE0 | (code >> 12));
-    buffer[1] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-    buffer[2] = static_cast<char>(0x80 | (code & 0x3F));
-    count = 3;
+  const size_t count = zm_utf8_encode(code, buffer);
+  if (count == 0 || length + count >= capacity) {
+    return;
   }
-  for (size_t i = 0; i < count && length + 1 < capacity; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     out[length++] = buffer[i];
   }
 }
@@ -355,68 +348,24 @@ char cp866Extra(uint32_t code) {
 }
 
 // --- кодировки значений zifi.ini ----------------------------------------------------------
+// Таблицы CP866 и CP1251 и разбор UTF-8 — общие (zifi/charset.h); здесь только «буква ли».
 // Буква кириллицы по коду CP866 (#80..#FF); 0 — не буква (псевдографика, знаки).
 uint32_t cp866Letter(uint8_t code) {
-  static const uint16_t kF0[] = {0x401, 0x451, 0x404, 0x454, 0x407, 0x457, 0x40E, 0x45E};
-  if (code >= 0x80 && code <= 0xAF) {
-    return 0x410 + (code - 0x80);                  // А..п
-  }
-  if (code >= 0xE0 && code <= 0xEF) {
-    return 0x440 + (code - 0xE0);                  // р..я
-  }
-  if (code >= 0xF0 && code <= 0xF7) {
-    return kF0[code - 0xF0];                       // Ё ё Є є Ї ї Ў ў
-  }
-  return 0;
+  const uint32_t letter = zm_cp_to_unicode(ZM_CP866, code);
+  return zm_cyrillic_letter(letter) ? letter : 0;  // А..я Ё ё Є є Ї ї Ў ў
 }
 
 // Буква кириллицы по коду CP1251 (#80..#FF); 0 — не буква.
 uint32_t cp1251Letter(uint8_t code) {
-  static const struct {
-    uint8_t code;
-    uint16_t letter;
-  } kExtra[] = {
-      {0xA8, 0x401}, {0xB8, 0x451}, {0xAA, 0x404}, {0xBA, 0x454},   // Ё ё Є є
-      {0xAF, 0x407}, {0xBF, 0x457}, {0xB2, 0x406}, {0xB3, 0x456},   // Ї ї І і
-      {0xA5, 0x490}, {0xB4, 0x491}, {0xA1, 0x40E}, {0xA2, 0x45E},   // Ґ ґ Ў ў
-  };
-  if (code >= 0xC0) {
-    return 0x410 + (code - 0xC0);                  // А..я
-  }
-  for (const auto& extra : kExtra) {
-    if (code == extra.code) {
-      return extra.letter;
-    }
-  }
-  return 0;
+  const uint32_t letter = zm_cp_to_unicode(ZM_CP1251, code);
+  return zm_cyrillic_letter(letter) ? letter : 0;  // А..я Ё ё Є є І і Ї ї Ґ ґ Ў ў
 }
 
 // Длина правильной последовательности UTF-8 с первого байта p (1..4);
-// 0 — это не UTF-8 (одиночный байт продолжения, обрыв, «длинная» запись).
+// 0 — это не UTF-8 (одиночный байт продолжения, обрыв, «длинная» запись, суррогат).
 size_t utf8SequenceLength(const unsigned char* p) {
-  if (p[0] < 0x80) {
-    return 1;
-  }
-  size_t count;
-  if (p[0] >= 0xC2 && p[0] <= 0xDF) {
-    count = 2;
-  } else if (p[0] >= 0xE0 && p[0] <= 0xEF) {
-    count = 3;
-  } else if (p[0] >= 0xF0 && p[0] <= 0xF4) {
-    count = 4;
-  } else {
-    return 0;
-  }
-  for (size_t i = 1; i < count; ++i) {
-    if ((p[i] & 0xC0) != 0x80) {
-      return 0;                                    // в том числе конец строки
-    }
-  }
-  if ((p[0] == 0xE0 && p[1] < 0xA0) || (p[0] == 0xED && p[1] >= 0xA0) ||
-      (p[0] == 0xF0 && p[1] < 0x90) || (p[0] == 0xF4 && p[1] >= 0x90)) {
-    return 0;                                      // «длинная» запись или суррогат
-  }
-  return count;
+  uint32_t code = 0;
+  return zm_utf8_decode(p, SIZE_MAX, &code);
 }
 
 }  // namespace
@@ -429,16 +378,11 @@ void utf8ToCp866(const char* text, char* out, size_t capacity) {
   const unsigned char* p = reinterpret_cast<const unsigned char*>(text);
   while (*p != 0 && length + 1 < capacity) {
     uint32_t code;
-    if (*p < 0x80) {
-      code = *p++;
-    } else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
-      code = ((*p & 0x1F) << 6) | (p[1] & 0x3F);
-      p += 2;
-    } else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
-      code = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-      p += 3;
+    const size_t count = zm_utf8_decode(p, SIZE_MAX, &code);
+    if (count != 0) {
+      p += count;
     } else {
-      code = '?';
+      code = '?';                                         // не UTF-8: «?», хвост знака — прочь
       ++p;
       while ((*p & 0xC0) == 0x80) {
         ++p;
@@ -447,14 +391,8 @@ void utf8ToCp866(const char* text, char* out, size_t capacity) {
     char c;
     if (code < 0x80) {
       c = static_cast<char>(code);
-    } else if (code >= 0x410 && code <= 0x43F) {
-      c = static_cast<char>(0x80 + (code - 0x410));       // А..п
-    } else if (code >= 0x440 && code <= 0x44F) {
-      c = static_cast<char>(0xE0 + (code - 0x440));       // р..я
-    } else if (code == 0x401) {
-      c = static_cast<char>(0xF0);                        // Ё
-    } else if (code == 0x451) {
-      c = static_cast<char>(0xF1);                        // ё
+    } else if ((code >= 0x410 && code <= 0x44F) || code == 0x401 || code == 0x451) {
+      c = static_cast<char>(zm_cp_from_unicode(ZM_CP866, code));   // А..я Ё ё
     } else {
       c = cp866Extra(code);
       if (c == 0) {

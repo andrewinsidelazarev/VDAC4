@@ -354,6 +354,138 @@ class HostFtpDatesTest(unittest.TestCase):
                     self.assertEqual((self.root / 'EMPTY.TXT').read_bytes(), b'', 'на карте Evo')
                     self.assertEqual((self.root / 'FULL.TXT').read_bytes(), b'')
 
+    # --- русские имена от Проводника (0.1.187) ------------------------------------------------------
+
+    def restart_volume(self, pick: int, **env: str) -> int:
+        """Сервер заново на томе pick; вернуть его порт (для WinINet и клиента «байтами»)."""
+        if self.ftp is not None:
+            self.ftp.quit()
+            self.ftp = None
+        if self.process is not None:            # прежний сервер — прочь (он держит файл вывода)
+            self.process.kill()
+            self.process.wait(timeout=10)
+            self.process = None
+        ftp, _ = self.start_volume(pick, **env)
+        port = ftp.sock.getpeername()[1]
+        ftp.quit()
+        self.ftp = None
+        return port
+
+    @staticmethod
+    def utf8_client(port: int) -> ftplib.FTP:
+        """Клиент как FileZilla: OPTS UTF8 ON, имена в UTF-8."""
+        ftp = ftplib.FTP(encoding='utf-8')
+        ftp.connect('127.0.0.1', port, timeout=20)
+        ftp.login('zx', 'zx')
+        ftp.sendcmd('OPTS UTF8 ON')
+        return ftp
+
+    def test_explorer_creates_and_sees_russian_names(self) -> None:
+        # Проводник Windows (WinINet) не шлёт OPTS UTF8 ON и пишет и читает имена в кодировке Windows —
+        # CP1251. Прежде он видел русские имена «кракозябрами», а создать папку с русским именем на карте
+        # Tang не мог (FatFs не принимает не-UTF-8). Теперь: прежнее русское имя он видит по-русски, сам
+        # создаёт папку и файл, видит, скачивает; клиент с OPTS UTF8 ON (FileZilla) видит те же имена в UTF-8.
+        if not hasattr(ctypes, 'WinDLL') or ctypes.windll.kernel32.GetACP() != 1251:
+            self.skipTest('нужна Windows с кодовой страницей 1251 (русская), как у Проводника пользователя')
+        local = self.root.parent / f'{self.root.name}_put.txt'
+        back = self.root.parent / f'{self.root.name}_get.txt'
+        self.extra_files += [local, back]
+        local.write_bytes(b'from explorer\r\n')
+        tang = self.volume_folder('TANG')
+        (tang / 'Документ.txt').write_bytes(b'tang doc')
+        (self.root / 'Документ.txt').write_bytes(b'evo doc')
+        for pick in (0, 1):
+            with self.subTest(volume=pick):
+                port = self.restart_volume(pick, ZIFI_HOST_TANG=str(tang))
+                net = WinInet('127.0.0.1', port)
+                try:
+                    self.assertIn('F Документ.txt', net.find('/*'), 'прежнее русское имя — по-русски')
+                    self.assertTrue(net.mkdir('/Папка новая'))
+                    self.assertTrue(net.put(local, '/Папка новая/Файл с пробелами.txt'))
+                    self.assertEqual(net.find('/Папка новая/*'), ['F Файл с пробелами.txt'])
+                    self.assertIn('D Папка новая', net.find('/*'))
+                    if back.exists():
+                        back.unlink()
+                    self.assertTrue(net.get('/Папка новая/Файл с пробелами.txt', back))
+                    self.assertEqual(back.read_bytes(), b'from explorer\r\n')
+                finally:
+                    net.close()
+                utf = self.utf8_client(port)
+                self.assertEqual([n.rsplit('/', 1)[-1] for n in utf.nlst('/Папка новая')],
+                                 ['Файл с пробелами.txt'], 'на карте имя — в UTF-8')
+                self.assertEqual(utf.rmd('/Папка новая'), '250 Directory removed')
+                utf.quit()
+                if pick == 0:
+                    self.assertFalse((self.root / 'Папка новая').exists())
+
+    def test_cp1251_client_round_trips_every_cp1251_letter(self) -> None:
+        # Клиент без OPTS UTF8 ON шлёт байты CP1251: имена из его знаков ложатся на карту Tang (их видит клиент
+        # с OPTS UTF8 ON как bytes.decode('cp1251')) и возвращаются ему в NLST, PWD и ответе MKD теми же
+        # байтами — сверка таблицы прошивки с Python. Знаки — те, что есть и в CP866: тома платы держат имена
+        # в OEM 866 (TangVfs, плагин WC), знаков вроде € и «» там нет — это предел тома, не FTP.
+        tang = self.volume_folder('TANG')
+        port = self.restart_volume(1, ZIFI_HOST_TANG=str(tang))
+
+        def on_volume(byte: int) -> bool:
+            try:
+                bytes([byte]).decode('cp1251').encode('cp866')
+                return True
+            except UnicodeError:
+                return False
+
+        letters = bytes(b for b in range(0x80, 0x100) if on_volume(b))
+        self.assertGreaterEqual(len(letters), 64 + 10, 'А..я и Ё, Є, Ї, Ў, №, ° и прочие')
+        names = [letters[i:i + 32] for i in range(0, len(letters), 32)]
+        raw = RawFtp(port)
+        try:
+            for name in names:
+                self.assertEqual(raw.cmd(b'MKD /' + name), b'257 "/' + name + b'" created')
+            listed = raw.nlst(b'/')
+            for name in names:
+                self.assertIn(name, listed)
+            self.assertTrue(raw.cmd(b'CWD /' + names[2]).startswith(b'250'))
+            self.assertEqual(raw.cmd(b'PWD'), b'257 "/' + names[2] + b'"')
+        finally:
+            raw.close()
+        utf = self.utf8_client(port)
+        root = set(utf.nlst('/'))
+        for name in names:
+            self.assertIn(name.decode('cp1251'), {n.lstrip('/') for n in root})
+            self.assertEqual(utf.rmd('/' + name.decode('cp1251')), '250 Directory removed')
+        utf.quit()
+
+    def test_name_outside_cp1251_goes_as_utf8_and_comes_back(self) -> None:
+        # Знаков нет в CP1251 (√ и ░ — есть в CP866 тома, но не в CP1251) — такому клиенту имя идёт как есть,
+        # в UTF-8 («кракозябры» в Проводнике), но он возвращает те же байты, и сервер их узнаёт; сеанс при
+        # этом остаётся в CP1251.
+        odd = 'Знак √ ░.txt'
+        tang = self.volume_folder('TANG')
+        (tang / odd).write_bytes(b'snow')
+        (tang / 'Ёлка.txt').write_bytes(b'tree')
+        port = self.restart_volume(1, ZIFI_HOST_TANG=str(tang))
+        raw = RawFtp(port)
+        try:
+            listed = raw.nlst(b'/')
+            self.assertIn(odd.encode('utf-8'), listed)
+            self.assertIn('Ёлка.txt'.encode('cp1251'), listed)
+            self.assertEqual(raw.transfer(b'RETR /' + odd.encode('utf-8')), b'snow')
+            self.assertEqual(raw.transfer(b'RETR /' + 'Ёлка.txt'.encode('cp1251')), b'tree')
+            self.assertIn('Ёлка.txt'.encode('cp1251'), raw.nlst(b'/'), 'сеанс остался в CP1251')
+        finally:
+            raw.close()
+
+    def test_utf8_client_without_opts_is_recognised(self) -> None:
+        # Python ftplib и curl шлют имена в UTF-8, не присылая OPTS UTF8 ON. Первое же русское имя в UTF-8
+        # (а его можно было бы прислать и в CP1251) переводит сеанс в UTF-8 — и список ему тоже в UTF-8.
+        tang = self.volume_folder('TANG')
+        port = self.restart_volume(1, ZIFI_HOST_TANG=str(tang))
+        ftp = ftplib.FTP(encoding='utf-8')
+        ftp.connect('127.0.0.1', port, timeout=20)
+        ftp.login('zx', 'zx')
+        ftp.storbinary('STOR Русский.txt', io.BytesIO(b'utf'))
+        self.assertIn('Русский.txt', ftp.nlst())
+        ftp.quit()
+
     def test_evo_volume_is_the_wc_card_as_before(self) -> None:
         tang = self.volume_folder('TANG')
         ftp, _ = self.start_volume(0, ZIFI_HOST_TANG=str(tang))
@@ -556,6 +688,11 @@ class WinInet:
         lib.InternetCloseHandle.argtypes = [ctypes.c_void_p]
         lib.FtpRemoveDirectoryW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         lib.FtpDeleteFileW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        lib.FtpCreateDirectoryW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        lib.FtpPutFileW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                    ctypes.c_size_t]
+        lib.FtpGetFileW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.BOOL,
+                                    wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
         self.lib = lib
         self.session = lib.InternetOpenW('zifi-test', 1, None, None, 0)
         self.conn = lib.InternetConnectW(self.session, host, port, 'zx', 'zx', 1, 0x08000000, 0)
@@ -586,9 +723,66 @@ class WinInet:
     def remove_directory(self, path: str) -> bool:
         return bool(self.lib.FtpRemoveDirectoryW(self.conn, path))
 
+    def mkdir(self, path: str) -> bool:
+        return bool(self.lib.FtpCreateDirectoryW(self.conn, path))
+
+    def put(self, local: pathlib.Path, path: str) -> bool:
+        return bool(self.lib.FtpPutFileW(self.conn, str(local), path, 2, 0))          # двоичный
+
+    def get(self, path: str, local: pathlib.Path) -> bool:
+        return bool(self.lib.FtpGetFileW(self.conn, path, str(local), False, 0, 2, 0))
+
     def close(self) -> None:
         self.lib.InternetCloseHandle(self.conn)
         self.lib.InternetCloseHandle(self.session)
+
+
+class RawFtp:
+    """Клиент FTP «байтами»: команды и имена — как есть, без кодировки (так пишет клиент в CP1251)."""
+
+    def __init__(self, port: int) -> None:
+        self.sock = socket.create_connection(('127.0.0.1', port), timeout=20)
+        self.file = self.sock.makefile('rb')
+        self.reply()
+        assert self.cmd(b'USER zx').startswith(b'331')
+        assert self.cmd(b'PASS zx').startswith(b'230')
+
+    def reply(self) -> bytes:
+        line = self.file.readline()
+        text = line
+        if line[3:4] == b'-':                       # многострочный ответ: до «код пробел»
+            while not (line[:3] == text[:3] and line[3:4] == b' '):
+                line = self.file.readline()
+                text += line
+        return text.rstrip(b'\r\n')
+
+    def cmd(self, line: bytes) -> bytes:
+        self.sock.sendall(line + b'\r\n')
+        return self.reply()
+
+    def transfer(self, line: bytes, upload: bytes | None = None) -> bytes:
+        reply = self.cmd(b'PASV')
+        numbers = reply[reply.index(b'(') + 1:reply.index(b')')].split(b',')
+        data = socket.create_connection(('127.0.0.1', int(numbers[4]) * 256 + int(numbers[5])), timeout=20)
+        start = self.cmd(line)
+        assert start.startswith(b'150'), start
+        got = bytearray()
+        if upload is not None:
+            data.sendall(upload)
+        else:
+            while chunk := data.recv(65536):
+                got += chunk
+        data.close()
+        end = self.reply()
+        assert end.startswith(b'226'), end
+        return bytes(got)
+
+    def nlst(self, path: bytes = b'') -> list[bytes]:
+        return [name for name in self.transfer(b'NLST ' + path if path else b'NLST').split(b'\r\n') if name]
+
+    def close(self) -> None:
+        self.cmd(b'QUIT')
+        self.sock.close()
 
 
 if __name__ == '__main__':

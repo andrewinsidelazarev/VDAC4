@@ -71,6 +71,11 @@ class FtpServer {
   // RMD: имена одного прохода по каталогу ([признак каталога][имя][0]…) — в PSRAM.
   static constexpr size_t kRemoveNamesBytes = 4096;
   static constexpr uint8_t kPluginCapRemoveDirectory = 0x01;
+  // (0.1.187) Перекодировка имён для клиента без OPTS UTF8 ON (Проводник Windows — CP1251): аргумент
+  // команды, переведённый в UTF-8 (CP1251 → до 3 байт на знак), и имя для ответа. Буфер — в PSRAM, берётся
+  // при первой перекодировке: внутренней памяти у ESP мало.
+  static constexpr size_t kArgumentUtf8Bytes = kMaxLine * 3 + 1;
+  static constexpr size_t kClientNameBytes = 512;
 
   using WaitHook = void (*)(void* context);
 
@@ -91,6 +96,8 @@ class FtpServer {
     bool discardLine;
     bool activeEndpointSet;
     bool pendingCommand;
+    // (0.1.187) Имена клиенту — в UTF-8 (OPTS UTF8 ON или он сам прислал имя в UTF-8), иначе в CP1251
+    bool utf8Names;
     uint16_t passivePort;
     uint16_t activePort;
     IPAddress activeAddress;
@@ -125,6 +132,11 @@ class FtpServer {
 
   bool normalizePath(const Session& session, const char* argument,
                      char output[kMaxPath + 1]) const;
+  // (0.1.187) Кодировка имён: аргумент — в UTF-8 (CP1251 переводится), имя для ответа — в CP1251 тому, кто
+  // не просил UTF-8 (знаков вне CP1251 — как есть, в UTF-8: так их клиент вернёт обратно без потерь).
+  bool ensureNameBuffers();
+  char* decodeArgument(Session& session, char* argument);
+  const char* clientName(const Session& session, const char* name);
   bool parsePort(const char* argument, IPAddress& address, uint16_t& port) const;
   bool parseEprt(const char* argument, IPAddress& address,
                  uint16_t& port) const;
@@ -184,6 +196,9 @@ class FtpServer {
     void* context;
   };
   LocalVolume localVolumes_[kVolumeCount];
+  // (0.1.187) PSRAM: [аргумент в UTF-8: kArgumentUtf8Bytes][имя для ответа: kClientNameBytes]; nullptr —
+  // ещё не нужен (или PSRAM не дала — тогда имена идут как есть, без перекодировки).
+  char* nameBuffers_ = nullptr;
   uint16_t port_;
   int32_t timezoneSeconds_;
 

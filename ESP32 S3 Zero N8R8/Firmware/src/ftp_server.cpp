@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 
 #include "zifi/arduino_compat.hpp"
+#include "zifi/charset.h"
 #include "zifi/fat_time.hpp"
 #include "zifi/protocol.hpp"
 
@@ -142,6 +143,37 @@ FatStamp writeStamp(const VfsResult& entry) {
   return stamp;
 }
 
+// --- Кодировка имён для клиента: UTF-8 или CP1251 (0.1.187) ------------------------------------------
+// Внутри сервера имена всегда в UTF-8: так их отдают тома ESP (FatFs) и мост WC. Клиенты FTP бывают двух
+// родов. FileZilla, WinSCP, Total Commander, увидев UTF8 в FEAT, шлют OPTS UTF8 ON и дальше пишут и
+// читают имена в UTF-8. Проводник Windows (его FTP — WinINet) не шлёт ни FEAT, ни OPTS и пишет и читает
+// имена в кодировке Windows — у русской Windows это CP1251 (проверено: MKD «Папка» пришёл байтами
+// CF E0 EF EA E0). Поэтому сеанс без OPTS UTF8 ON получает имена в CP1251 и шлёт их в CP1251 — так
+// делает ProFTPD с mod_lang (UseEncoding UTF-8 CP1251), — а с ним — в UTF-8.
+// Знаки вне CP1251 (é, иероглифы) такому клиенту идут как есть, в UTF-8: он покажет их «кракозябрами»,
+// но вернёт теми же байтами, а их сервер узнает — они верный UTF-8 (русский текст в CP1251 верным
+// UTF-8 почти не бывает: за буквой C0..FF должен был бы идти байт 80..BF).
+// Таблицы CP1251 и разбор UTF-8 — общие для прошивки и модулей ESP: zifi/charset.h (zm_charset.h).
+
+bool hasHighBytes(const char* text) {
+  for (; *text != 0; ++text) {
+    if (static_cast<unsigned char>(*text) >= 0x80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Сравнение без учёта регистра латиницы (strcasecmp есть не во всех сборках: стенд — MSVC).
+bool equalsIgnoreCase(const char* left, const char* right) {
+  for (; *left != 0 && *right != 0; ++left, ++right) {
+    if (toupper(static_cast<unsigned char>(*left)) != toupper(static_cast<unsigned char>(*right))) {
+      return false;
+    }
+  }
+  return *left == *right;
+}
+
 }  // namespace
 
 FtpServer::Session::Session()
@@ -155,6 +187,7 @@ FtpServer::Session::Session()
       discardLine(false),
       activeEndpointSet(false),
       pendingCommand(false),
+      utf8Names(false),
       passivePort(0),
       activePort(0),
       activeAddress(),
@@ -427,6 +460,7 @@ void FtpServer::dropControl(Session& session, const char* reason) {
   session.userAccepted = false;
   session.activeEndpointSet = false;
   session.pendingCommand = false;
+  session.utf8Names = false;          // новый клиент — снова CP1251, пока не попросит UTF-8
   session.lineLength = 0;
   session.discardLine = false;
   session.pendingLine[0] = 0;
@@ -627,6 +661,46 @@ void FtpServer::poll() {
   }
   serviceSessions();
   runPendingCommand();
+}
+
+// (0.1.187) Буферы перекодировки имён — один кусок PSRAM, при первой нужде. Не дали — имена идут как есть.
+bool FtpServer::ensureNameBuffers() {
+  if (nameBuffers_ == nullptr) {
+    nameBuffers_ = static_cast<char*>(heap_caps_malloc(kArgumentUtf8Bytes + kClientNameBytes,
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  return nameBuffers_ != nullptr;
+}
+
+// (0.1.187) Аргумент команды — в UTF-8. Верный UTF-8 остаётся как есть; если его знаки все есть и в
+// CP1251, клиент пишет UTF-8, хоть и не прислал OPTS UTF8 ON (Python ftplib, curl), — и ответы ему тоже в
+// UTF-8. Проводник так не делает: в UTF-8 он возвращает только имена, которых в CP1251 нет, — их сервер ему
+// так и отдал. Не UTF-8 — это CP1251: перевести.
+char* FtpServer::decodeArgument(Session& session, char* argument) {
+  if (!hasHighBytes(argument)) {
+    return argument;
+  }
+  if (zm_utf8_valid(argument)) {
+    if (zm_utf8_fits(ZM_CP1251, argument)) {
+      session.utf8Names = true;
+    }
+    return argument;
+  }
+  if (!ensureNameBuffers() ||
+      !zm_cp_to_utf8(ZM_CP1251, argument, nameBuffers_, kArgumentUtf8Bytes)) {
+    return argument;
+  }
+  return nameBuffers_;
+}
+
+// (0.1.187) Имя (путь) для ответа клиенту: UTF-8 — как есть; иначе в CP1251, если все его знаки там есть.
+// Буфер один на имя: строка годна до следующего вызова.
+const char* FtpServer::clientName(const Session& session, const char* name) {
+  if (session.utf8Names || !hasHighBytes(name) || !ensureNameBuffers()) {
+    return name;
+  }
+  char* output = nameBuffers_ + kArgumentUtf8Bytes;
+  return zm_utf8_to_cp(ZM_CP1251, name, output, kClientNameBytes) ? output : name;
 }
 
 bool FtpServer::normalizePath(const Session& session, const char* argument,
@@ -1017,8 +1091,9 @@ void FtpServer::listSingle(Session& session, const char* argument) {
     reply(session, "550 No such file or directory\r\n");
     return;
   }
-  replyFormat(session, "250-Listing %s\r\n %s %s\r\n250 End\r\n", path,
-              facts, path);
+  const char* shown = clientName(session, path);   // (0.1.187) в кодировке клиента
+  replyFormat(session, "250-Listing %s\r\n %s %s\r\n250 End\r\n", shown,
+              facts, shown);
 }
 
 void FtpServer::sendModificationTime(Session& session,
@@ -1100,7 +1175,7 @@ void FtpServer::setModificationTime(Session& session, const char* argument) {
   fatStampToUnix(stamp, timezoneSeconds_, stored);
   char value[15];
   formatFtpTimeVal(stored, value);
-  replyFormat(session, "213 Modify=%s; %s\r\n", value, rest);
+  replyFormat(session, "213 Modify=%s; %s\r\n", value, clientName(session, rest));   // (0.1.187)
 }
 
 void FtpServer::list(Session& session, ListFormat format,
@@ -1189,10 +1264,12 @@ void FtpServer::list(Session& session, ListFormat format,
         continue;
       }
     }
+    // (0.1.187) Имя — в кодировке клиента (Проводнику — CP1251); отбор по маске выше — по UTF-8.
+    const char* shown = clientName(session, result.name);
     if (format == ListFormat::kNames) {
       failed = !sendAll(session.dataClient,
-                        reinterpret_cast<const uint8_t*>(result.name),
-                        strlen(result.name), kDataIdleTimeoutMs) ||
+                        reinterpret_cast<const uint8_t*>(shown),
+                        strlen(shown), kDataIdleTimeoutMs) ||
                !sendAll(session.dataClient,
                         reinterpret_cast<const uint8_t*>("\r\n"), 2,
                         kDataIdleTimeoutMs);
@@ -1206,7 +1283,7 @@ void FtpServer::list(Session& session, ListFormat format,
                           "%crwxr-xr-x 1 zx zx %lu %s %s\r\n",
                           result.isDirectory ? 'd' : '-',
                           static_cast<unsigned long>(result.size), date,
-                          result.name);
+                          shown);
       } else {
         const int facts =
             formatFacts(result, result.name, listing, sizeof(listing));
@@ -1214,7 +1291,7 @@ void FtpServer::list(Session& session, ListFormat format,
                            : facts + snprintf(listing + facts,
                                               sizeof(listing) -
                                                   static_cast<size_t>(facts),
-                                              " %s\r\n", result.name);
+                                              " %s\r\n", shown);
       }
       failed = length < 0 || static_cast<size_t>(length) >= sizeof(listing) ||
                !sendAll(session.dataClient,
@@ -1534,7 +1611,7 @@ void FtpServer::makeDirectory(Session& session, const char* argument) {
   if (normalizePath(session, argument, path) &&
       requestVfs(VfsOperation::kMkdir, path, 0, result,
                  kVfsMutateTimeoutMs)) {
-    replyFormat(session, "257 \"%s\" created\r\n", path);
+    replyFormat(session, "257 \"%s\" created\r\n", clientName(session, path));
   } else {
     reply(session, "550 Cannot create directory\r\n");
   }
@@ -1707,6 +1784,10 @@ void FtpServer::executeCommand(Session& session, char* line) {
       ++argument;
     }
   }
+  // (0.1.187) Имена дальше — в UTF-8 (CP1251 от Проводника переводится). Логин и пароль — как есть.
+  if (strcmp(line, "USER") != 0 && strcmp(line, "PASS") != 0) {
+    argument = decodeArgument(session, argument);
+  }
   sendCommandEvent(line, argument);
 
   if (strcmp(line, "USER") == 0) {
@@ -1737,12 +1818,22 @@ void FtpServer::executeCommand(Session& session, char* line) {
     reply(session,
           "211-Features:\r\n EPSV\r\n UTF8\r\n SIZE\r\n MDTM\r\n"
           " MFMT\r\n MLST type*;size*;modify*;\r\n211 End\r\n");
-  } else if (strcmp(line, "OPTS") == 0 || strcmp(line, "NOOP") == 0) {
+  } else if (strcmp(line, "OPTS") == 0) {
+    // (0.1.187) OPTS UTF8 ON / OFF (RFC 2640): имена — в UTF-8 или в CP1251. «OPTS UTF8» без слова — ON.
+    if (strncmp(argument, "UTF8", 4) == 0 || strncmp(argument, "utf8", 4) == 0) {
+      const char* value = argument + 4;
+      while (*value == ' ' || *value == '\t') {
+        ++value;
+      }
+      session.utf8Names = !equalsIgnoreCase(value, "OFF");
+    }
+    reply(session, "200 OK\r\n");
+  } else if (strcmp(line, "NOOP") == 0) {
     reply(session, "200 OK\r\n");
   } else if (strcmp(line, "TYPE") == 0) {
     reply(session, "200 Switching to Binary mode\r\n");
   } else if (strcmp(line, "PWD") == 0 || strcmp(line, "XPWD") == 0) {
-    replyFormat(session, "257 \"%s\"\r\n", session.cwd);
+    replyFormat(session, "257 \"%s\"\r\n", clientName(session, session.cwd));
   } else if (strcmp(line, "CWD") == 0 || strcmp(line, "XCWD") == 0) {
     changeDirectory(session, argument);
   } else if (strcmp(line, "CDUP") == 0) {

@@ -1,4 +1,5 @@
 #include "zifi/github_tree.hpp"
+#include "zifi/charset.h"
 
 #include <string.h>
 
@@ -294,30 +295,20 @@ class JsonCursor {
     return true;
   }
 
+  // Знак — в UTF-8 (сборка общая: zifi/charset.h); false — не поместился или такого знака нет.
   static bool putUtf8(char* output, size_t capacity, size_t& used,
                       uint32_t code) {
-    if (code < 0x80) {
-      return put(output, capacity, used, static_cast<char>(code));
+    char bytes[4];
+    const size_t count = zm_utf8_encode(code, bytes);
+    if (count == 0) {
+      return false;
     }
-    if (code < 0x800) {
-      return put(output, capacity, used, static_cast<char>(0xC0 | code >> 6)) &&
-             put(output, capacity, used,
-                 static_cast<char>(0x80 | (code & 0x3F)));
+    for (size_t index = 0; index < count; ++index) {
+      if (!put(output, capacity, used, bytes[index])) {
+        return false;
+      }
     }
-    if (code < 0x10000) {
-      return put(output, capacity, used,
-                 static_cast<char>(0xE0 | code >> 12)) &&
-             put(output, capacity, used,
-                 static_cast<char>(0x80 | (code >> 6 & 0x3F))) &&
-             put(output, capacity, used,
-                 static_cast<char>(0x80 | (code & 0x3F)));
-    }
-    return put(output, capacity, used, static_cast<char>(0xF0 | code >> 18)) &&
-           put(output, capacity, used,
-               static_cast<char>(0x80 | (code >> 12 & 0x3F))) &&
-           put(output, capacity, used,
-               static_cast<char>(0x80 | (code >> 6 & 0x3F))) &&
-           put(output, capacity, used, static_cast<char>(0x80 | (code & 0x3F)));
+    return true;
   }
 
   const char* position_;

@@ -1,4 +1,5 @@
 #include "zifi/cover_art.hpp"
+#include "zifi/charset.h"
 
 #include <string.h>
 
@@ -22,6 +23,12 @@ bool readSyncsafe(const uint8_t* data, uint32_t& value) {
   return true;
 }
 
+// Русские буквы тега: «А»..«я», «Ё», «ё». Прочие знаки строка тега показывает «?» (таблицы кодировок —
+// общие, zifi/charset.h; здесь — только правило тега).
+bool tagLetter(uint32_t code) {
+  return (code >= 0x410 && code <= 0x44F) || code == 0x401 || code == 0x451;
+}
+
 // Символ Юникода — в CP866; 0 — пропустить (управляющий).
 uint8_t toCp866(uint32_t code) {
   if (code < 0x20) {
@@ -30,17 +37,8 @@ uint8_t toCp866(uint32_t code) {
   if (code < 0x7F) {
     return static_cast<uint8_t>(code);
   }
-  if (code >= 0x410 && code <= 0x43F) {
-    return static_cast<uint8_t>(0x80 + (code - 0x410));       // А..п
-  }
-  if (code >= 0x440 && code <= 0x44F) {
-    return static_cast<uint8_t>(0xE0 + (code - 0x440));       // р..я
-  }
-  if (code == 0x401) {
-    return 0xF0;                                              // Ё
-  }
-  if (code == 0x451) {
-    return 0xF1;                                              // ё
+  if (tagLetter(code)) {
+    return static_cast<uint8_t>(zm_cp_from_unicode(ZM_CP866, code));
   }
   if (code == 0xA0) {
     return ' ';
@@ -50,19 +48,8 @@ uint8_t toCp866(uint32_t code) {
 
 // Байт однобайтовой строки ID3: выше 0x7F — CP1251.
 uint32_t fromCp1251(uint8_t byte) {
-  if (byte < 0x80) {
-    return byte;
-  }
-  if (byte >= 0xC0) {
-    return 0x410 + (byte - 0xC0);
-  }
-  if (byte == 0xA8) {
-    return 0x401;
-  }
-  if (byte == 0xB8) {
-    return 0x451;
-  }
-  return 0xFFFD;
+  const uint32_t code = zm_cp_to_unicode(ZM_CP1251, byte);
+  return code < 0x80 || tagLetter(code) ? code : 0xFFFD;
 }
 
 }  // namespace
@@ -103,28 +90,16 @@ void decodeId3Text(const uint8_t* body, size_t length, char* out, size_t size) {
       }
     } else if (encoding == 3) {
       for (size_t index = 0; index < count && text[index] != 0;) {
-        const uint8_t lead = text[index];
-        uint32_t code = 0xFFFD;
-        size_t extra = 0;
-        if (lead < 0x80) {
-          code = lead;
-        } else if ((lead & 0xE0) == 0xC0) {
-          code = lead & 0x1F;
-          extra = 1;
-        } else if ((lead & 0xF0) == 0xE0) {
-          code = lead & 0x0F;
-          extra = 2;
-        } else if ((lead & 0xF8) == 0xF0) {
-          code = lead & 0x07;
-          extra = 3;
-        }
-        ++index;
-        for (size_t k = 0; k < extra; ++k, ++index) {
-          if (index >= count || (text[index] & 0xC0) != 0x80) {
-            code = 0xFFFD;
-            break;
+        uint32_t code = 0;
+        const size_t step = zm_utf8_decode(text + index, count - index, &code);
+        if (step != 0) {
+          index += step;
+        } else {
+          code = 0xFFFD;                 // не UTF-8: «?», хвост знака — прочь
+          ++index;
+          while (index < count && (text[index] & 0xC0) == 0x80) {
+            ++index;
           }
-          code = (code << 6) | (text[index] & 0x3F);
         }
         emit(code);
       }

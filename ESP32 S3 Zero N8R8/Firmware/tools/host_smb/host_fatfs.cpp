@@ -85,9 +85,34 @@ void noteTransfer(BYTE pdrv, uint64_t length) {
   }
 }
 
+// Имя файла ПК — в кодировке API FatFs (OEM, страница FF_CODE_PAGE), как его пишет TangVfs прошивки.
+// Знака нет в странице — пустая строка (такой файл в образ не положить).
+std::string oemName(const fs::path& name) {
+  std::string out;
+  for (const wchar_t wide : name.wstring()) {
+    if (wide < 0x80) {
+      out += static_cast<char>(wide);
+      continue;
+    }
+    const WCHAR oem = ff_uni2oem(static_cast<DWORD>(wide), FF_CODE_PAGE);
+    if (oem == 0) {
+      return {};
+    }
+    if (oem >= 0x100) {
+      out += static_cast<char>(oem >> 8);
+    }
+    out += static_cast<char>(oem & 0xFF);
+  }
+  return out;
+}
+
 bool copyIn(const fs::path& source, const std::string& target, std::string& error) {
   for (const fs::directory_entry& entry : fs::directory_iterator(source)) {
-    const std::string name = entry.path().filename().string();
+    const std::string name = oemName(entry.path().filename());
+    if (name.empty()) {
+      error = "name outside code page " + std::to_string(FF_CODE_PAGE);
+      return false;
+    }
     const std::string path = target + "/" + name;
     if (entry.is_directory()) {
       const FRESULT made = f_mkdir(path.c_str());

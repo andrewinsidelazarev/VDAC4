@@ -1,4 +1,5 @@
 #include "zifi/tang_vfs.hpp"
+#include "zifi/charset.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -183,22 +184,16 @@ bool TangVfs::toFatName(const char* utf8, char* output, size_t capacity) {
   memcpy(output, utf8, length + 1);
   return true;
 #else
+  // Разбор UTF-8 — общий (zifi/charset.h); кодовая страница тома — та, с которой собрана FatFs.
   size_t at = 0;
   const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8);
   while (*p != 0) {
-    uint32_t code = *p;
-    int extra = 0;
-    if (code >= 0xF0) { code &= 0x07; extra = 3; }
-    else if (code >= 0xE0) { code &= 0x0F; extra = 2; }
-    else if (code >= 0xC0) { code &= 0x1F; extra = 1; }
-    else if (code >= 0x80) { return false; }
-    ++p;
-    for (int i = 0; i < extra; ++i, ++p) {
-      if ((*p & 0xC0) != 0x80) {
-        return false;
-      }
-      code = (code << 6) | (*p & 0x3F);
+    uint32_t code = 0;
+    const size_t length = zm_utf8_decode(p, SIZE_MAX, &code);
+    if (length == 0) {
+      return false;                     // не UTF-8
     }
+    p += length;
     uint32_t fat = code;
     if (code >= 0x80) {
       fat = ff_uni2oem(code, FF_CODE_PAGE);
@@ -233,17 +228,11 @@ bool TangVfs::fromFatName(const char* fat, char* output, size_t capacity) {
         code = '?';
       }
     }
-    char bytes[3];
-    size_t n = 0;
-    if (code < 0x80) {
-      bytes[n++] = static_cast<char>(code);
-    } else if (code < 0x800) {
-      bytes[n++] = static_cast<char>(0xC0 | (code >> 6));
-      bytes[n++] = static_cast<char>(0x80 | (code & 0x3F));
-    } else {
-      bytes[n++] = static_cast<char>(0xE0 | (code >> 12));
-      bytes[n++] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-      bytes[n++] = static_cast<char>(0x80 | (code & 0x3F));
+    char bytes[4];
+    size_t n = zm_utf8_encode(code, bytes);   // сборка UTF-8 — общая (zifi/charset.h)
+    if (n == 0) {
+      bytes[0] = '?';
+      n = 1;
     }
     if (at + n >= capacity) {
       return false;
