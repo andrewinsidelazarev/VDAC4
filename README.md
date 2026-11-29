@@ -64,6 +64,7 @@ ESP32-S3-Zero-N8R8 и ЦАП PCM5102. ESP32-S3 подключена к Evo по 
 | [`Flasher`](Flasher) | первая прошивка платы по USB: программа для Windows [`VDAC4Flasher.exe`](Flasher/VDAC4Flasher.exe) шьёт ESP32-S3, BL616 и flash ПЛИС Tang прошивками с GitHub, перед записью сохраняя прежние в `Backup` |
 | [`Console`](Console) | журнал ESP по сети: программа для Windows [`VDAC4Console.exe`](Console/VDAC4Console.exe) сама находит плату, показывает вывод ESP вживую и сохраняет его в файл |
 | [`TS-Config`](TS-Config) | прошивка самой Evo: TS-Config для VDAC2 с SPI 28 МГц, с которой проверялась плата ([`zxevo_fw_vdac2-spi28.bin`](TS-Config/zxevo_fw_vdac2-spi28.bin), ставится как `ZXEVO_FW.BIN` с SD) |
+| [`demo`](demo) | демы VDAC4 — приложения ESP с исходниками и готовыми SPG: BOING (шарик на FT812), DEMO3D (тор и кубы на 3D-командах BL616), WALL-E (комната с роботом и замером FPS) |
 | [`Tang Nano 20k/Cores`](Tang%20Nano%2020k/Cores) | все ядра Tang и их установка; ядра для карты Tang — ZX Spectrum Next и NES / Денди со слоями ESP, их исходники (GPL-3.0) и правка ROM NextZXOS |
 
 Что нужно на стороне Evo — в

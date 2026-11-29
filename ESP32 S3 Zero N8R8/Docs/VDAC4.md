@@ -224,8 +224,8 @@ SPI, — поэтому сам он проверкой не охвачен, ка
 | `WC Update/build/vdac4/VDAC4WCU.WMF` | плагин WC: проверка и обновление Wild Commander с GitHub |
 | `Video Settings/build/vdac4/VDAC4VID.WMF` | плагин WC: настройки видеотракта Tang Nano 20K — экранное меню Tang поверх HDMI с клавиатуры Evo, своего окна нет (с 1.1; нужны ядро Tang 1.3 и прошивка `vdac4-0.1.73`; с ядром 1.10 и `vdac4-0.1.75` меню рисует ESP в оверлей Tang) |
 | `ZiFi SPG/build/zifi.spg` | каталоги сайтов и загрузка файлов |
-| `ESP App SPG/build/BOING.SPG` | дема «прыгающий шарик» на FT812 со звуком: SPG с `BOING.ELF` внутри грузит приложение в ESP и запускает его — ESP хост FT812 (нужны `vdac4-0.1.76` и ядра Tang 1.12 multiboot; [README](../Network/ESP%20App%20SPG/README.md)) |
-| `ESP App SPG/build/DEMO3D.SPG` | 3D-дема: тор и кубы на орбите считает сопроцессор BL616 своими 3D-командами (прошивка BL616 3), ESP — хост FT812; нужно то же, что для BOING ([README](../../../demo/demo3d/README.md)) |
+| `../../demo/boing/_SD/BOING.SPG` | дема «прыгающий шарик» на FT812 со звуком: SPG с `BOING.ELF` внутри грузит приложение в ESP и запускает его — ESP хост FT812 (нужны `vdac4-0.1.76` и ядра Tang 1.12 multiboot; [README](../../demo/boing/README.md)) |
+| `../../demo/demo3d/_SD/DEMO3D.SPG` | 3D-дема: тор и кубы на орбите считает сопроцессор BL616 своими 3D-командами (прошивка BL616 3), ESP — хост FT812; нужно то же, что для BOING ([README](../../demo/demo3d/README.md)) |
 | `modules/out/*.ELF` | модули ESP проигрывателя (на карту в `/WC/ESP`) |
 
 У плагинов платы свои имена файлов (`VDAC4…`); в меню Wild Commander они тоже

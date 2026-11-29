@@ -1,0 +1,5 @@
+/build/
+/launcher/build/
+/launcher/_spg/*
+/sdkconfig.old
+/managed_components/

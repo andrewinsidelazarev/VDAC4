@@ -62,8 +62,9 @@
 | [`Weather screensaver/build/vdac4/VDAC4WTH.WMF`](Weather%20screensaver/build/vdac4/VDAC4WTH.WMF) | `/WC` | заставка: часы, календарь, погода |
 | [`Weather screensaver VDAC2/build/vdac4/VDAC4WT2.WMF`](Weather%20screensaver%20VDAC2/build/vdac4/VDAC4WT2.WMF) | `/WC` | та же заставка в 1024×768 на FT812 |
 | [`UNZIP4/build/vdac4/UNZIP4.WMF`](UNZIP4/build/vdac4/UNZIP4.WMF) | `/WC` | распаковка ZIP и RAR на ESP; модули `UNZIP4.ELF`, `UNRAR4.ELF` из [`../Sound/modules/out`](../Sound/modules/out) — в `/WC/ESP` ([README](UNZIP4/README.md)) |
-| [`ESP App SPG/build/BOING.SPG`](ESP%20App%20SPG/build/BOING.SPG) | любая папка | дема «прыгающий шарик» на FT812: грузит `BOING.ELF` в ESP и запускает, ESP — хост FT812 ([README](ESP%20App%20SPG/README.md)) |
-| [`ESP App SPG/build/DEMO3D.SPG`](ESP%20App%20SPG/build/DEMO3D.SPG) | любая папка | 3D-дема: тор и кубы считает сопроцессор BL616 (прошивка BL616 3), ESP — хост FT812 ([README](../../../demo/demo3d/README.md)) |
+| [`../../demo/boing/_SD/BOING.SPG`](../../demo/boing/_SD/BOING.SPG) | любая папка | дема «прыгающий шарик» на FT812: грузит `BOING.ELF` в ESP и запускает, ESP — хост FT812 ([README](../../demo/boing/README.md), запускатель — [ESP App SPG](ESP%20App%20SPG/README.md)) |
+| [`../../demo/demo3d/_SD/DEMO3D.SPG`](../../demo/demo3d/_SD/DEMO3D.SPG) | любая папка | 3D-дема: тор и кубы считает сопроцессор BL616 (прошивка BL616 3), ESP — хост FT812 ([README](../../demo/demo3d/README.md)) |
+| [`../../demo/WALL-E/_SD/ROOMTEST.SPG`](../../demo/WALL-E/_SD/ROOMTEST.SPG) | любая папка | 3D-комната с роботом и лампой (WALL-E): сцену считает BL616, на экране — FPS и время кадра ([README](../../demo/WALL-E/README.md)) |
 | [`tools/esp_info_vdac4.sna`](tools/esp_info_vdac4.sna) | `/zifi/tools` | проверка связи с ESP и сведения о прошивке, без Wi-Fi |
 | [`tools/update_vdac4.sna`](tools/update_vdac4.sna) | `/zifi/tools` | открывает порт обновления прошивки по сети |
 | [`tools/dma_probe_vdac4.sna`](tools/dma_probe_vdac4.sna) | `/zifi/tools` | обмен с ESP через DMA TS-Config в обе стороны |

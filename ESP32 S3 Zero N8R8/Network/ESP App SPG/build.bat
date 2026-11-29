@@ -8,11 +8,11 @@ rem файл есть или в аргументе указана папка. Ф
 rem имена 8.3 (сами файлы лежат на карте Evo в папке приложения, в SPG их нет).
 rem Дополнительные модули ELF (module_open_ex) — пути к ИМЯ.ELF, можно с «+» впереди: в SPG,
 rem в ESP — после главного ELF; не взяла ESP — запуск без модуля.
-rem По умолчанию — дема BOING (demo\boing\build\app\BOING.ELF рабочего дерева; demo\boing\build.bat).
+rem По умолчанию — дема BOING (demo\boing\build\app\BOING.ELF корня VDAC4; demo\boing\build.bat).
 
 set "HERE=%~dp0"
 set "ELF=%~1"
-if "%ELF%"=="" set "ELF=%HERE%..\..\..\..\demo\boing\build\app\BOING.ELF"
+if "%ELF%"=="" set "ELF=%HERE%..\..\..\demo\boing\build\app\BOING.ELF"
 rem путь — полный: дальше build.bat меняет текущую папку
 for %%I in ("%ELF%") do set "ELF=%%~fI"
 set "CORE="

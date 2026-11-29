@@ -1,0 +1,5 @@
+# Сборка ESP-IDF и проверок на ПК (WALL-E — своим .gitignore)
+build/
+managed_components/
+sdkconfig.old
+test/out/

@@ -3,8 +3,10 @@
 Программа SPG для ZX Evolution (TS-Config) с платой VDAC4: грузит в ESP32-S3 приложение
 в формате ELF и запускает его. Исходник один на все приложения: имя, длину и сам ELF
 задаёт сборка, своего кода у каждого приложения на Z80 нет. Приложения — демы
-[`BOING.ELF`](../../../../demo/boing/README.md) (шарик Boing Ball Amiga на FT812) и
-[`DEMO3D.ELF`](../../../../demo/demo3d/README.md) (тор и кубы — 3D-команды сопроцессора BL616).
+[`BOING.ELF`](../../../demo/boing/README.md) (шарик Boing Ball Amiga на FT812) и
+[`DEMO3D.ELF`](../../../demo/demo3d/README.md) (тор и кубы — 3D-команды сопроцессора BL616), а также
+[`ROOMTEST.ELF`](../../../demo/WALL-E/README.md) (WALL-E — комната с роботом). Их исходники и готовые
+SPG — в [`demo/`](../../../demo/README.md) корня репозитория.
 
 ELF лежит внутри SPG: загрузчик SPG кладёт его в страницы памяти с `#20`, и искать
 файл на карте не нужно. Копия `ИМЯ.ELF`, которую сборка кладёт рядом со `ИМЯ.SPG`, для
@@ -162,8 +164,8 @@ ZX до запуска приложения не читается. Страни�
 ## Сборка
 
 ```powershell
-& ".\build.bat"                      # BOING: ..\..\..\..\demo\boing\build\app\BOING.ELF
-& ".\build.bat" ..\..\..\..\demo\demo3d\build\app\DEMO3D.ELF   # -> build\DEMO3D.SPG (ELF и SPG сразу — demo\demo3d\build.bat)
+& ".\build.bat"                      # BOING: ..\..\..\demo\boing\build\app\BOING.ELF
+& ".\build.bat" ..\..\..\demo\demo3d\build\app\DEMO3D.ELF   # -> build\DEMO3D.SPG (ELF и SPG сразу — demo\demo3d\build.bat)
 & ".\build.bat" путь\к\ИМЯ.ELF       # любое приложение -> build\ИМЯ.SPG
 & ".\build.bat" путь\к\ИМЯ.ELF путь\к\ЯДРО.BIN   # приложение со своим ядром ПЛИС в том же SPG
 & ".\build.bat" путь\к\Q2.ELF PAK0.PAK PAK1.PAK   # с файлами данных (только имена 8.3)
