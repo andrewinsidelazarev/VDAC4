@@ -696,9 +696,10 @@ class CoreTests(unittest.TestCase):
         # список: «Reading folder...», затем строки — имена в CP866, текущий не отмечен (его нет)
         self.assertIn(b'Reading folder...', e.lists[0])
         rows = e.lists[1][9:].split(b'\0')
-        self.assertIn('Супер клип'.encode('cp866'), rows)
-        self.assertIn('Ёлка'.encode('cp866'), rows)
-        self.assertNotIn(b'XVID', rows)
+        # список общий (AVI и TGV, 29.11.2026): имена — с расширением
+        self.assertIn('Супер клип.avi'.encode('cp866'), rows)
+        self.assertIn('Ёлка.avi'.encode('cp866'), rows)
+        self.assertNotIn(b'XVID.AVI', rows)
         self.check_exit(m)
 
     def test_sd2_video_fed_by_esp(self):
@@ -853,9 +854,10 @@ class CoreTests(unittest.TestCase):
         page = e.lists[1]
         sel = page[5]
         rows = page[9:].split(b'\0')[1:10] + e.rows_frames[0][1:].split(b'\0')[:-1]
-        sfn = {'01 intro': b'01INTR~1AVI', 'A very long video file name that exceeds the limit': b'AVERYL~1AVI',
-               'alpha video': b'ALPHAV~1AVI', 'BETA': b'BETA    AVI', 'GAMMA': b'GAMMA   AVI',
-               'Zeta clip': b'ZETACL~1AVI'}
+        sfn = {'01 intro.avi': b'01INTR~1AVI',
+               'A very long video file name that exceeds the limit.avi': b'AVERYL~1AVI',
+               'alpha video.avi': b'ALPHAV~1AVI', 'BETA.AVI': b'BETA    AVI', 'GAMMA.AVI': b'GAMMA   AVI',
+               'Zeta clip.avi': b'ZETACL~1AVI'}
 
         def obj(row):
             cluster = files[sfn[row.decode('cp866')]][0]
@@ -887,7 +889,7 @@ class CoreTests(unittest.TestCase):
         m.dir_cluster = m.add_object(bytes(d), eoc=True)
         self.run_core(m)
         rows = m.elf.lists[1][9:].split(b'\0')
-        self.assertIn(name.replace('_', ' ').encode('cp866'), rows, rows)
+        self.assertIn((name.replace('_', ' ') + '.avi').encode('cp866'), rows, rows)
         self.check_exit(m)
 
     def test_list_rows_whole_names_in_two_frames(self):
@@ -911,8 +913,8 @@ class CoreTests(unittest.TestCase):
         rest = e.rows_frames[0][1:].split(b'\0')[:-1]
         rows = first + rest
         self.assertEqual(len(rows), page[1], 'все строки страницы')
-        self.assertIn('A very long video file name that exceeds the limit'.encode('cp866'), rows)
-        self.assertIn('Супер клип'.encode('cp866'), rows)
+        self.assertIn('A very long video file name that exceeds the limit.avi'.encode('cp866'), rows)
+        self.assertIn('Супер клип.avi'.encode('cp866'), rows)
         self.check_exit(m)
 
     def test_pause_holds_the_core_and_tells_esp(self):
@@ -1131,8 +1133,9 @@ class CoreTests(unittest.TestCase):
         sel = e.lists[2][5]
         rows = e.lists[2][9:].split(b'\0')
         chosen = rows[1 + sel - e.lists[2][3]]   # [0] — сообщение (пусто)
-        names = {'01 intro': b'01INTR~1AVI', 'A very long video file name that exceeds the limit': b'AVERYL~1AVI',
-                 'alpha video': b'ALPHAV~1AVI', 'BETA': b'BETA    AVI'}
+        names = {'01 intro.avi': b'01INTR~1AVI',
+                 'A very long video file name that exceeds the limit.avi': b'AVERYL~1AVI',
+                 'alpha video.avi': b'ALPHAV~1AVI', 'BETA.AVI': b'BETA    AVI'}
         sfn = names.get(chosen.decode('cp866'))
         self.assertIsNotNone(sfn, chosen)
         cluster, size = files[sfn]

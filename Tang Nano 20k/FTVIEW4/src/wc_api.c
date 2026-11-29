@@ -163,8 +163,8 @@ bool wc_rewind() __sdcccall(0) __naked
 }
 #endif
 
-#ifdef FTVIEW_CORE_BANK
-// Файлы /WC/ESP (VIDEO.ELF, core.c). IX — кадр вызывающей функции SDCC: сохраняется.
+#if defined(FTVIEW_CORE_BANK) || defined(FTVIEW_TGV_BANK)
+// Файлы /WC/ESP (VIDEO.ELF — core.c, TGV.ELF — tgv.c). IX — кадр вызывающей функции SDCC: сохраняется.
 // API 57 STREAM: d — поток 0/1 (bc = #FFFF — выбрать) или подкоманда WC Improved: #FD — служебный
 // поток и каталог WC, #FE — клон потока панели в 0 и 1 (выбран 0), #FF — корень (после клона).
 // true — Z: можно работать.

@@ -558,6 +558,50 @@ void list_send(u8 shown, const char *msg)
   esp_call(VC_LIST, p, q - p, 1, ESP_POLLS);
 }
 
+// Страница WildDOS — снова в окне #0000. Экран WC при уходе с ядра (API 80 — видеостраница в окно
+// #0000 под палитру GEDPL, затем MNGV_PL) оставляет в окне видеостраницу (#6000 = #20), а прямой вход
+// GIPAG (#44D7) и проход FAT работают со страницей окна #0000: ролик, переданный другому банку, читался
+// из видеопамяти — разбор заголовка его отвергал (плата 29.11.2026: «Cannot display file, Reason 00»).
+// Поток WildDOS — #600B; так же окно ставит сам WC (MD20.ASM L6011_108: #6000 и порт #10AF).
+void wd_window() __naked
+{
+  __asm
+    ld a, (0x600B)
+    ld (0x6000), a
+    ld bc, #0x10AF
+    out (c), a
+    ret
+  __endasm;
+}
+
+// В другой банк кода без возврата — хвостом шлюза wc_video_bank (crt0.s, #BF6E): стек — входной WC
+// (переходы не копят его), общий кадр #BFE0 переносится, вход — main_dispatch того банка.
+void bank_go(u8 page) __naked
+{
+  page;
+  __asm
+    ld sp, (_ret_sp)
+    jp 0xBF6E
+  __endasm;
+}
+
+// Ролик i таблицы — следующим (avi.cluster/size). В общем списке есть и ролики TGV: их играет банк
+// TGV на ядре FT812 (слот 1). Ядро видео — назад в слот 0 (core_leave: EXIT, ждать TS-Config,
+// APP_STOP, экран WC): оттуда первый же обмен банка TGV с FT812 уводит Tang в слот 1. Напрямую из
+// слота 3 в слот 1 Tang не переходит — адрес перехода ядра видео — слот 0. Ролик — в AVI_FAR.
+void pick(u8 i)
+{
+  LIST_ENTRY *e = &LIST_E[i];
+  avi.cluster = e->cluster;
+  avi.size = e->size;
+  if (!e->tgv) return;
+  core_leave();
+  wc_map_buffer(1);
+  AVI_FAR->cluster = avi.cluster;
+  AVI_FAR->size = avi.size;
+  bank_go(16);
+}
+
 // Соседний ролик папки для PgDn/PgUp: список — тот же, что по Enter (банк списка читает каталог, без
 // окна: окно «Reading folder...» пользователь отверг, 28.10.2026; STATUS перед чтением — ESP считает
 // молчание плагина от него, а чтение каталога — доли секунды). true — avi.cluster/size — его; false —
@@ -568,15 +612,13 @@ bool core_neighbour(bool next)
   core_status(true);
   wc_map_buffer(1);
   *AVI_FAR = avi;
-  LIST_FAR->op = LIST_OP_READ;
+  LIST_FAR->op = LIST_OP_READ_ALL;
   far_call_core(LIST_PAGE, LIST_FAR);
   wc_map_buffer(1);
   n = LIST_FAR->count;
   i = LIST_FAR->sel;
   if (!LIST_FAR->ok || !n || (next ? i + 1 >= n : !i)) return false;
-  i = next ? i + 1 : i - 1;
-  avi.cluster = LIST_E[i].cluster;
-  avi.size = LIST_E[i].size;
+  pick(next ? i + 1 : i - 1);
   return true;
 }
 
@@ -591,7 +633,7 @@ bool core_list()
   list_send(1, "Reading folder...");
   wc_map_buffer(1);
   *AVI_FAR = avi;
-  LIST_FAR->op = LIST_OP_READ;
+  LIST_FAR->op = LIST_OP_READ_ALL;
   far_call_core(LIST_PAGE, LIST_FAR);
   wc_map_buffer(1);
   ls_count = LIST_FAR->count;
@@ -623,8 +665,7 @@ bool core_list()
       if (ls_count)
       {
         chosen = true;
-        avi.cluster = LIST_E[ls_sel].cluster;
-        avi.size = LIST_E[ls_sel].size;
+        pick(ls_sel);                      // TGV — банку TGV (отсюда не возвращается)
       }
       break;
     }
@@ -1012,20 +1053,26 @@ void core_skip()
   wc_exit(WC_EXIT);
 }
 
+// Ролик avi.cluster/size: разбор, ESP, ядро, плеер. Вернулась — ядром видео ролик не идёт.
+void core_enter()
+{
+  view_failed = 0;
+  fail_at = 0;
+  graphics_active = 0;
+  // Ролик для ядра: MJPEG до 2048×1536 (больше 1024×768 ядро 1.38 кладёт вдвое меньше).
+  // Иначе — путь FT812 (его отказ скажет сам); ролик с SD2 — окно с причиной.
+  core_why = 1;
+  if (!avi_rewind() || !avi_probe()) { view_failed = 0; return; }
+  if (core_start()) core_play();
+}
+
 void far_entry(void *p)
 {
   p;
   wc_map_buffer(1);
-  view_failed = 0;
-  fail_at = 0;
-  graphics_active = 0;
   avi_first();
-  // Ролик для ядра: MJPEG до 2048×1536 (больше 1024×768 ядро 1.38 кладёт вдвое меньше).
-  // Иначе — путь FT812 (его отказ скажет сам); ролик с SD2 — окно с причиной.
-  core_why = 1;
-  if (!avi_rewind() || !avi_probe()) { view_failed = 0; core_skip(); return; }
-  if (!core_start()) { core_skip(); return; }
-  core_play();
+  core_enter();
+  core_skip();
 }
 
 // WC входит только в банк изображений (#8000); эти имена нужны шлюзам crt0.s.
@@ -1036,6 +1083,23 @@ void main() __naked
   __endasm;
 }
 
+// Вход из банка TGV (tgv.c tg_to_avi, шлюз bank_go): в общем списке выбран ролик AVI — он в
+// AVI_FAR, Tang уже в слоте 0. Ядром видео он не пошёл — окно ошибки и выход в WC (пути FT812 отсюда
+// нет: он начинается в банке изображений).
 void main_dispatch()
 {
+  wd_window();
+  wc_map_buffer(1);
+  avi.cluster = AVI_FAR->cluster;
+  avi.size = AVI_FAR->size;
+  // Разбор заголовка (avi_probe) сверяет RIFF с filesize — длиной файла из общего кадра. Там длина
+  // прежнего ролика (TGV): AVI длиннее его разбор отвергал, и выходило окно «Cannot display file,
+  // Reason 00» (плата, 29.11.2026). Длина — выбранного ролика, как в core_open.
+  filesize = avi.size;
+  core_enter();
+  // Причина — в окне: «Reason 4N», N — шаг core_why (1 — ролик не для ядра видео, 2 — нет связи с
+  // ESP, 3 — нет /WC/ESP/VIDEO.ELF, 4 — VIDEO.ELF не запустился, 5 — ядро видео не встало, 6 —
+  // VIDEO.ELF не лёг в кэш ESP). Прежде выходило «Reason 00» — по нему шаг не узнать.
+  fail_at = 40 + core_why;
+  core_fail(LIST_OP_FILE);
 }

@@ -6,9 +6,16 @@
 // без «.avi», длинные обрезаются по ширине строки окна с «...».
 // Вверх/вниз (с автоповтором), PgUp/PgDn, Home/End — выбор, Enter — запуск
 // выбранного, Esc — назад к ролику.
+// Общий список (LIST_OP_PICK_ALL/READ_ALL, банки TGV и ядра видео) — оба формата: AVI с видео MJPG и
+// TGV с исправным заголовком; имена — с расширением, у записи — признак tgv; кадр под окном банка TGV
+// — с палитрой (PALETTED565).
 
 #include "avi_shared.h"
 #include "avi_list.h"
+
+// 1 — общий список (AVI и TGV). Признак — в блоке параметров (страница 1 в #C000 всё время работы
+// банка): DATA банка списка заполнена до байта. Ставит far_entry по номеру операции.
+#define list_all (LIST_FAR->all)
 
 // Окно: рамка, строки списка. Имя — от WX0 + 28 до WX1 - 28: те же 16 точек
 // от краёв полосы выбора, что и слева.
@@ -32,7 +39,9 @@
 // Конец таблицы (#F2C0) не должен дойти до #FE00 — проверяет тест списка.
 __at (0xCC00) LIST_ENTRY list_e[LIST_MAX];
 u8 list_count, list_sel, list_top;
-LIST_ENTRY list_tmp;
+// Запись для перестановки при сортировке — в той же странице 1 за блоками параметров (#FE80…#FEFC):
+// в DATA банка для неё (125 байт) места нет.
+__at (0xFE80) LIST_ENTRY list_tmp;
 
 // Кластер активного каталога WC: вход ядра #4021 (TLSTCAT) копирует LSTCAT
 // по адресу DE. Им же пользуется сам WC.
@@ -180,7 +189,9 @@ void dir_entry(u8 *e)
         lfn[(seq - 1) * 13 + i] = e[lfn_at[i]] | e[lfn_at[i] + 1] << 8;
     return;
   }
-  if (!(a & 0x18) && e[8] == 'A' && e[9] == 'V' && e[10] == 'I')
+  // *.AVI — всегда, *.TGV — только в общем списке.
+  u8 tgv = list_all && e[8] == 'T' && e[9] == 'G' && e[10] == 'V';
+  if (!(a & 0x18) && (tgv || (e[8] == 'A' && e[9] == 'V' && e[10] == 'I')))
   {
     u32 c = (u32)*(u16*)(e + 20) << 16 | *(u16*)(e + 26);
     // Таблица полна — дальше только текущий ролик, на место последнего:
@@ -193,21 +204,30 @@ void dir_entry(u8 *e)
     nm_e = &list_e[list_count++];
     nm_e->cluster = c;
     nm_e->size = *(u32*)(e + 28);
+    nm_e->tgv = tgv;
     nm_n = nm_key_n = nm_cut = 0;
     memset(nm_e->key, 0, sizeof nm_e->key);
-    // «.avi» не показываем: в списке и так только AVI.
+    // «.avi» не показываем в списке одних AVI: там и так только они. В общем списке расширение
+    // остаётся: по нему видно формат ролика.
     if (lfn_ok && sfn_sum(e) == lfn_sum)
     {
       u8 n = 0;
       while (n < LFN_MAX && lfn[n] && lfn[n] != 0xFFFF) ++n;
-      if (n > 4 && lfn[n - 4] == '.' && (lfn[n - 3] | 32) == 'a' &&
+      if (!list_all && n > 4 && lfn[n - 4] == '.' && (lfn[n - 3] | 32) == 'a' &&
           (lfn[n - 2] | 32) == 'v' && (lfn[n - 1] | 32) == 'i') n -= 4;
       for (i = 0; i < n; ++i) nm_char(lfn[i]);
     }
     else
-      // Короткое имя — без расширения. Первый байт #E5 (в CP866 — «х») FAT
-      // хранит как #05.
+    {
+      // Короткое имя — без расширения (в общем списке — с ним). Первый байт #E5 (в CP866 — «х»)
+      // FAT хранит как #05.
       for (i = 0; i < 8 && e[i] != ' '; ++i) nm_char(cp866(i || e[0] != 5 ? e[i] : 0xE5));
+      if (list_all)
+      {
+        nm_char('.');
+        for (i = 8; i < 11; ++i) nm_char(e[i]);
+      }
+    }
     nm_fit();
   }
   lfn_ok = 0;
@@ -251,11 +271,15 @@ u8 buf_codec()
   return 2;
 }
 
-// Тот же кодек для ролика списка: его начало нужно ещё прочитать.
-u8 file_codec(u32 *cluster)
+// Тот же кодек для ролика списка: его начало нужно ещё прочитать. TGV — 1, если заголовок исправен:
+// строк в кадре чётное число от 2 до 256 (как проверяет банк TGV).
+u8 file_codec(LIST_ENTRY *le)
 {
-  if (!wc_gipag(cluster) || wc_load512(fs_buf, 1) != (u16)fs_buf + 512) return 2;
-  return buf_codec();
+  u16 lines;
+  if (!wc_gipag(&le->cluster) || wc_load512(fs_buf, 1) != (u16)fs_buf + 512) return 2;
+  if (!le->tgv) return buf_codec();
+  lines = *(u16*)(fs_buf + 32);
+  return lines && lines <= 256 && !(lines & 1);
 }
 
 void list_sort()
@@ -275,8 +299,14 @@ bool list_show(LIST_SHARED *p, const char *msg)
   u8 i;
   ft_ccmd_start(LIST_CMD);
   ft_Dlstart(); ft_Clear(1, 1, 1);
-  // Кадр под окном — так же, как его показывает плеер.
-  ft_SetBitmap(p->address, FT_RGB565, AVI_FAR->width, AVI_FAR->height);
+  // Кадр под окном — так же, как его показывает плеер (банк TGV — с палитрой, PALETTED565).
+  if (list_all)
+  {
+    ft_PaletteSource(p->palette);
+    ft_BitmapSource(p->address);
+    ft_BitmapLayout(FT_PALETTED565, AVI_FAR->width, AVI_FAR->height);
+  }
+  else ft_SetBitmap(p->address, FT_RGB565, AVI_FAR->width, AVI_FAR->height);
   ft_BitmapSize(FT_BILINEAR, FT_BORDER, FT_BORDER, p->view.w, p->view.h);
   ft_BitmapTransformA(p->view.ta); ft_BitmapTransformE(p->view.te);
   ft_Begin(FT_BITMAPS);
@@ -345,7 +375,7 @@ bool list_load()
   bool ok = dir_read();
   u8 i;
   for (i = 0; i < list_count; )
-    if (file_codec(&list_e[i].cluster) == 1) ++i;
+    if (file_codec(&list_e[i]) == 1) ++i;
     else list_e[i] = list_e[--list_count];
   list_sort();
   for (i = 0; i < list_count; ++i)
@@ -388,7 +418,7 @@ void list_run(LIST_SHARED *p)
     list_top = list_sel > ROWS / 2 ? list_sel - ROWS / 2 : 0;
     if (list_count > ROWS && list_top > list_count - ROWS) list_top = list_count - ROWS;
     if (!ok) msg = "Cannot read the folder";
-    else if (!list_count) msg = "No MJPEG AVI files here";
+    else if (!list_count) msg = list_all ? "No videos here" : "No MJPEG AVI files here";
     // Клавиша, открывшая список (Enter), ещё нажата: prev = все биты, в
     // счёт идут только новые нажатия. Окно перерисовывается при смене выбора.
     for (redraw = true;;)
@@ -414,6 +444,7 @@ void list_run(LIST_SHARED *p)
         if (list_count)
         {
           p->chosen = 1;
+          p->kind = list_e[list_sel].tgv;
           AVI_FAR->cluster = list_e[list_sel].cluster;
           AVI_FAR->size = list_e[list_sel].size;
         }
@@ -508,10 +539,12 @@ u8 vdac4_probe()
 
 void far_entry(LIST_SHARED *p)
 {
-  if (p->op == LIST_OP_BG_STEP) bg_step();
-  else if (p->op == LIST_OP_BG_START) bg_start();
-  else if (p->op == LIST_OP_PICK) list_run(p);
-  else if (p->op == LIST_OP_READ) list_read(p);
+  u8 op = p->op;
+  list_all = op == LIST_OP_PICK_ALL || op == LIST_OP_READ_ALL;
+  if (op == LIST_OP_BG_STEP) bg_step();
+  else if (op == LIST_OP_BG_START) bg_start();
+  else if (op == LIST_OP_PICK || op == LIST_OP_PICK_ALL) list_run(p);
+  else if (op == LIST_OP_READ || op == LIST_OP_READ_ALL) list_read(p);
   else if (p->op == LIST_OP_MJPEG) p->chosen = buf_codec() != 0;
   else if (p->op == LIST_OP_VDAC4) p->chosen = vdac4_probe();
   else list_message(p->op, p->code);

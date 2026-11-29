@@ -21,6 +21,9 @@ typedef struct
   u8 code;            // вход: место отказа плеера для окна сообщения
   u8 count, sel;      // LIST_OP_READ: роликов в таблице и место текущего
   u8 ok;              // LIST_OP_READ: 0 — каталог не прочитался
+  u32 palette;        // LIST_OP_PICK_ALL: палитра кадра под окном (RAM_G, PALETTED565)
+  u8 all;             // 1 — операция *_ALL (ставит сам банк списка: в его DATA нет ни байта)
+  u8 kind;            // выход LIST_OP_PICK_ALL: выбран ролик TGV (1) или AVI (0)
 } LIST_SHARED;
 
 #define LIST_FAR ((LIST_SHARED*)0xFE00)
@@ -38,6 +41,7 @@ typedef struct
   u32 cluster, size;
   u8 key[16];         // ключ сортировки: латиница заглавными, кириллица — #80+номер
   char name[NAME_MAX + 4];  // имя на экране: ASCII, кириллица транслитом (LIST_OP_READ — CP866)
+  u8 tgv;             // 1 — ролик TGV (общий список *_ALL), 0 — AVI
 } LIST_ENTRY;
 #define LIST_E ((LIST_ENTRY*)0xCC00)
 
@@ -52,6 +56,13 @@ typedef struct
 #define LIST_OP_READ 6    // каталог в таблицу без окна, имена в CP866: банк ядра видео (список рисует ESP)
 #define LIST_OP_BG_START 7  // фоновая таблица перемотки ролика из AVI_FAR (core_bg.c): с начала
 #define LIST_OP_BG_STEP 8   // один короткий шаг её построения
+// Общий список — оба формата (29.11.2026): AVI с видео MJPG и TGV с исправным заголовком, имена — с
+// расширением (по нему видно формат), у записи — признак tgv. PICK_ALL — окно банка TGV (кадр под
+// окном — PALETTED565, палитра — palette, размер — AVI_FAR->width/height; kind — формат выбранного);
+// READ_ALL — таблица без окна (банк ядра видео: окно рисует ESP; банк TGV: соседний ролик). Ролик не
+// своего формата плеер отдаёт другому банку (core.c pick, tgv.c tg_to_avi).
+#define LIST_OP_PICK_ALL 9
+#define LIST_OP_READ_ALL 10
 
 // Фоновая таблица перемотки банка ядра видео (core_bg.c): банк списка строит её по idx1 мелкими
 // шагами, пока ролик идёт (банк ядра зовёт шаг, когда кэш потока полон). Записи — в страницах

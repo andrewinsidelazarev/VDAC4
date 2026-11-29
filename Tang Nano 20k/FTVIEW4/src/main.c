@@ -12,7 +12,8 @@
 
 #include <build_id.h>
 #include <wc_api.c>
-#if !defined(FTVIEW_VIDEO_BANK) && !defined(FTVIEW_LIST_BANK) && !defined(FTVIEW_CORE_BANK)
+#if !defined(FTVIEW_VIDEO_BANK) && !defined(FTVIEW_LIST_BANK) && !defined(FTVIEW_CORE_BANK) && \
+    !defined(FTVIEW_TGV_BANK)
 #include <esp32.c>
 #endif
 
@@ -84,6 +85,7 @@ void core_try();                            // банк ядра видео и �
 void far_call(u8 page, void *param);
 void far_call_img(u8 page, void *param);   // из банка изображений (crt0.s)
 void far_call_core(u8 page, void *param);  // из банка ядра видео (crt0.s)
+void far_call_tgv(u8 page, void *param);   // из банка TGV (crt0.s)
 
 // Признак неудачной загрузки текущего файла. Сбрасывается при входе в плагин;
 // нужен для общего выхода в WC после ошибки чтения, формата или сопроцессора.
@@ -185,6 +187,9 @@ bool fifo_flush()
 // Банк ядра видео VDAC4 (страница 11): AVI через ядро видео Tang и VIDEO.ELF
 // на ESP — поток, клавиши, перемотка; панель, список и звук рисует и играет ESP.
 #include "core.c"
+#elif defined(FTVIEW_TGV_BANK)
+// Банк TGV (страница 16): ролики TGV (видео TS-Config) на ядре FT812, звук MP3 — ESP (TGV.ELF).
+#include "tgv.c"
 #else
 #include "gs_zx.c"
 
@@ -250,6 +255,7 @@ enum
   EXT_DLS,
   EXT_DXP,
   EXT_AVI,
+  EXT_TGV,    // банк TGV (страница 16): шлюз core_try выбирает его по этому номеру (5)
   EXT_XM,
   EXT_XMZ,
 };
@@ -898,9 +904,11 @@ void main_dispatch()
   // Переход выполняется до инициализации FT812. Шлюз восстанавливает входной
   // SP и не возвращается в старый банк: все пути выхода принадлежат видеобанку.
   // Драйвер GS загружается здесь: его код не занимает место видеобанка.
-  if (call_type == WC_CALL_EXT && file_ext == EXT_AVI)
+  if (call_type == WC_CALL_EXT && (u8)(file_ext - EXT_AVI) < 2)
   {
-    // VDAC4: сначала ядро видео (банк 11); вернулся — его нет, путь FT812.
+    // AVI или TGV (номера 4 и 5 подряд: в банке изображений место — на байты).
+    // VDAC4: сначала ядро видео (банк 11); вернулся — его нет, путь FT812. TGV шлюз отдаёт банку
+    // TGV (страница 16), и тот в банк изображений не возвращается: выход в WC — его.
     core_try();
     gs_loaded = gs_boot();
     graphics_active = 0;

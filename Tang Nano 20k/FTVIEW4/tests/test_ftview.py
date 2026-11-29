@@ -14,6 +14,10 @@ import sys
 import unittest
 
 import z80
+# Событие «конец кадра» у run(): в пакете z80 1.0b3 — 1, в 1.2.0 — 8 (там 1 — точка останова).
+# По нему идёт таймер WC #6009 (28.11.2026).
+FRAME_EVENT = getattr(z80.Z80Machine, '_END_OF_FRAME', 1)
+import z80_compat  # run() у точек останова — как в z80 1.0b3 (наблюдатели кадра)
 from PIL import Image
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -27,9 +31,9 @@ STUBS = ('_ft_write', '_ft_read', '_ft_rreg16', '_ft_rreg8', '_ft_rreg32',
 KERNEL_STUBS = {0x44A5: '@CURIT', 0x44D7: '@GIPAG', 0x4021: '@TLSTCAT'}
 # Банки кода в WMF: смещение секторного блока за заголовком, страница API 79
 # и физическая страница окна #8000 (PAGE2) в модели.
-BANK_OFFSET = {'image': 0, 'video': 16384, 'list': 32768, 'core': 49152}
-BANK_PAGE = {'image': 0x89, 'video': 0x92, 'list': 0x93, 'core': 0x94}
-BANK_BY_NUMBER = {0: 'image', 9: 'video', 10: 'list', 11: 'core'}
+BANK_OFFSET = {'image': 0, 'video': 16384, 'list': 32768, 'core': 49152, 'tgv': 65536}
+BANK_PAGE = {'image': 0x89, 'video': 0x92, 'list': 0x93, 'core': 0x94, 'tgv': 0x99}
+BANK_BY_NUMBER = {0: 'image', 9: 'video', 10: 'list', 11: 'core', 16: 'tgv'}
 # ПЗУ FT812 для модели: ROM_FONTROOT и ширины символов шрифта 28 (сняты с
 # эмулятора Bridgetek) — по ним банк списка обрезает имена.
 FONT_ROOT = 0x201EE0
@@ -459,9 +463,9 @@ class Machine:
         for a in watch:m.set_breakpoint(a)
         for _ in range(limit):
             m.ticks_to_stop=200000
-            event=m.run()
+            event=z80_compat.run(m)
             self.gs_sync(200000-int.from_bytes(bytes(m._StateBase__ticks_to_stop),'little'))
-            if event&1:m.memory[0x6009]=(m.memory[0x6009]+1)&255
+            if event&FRAME_EVENT:m.memory[0x6009]=(m.memory[0x6009]+1)&255
             if m.pc==0x7000:return
             if m.pc==0x6006:self.api()
             elif m.pc in self.stubs:self.stub(self.stubs[m.pc])
@@ -1129,7 +1133,7 @@ def list_volume(m,frame=None):
 
 # Строка окна списка под имя (WX1 - WX0 - 56) и размер записи таблицы.
 LIST_NAME_PX = 776
-LIST_ENTRY_SIZE = 124
+LIST_ENTRY_SIZE = 125        # 29.11.2026: + признак tgv (общий список AVI + TGV)
 LIST_NAME_MAX = 96
 TRANSLIT = ['a', 'b', 'v', 'g', 'd', 'e', 'zh', 'z', 'i', 'y', 'k', 'l', 'm', 'n', 'o', 'p',
             'r', 's', 't', 'u', 'f', 'kh', 'ts', 'ch', 'sh', 'shch', '', 'y', '', 'e', 'yu', 'ya']

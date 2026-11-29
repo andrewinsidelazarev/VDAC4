@@ -12,8 +12,10 @@ import subprocess
 from intelhex import IntelHex
 
 ROOT = Path(__file__).resolve().parent
-# Шлюзы crt0.s (_BANKSWITCH) с #BF68: одинаковые байты во всех банках.
-SWITCH_SIZE = 105
+# Шлюзы crt0.s (_BANKSWITCH) с #BF68: одинаковые байты во всех банках. До общего кадра #BFE0.
+SWITCH_SIZE = 118
+# Банк TGV (страница 16): шаблон панели hud_cmd — #B560…#B6DF, под обменом с ESP (ESP_LINK).
+TGV_HUD = 0xB560
 
 
 def compiler_path(path):
@@ -140,12 +142,13 @@ def build(out):
     link_sym = {n: int(a, 16) for n, a in re.findall(r'^(\w+):\s+EQU\s+0x([0-9A-F]+)',
                 (out/'core'/'esp_link.sym').read_text(), re.M)}
     assert link_sym['EspArgs'] == esp_link + 10 and esp_link + len(link_bin) <= esp_end, link_sym
-    # Банк списка роликов (страница 10) — окно выбора по Enter в плеере.
-    for bank, number in (('image', 0), ('video', 9), ('list', 10), ('core', 11)):
+    # Банк списка роликов (страница 10) — окно выбора по Enter в плеере. Банк TGV (страница 16) —
+    # ролики TGV на ядре FT812, звук — TGV.ELF на ESP: обмен с ESP — тот же блок, что у банка ядра.
+    for bank, number in (('image', 0), ('video', 9), ('list', 10), ('core', 11), ('tgv', 16)):
         (out/bank).mkdir(exist_ok=True)
         prefix = bank + '/'
         define = {9: ['-DFTVIEW_VIDEO_BANK'], 10: ['-DFTVIEW_LIST_BANK'],
-                  11: ['-DFTVIEW_CORE_BANK']}.get(number, [])
+                  11: ['-DFTVIEW_CORE_BANK'], 16: ['-DFTVIEW_TGV_BANK']}.get(number, [])
         run([compiler, *common, *inc, *define, '-c', compiler_path(ROOT/'src/main.c'),
              '-o', prefix+'main.rel'])
         link = [compiler, *common, '--code-loc', '0x8006', '--data-loc', '0xBD00',
@@ -167,15 +170,16 @@ def build(out):
         for name, addr in {'_fs_buf':0xC000, '_ret_sp':0xBFE0, '_ret_ix':0xBFE2,
                            '_ret_iy':0xBFE4, '_filesize':0xBFE6, '_file_ext':0xBFEA,
                            '_call_type':0xBFEB, '_gs_loaded':0xBFEC, '_ft_state':0xBFED,
-                           '_wc_video_bank':0xBF68, **({'_hud_cmd':0xBB80} if number == 9 else {})}.items():
+                           '_wc_video_bank':0xBF68, **({'_hud_cmd':0xBB80} if number == 9 else {}),
+                           **({'_hud_cmd':TGV_HUD} if number == 16 else {})}.items():
             assert symbols[name] == addr, (bank,name,symbols[name])
         for name,(addr,size) in layout.items():
             if not size:
                 continue
             if name in ('_CODE','_HOME'):
                 # Видеобанк держит шаблон HUD AVI в #BB80..#BCFF (hud_cmd), банк
-                # ядра видео — обмен с ESP с ESP_LINK.
-                limit = 0xBB80 if number == 9 else esp_link if number == 11 else 0xBD00
+                # ядра видео — обмен с ESP с ESP_LINK, банк TGV — шаблон панели с TGV_HUD и обмен с ESP.
+                limit = 0xBB80 if number == 9 else esp_link if number == 11 else TGV_HUD if number == 16 else 0xBD00
                 assert 0x8006 <= addr and addr+size <= limit, (bank,name,addr,size)
             elif name == '_DATA':
                 assert addr == 0xBD00 and addr+size <= 0xBF68, (bank,name,addr,size)
@@ -198,7 +202,7 @@ def build(out):
         # Полная страница содержит также закреплённый шлюз около её конца.
         ih.padding = 0  # детерминированное начальное состояние DATA в каждом банке
         payload = bytes(ih.tobinarray(start=0x8000,end=0xBFFF))
-        if number == 11:
+        if number in (11, 16):
             at = esp_link - 0x8000
             assert not any(payload[at:at+len(link_bin)])
             payload = payload[:at] + link_bin + payload[at+len(link_bin):]
@@ -215,12 +219,12 @@ def build(out):
         assert payloads[0][0x3F74:0x3F68+SWITCH_SIZE] == other[0x3F74:0x3F68+SWITCH_SIZE]
         # Вход #8003 ведёт в far_entry своего банка.
         assert payloads[0][3] == other[3] == 0xC3
-    run([compiler,*common,*inc,'-DN_BLK0=32','-DN_BLK9=32','-DN_BLK10=32','-DN_BLK11=32',
+    run([compiler,*common,*inc,'-DN_BLK0=32','-DN_BLK9=32','-DN_BLK10=32','-DN_BLK11=32','-DN_BLK16=32',
          compiler_path(ROOT/'src/wc_h.c'),'-o','header.hex'])
     hh = IntelHex(str(out/'header.hex'))
     header = bytes(hh.tobinarray(start=hh.minaddr(),end=hh.maxaddr()))
-    assert len(header) == 512 and header[34] == 16
-    assert header[36:46] == bytes([0,32,9,32,10,32,11,32,1,0])
+    assert len(header) == 512 and header[34] == 17
+    assert header[36:48] == bytes([0,32,9,32,10,32,11,32,16,32,1,0])
     binary = header+b''.join(payloads)
     # VDAC4: FTVIEW4.WMF, чтобы не путать с обычным FTVIEW.WMF (VDAC2)
     (out/'FTVIEW4.WMF').write_bytes(binary)
