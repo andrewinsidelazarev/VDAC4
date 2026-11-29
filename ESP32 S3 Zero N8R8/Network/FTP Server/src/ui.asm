@@ -14,6 +14,11 @@ UI_FIELD_FW     equ 30
 UI_FIELD_CLIENT equ 30
 UI_FIELD_LAST   equ 30
 UI_FIELD_PORT   equ 5
+UI_FIELD_ROOT   equ 16                  ; имя отдаваемого тома (0.18)
+UI_VOL_NAME_W   equ 16                  ; окно выбора тома: поле имени
+UI_VOL_DESC_W   equ 22                  ; и поле пояснения
+UI_VOL_W        equ 46                  ; ширина окна выбора: 44 знака внутри рамки
+        ASSERT 1+3+UI_VOL_NAME_W+UI_VOL_DESC_W+1+1 == UI_VOL_W-2, полоса — во всю ширину, по знаку поля
 
 ; Создать окно, сохранить закрываемую им область экрана и заполнить динамические
 ; поля начальными значениями.
@@ -41,6 +46,10 @@ Ui_Open:
         ld hl,UiFirmwareUnknown
         call Ui_SetFirmware
         call Ui_BuildPort
+        IFDEF ZIFI_SPI
+        xor a                            ; том по умолчанию — карта Evo (страница живёт между запусками)
+        call Ui_SetRoot
+        ENDIF
         ret
 
 ; Перерисовать содержимое окна с позиции (1,1) относительно его клиентской части.
@@ -158,6 +167,224 @@ Ui_BuildIp:
         jr .octet
 
         IFDEF ZIFI_SPI
+; (0.18) Выбор тома при старте сервера. Пользователь: «FTP сервер при старте если находит SD-Card
+; Tang и/или Flash Drive ESP должен выводить список выбора что расшаривать - ZX Evo, SD Card Tang,
+; USB Drive ESP32», «Если выбран ZX-Evo - расшарка как и раньше».
+; Вход: A — маска томов из ответа ESP (бит 0 — карта Evo, 1 — microSD Tang, 2 — флешка USB-C).
+; Кроме карты Evo ничего нет — окна нет, сразу A=0. Иначе — окно в стиле окна VDAC4 VFS: строки —
+; только тома, что есть; ↑↓ — выбор, Enter — отдать выбранный, Esc — выйти из плагина.
+; Выход: CF=0 и A — номер тома; CF=1 — Esc.
+Ui_ChooseVolume:
+        ld c,a
+        and %00000110
+        ret z                            ; одна карта Evo: A=0, CF=0
+        ld de,UiVolList
+        ld b,0                           ; сколько строк
+        xor a                            ; номер тома
+.collect:
+        srl c                            ; бит тома — в CF
+        jr nc,.absent
+        ld (de),a
+        inc de
+        inc b
+.absent:
+        inc a
+        cp FTP_VOLUMES
+        jr c,.collect
+        ld a,b
+        ld (UiVolRows),a
+        xor a
+        ld (UiVolSel),a                  ; полоса — на первой строке: карта Evo
+        call WC_WAITUP                   ; Enter, которым запустили плагин, — не выбор
+        ld ix,VolWindow
+        ld a,(UiVolRows)
+        add a,8
+        ld (ix+5),a                      ; высота: строки + 8, как у окна VDAC4 VFS
+        ld (ix+2),#FF                    ; центр текущего режима, как Ui_Open
+        ld (ix+3),#FF
+        ld (ix+8),0
+        ld (ix+9),0
+        call WC_PRWOW
+.draw:
+        call Ui_VolBuild
+        ld ix,VolWindow
+        ld hl,ProtoBuf
+        ld de,#0101
+        call WC_TXTPR
+.wait:
+        ei
+        halt
+        call WC_ESC
+        jr nz,.cancel
+        call WC_ENTER
+        jr nz,.chosen
+        call WC_DOWN
+        jr nz,.down
+        call WC_UP
+        jr z,.wait
+        ld a,(UiVolSel)
+        sub 1
+        jr c,.wait
+        jr .moved
+.down:
+        ld a,(UiVolRows)
+        ld b,a
+        ld a,(UiVolSel)
+        inc a
+        cp b
+        jr nc,.wait
+.moved:
+        ld (UiVolSel),a
+        jr .draw
+.chosen:
+        call .close
+        ld a,(UiVolSel)
+        ld e,a
+        ld d,0
+        ld hl,UiVolList
+        add hl,de
+        ld a,(hl)
+        or a                             ; CF=0
+        ret
+.cancel:
+        call .close
+        scf
+        ret
+.close:
+        call WC_WAITUP                   ; та же клавиша не уйдёт в WC
+        ld ix,VolWindow
+        jp WC_RRESB
+
+; Текст окна выбора — в ProtoBuf: пока окно открыто, ответов ESP плагин не ждёт. Каждая строка
+; выбора — одной ширины в обоих видах: полоса, ушедшая со строки, затирается целиком.
+Ui_VolBuild:
+        ld de,ProtoBuf
+        ld hl,UiVolHead
+        call CopyZNoTerm
+        ld b,0                           ; номер строки
+.row:
+        ld a,(UiVolRows)
+        cp b
+        jr z,.foot
+        ld a,' '                         ; поле слева — цветом окна
+        ld (de),a
+        inc de
+        ld a,(UiVolSel)
+        sub b
+        ld c,a                           ; 0 — строка под полосой
+        ld hl,UiVolBar                   ; полоса: чёрный по голубому и « ► »
+        jr z,.bar
+        ld hl,UiVolLead
+.bar:
+        call CopyZNoTerm
+        push bc
+        ld hl,UiVolList
+        ld c,b
+        ld b,0
+        add hl,bc
+        ld a,(hl)                        ; номер тома этой строки
+        call Ui_VolName
+        pop bc
+        call Ui_PutRow
+        ld hl,UiVolEnd                   ; пробел и новая строка
+        call CopyZNoTerm
+        inc b
+        jr .row
+.foot:
+        ld hl,UiVolFoot
+        call CopyZNoTerm
+        xor a
+        ld (de),a
+        ret
+
+; HL — строка тома A (0…2): [7,7][имя][5][пояснение],0.
+Ui_VolName:
+        add a,a
+        ld l,a
+        ld h,0
+        push de
+        ld de,UiVolNames
+        add hl,de
+        pop de
+        ld a,(hl)
+        inc hl
+        ld h,(hl)
+        ld l,a
+        ret
+
+; Строку HL до нуля — в DE; C=0 (строка под полосой) — без кодов цвета 1…9: строка полосы — одним
+; её цветом.
+Ui_PutRow:
+        ld a,(hl)
+        inc hl
+        or a
+        ret z
+        cp #0A
+        jr nc,.char
+        inc c
+        dec c
+        jr z,Ui_PutRow                   ; под полосой код пропустить
+.char:
+        ld (de),a
+        inc de
+        jr Ui_PutRow
+
+; Имя отдаваемого тома A (0…2) — в строку Root окна сервера.
+Ui_SetRoot:
+        call Ui_VolName
+        inc hl
+        inc hl                           ; за кодами цвета 7,7
+        ld de,UiRootField
+        ld b,UI_FIELD_ROOT
+        jp Ui_CopyField
+
+VolWindow:
+        db #81,0                         ; тень и рамка стиля 1 (двойная)
+        db #FF,#FF                       ; X,Y: центр
+        db UI_VOL_W,10                   ; высоту ставит Ui_ChooseVolume
+        db #17,0                         ; белые знаки по синему, как окно сервера
+        dw 0
+        db 2,0                           ; разделитель ╟──╢ — над строкой клавиш
+        dw UiHeader
+        dw 0
+        dw 0
+UiVolHead:
+        db #0D
+        db #0E,7,7,"Share over FTP",#0D
+        db #0D,0
+UiVolBar:       db 6,1," ",#10," ",0
+UiVolLead:      db "   ",0
+UiVolEnd:       db " ",#0D,0
+; Тома: имя ярко-белым (7,7) в UI_VOL_NAME_W знаков, пояснение голубым (5) в UI_VOL_DESC_W
+UiVolEvo:
+.n:     db 7,7,"ZX Evo"
+        ds UI_VOL_NAME_W-($-.n-2),' '
+.d:     db 5,"card of the WC panel"
+        ds UI_VOL_DESC_W-($-.d-1),' '
+        db 0
+UiVolTang:
+.n:     db 7,7,"SD Card Tang"
+        ds UI_VOL_NAME_W-($-.n-2),' '
+.d:     db 5,"Tang microSD via ESP"
+        ds UI_VOL_DESC_W-($-.d-1),' '
+        db 0
+UiVolUsb:
+.n:     db 7,7,"USB Drive ESP32"
+        ds UI_VOL_NAME_W-($-.n-2),' '
+.d:     db 5,"ESP32 USB-C flash"
+        ds UI_VOL_DESC_W-($-.d-1),' '
+        db 0
+UiVolNames:     dw UiVolEvo,UiVolTang,UiVolUsb
+UiVolFoot:
+        db #0D                           ; пустая строка
+        db #0D                           ; строка разделителя (его рисует PRWOW)
+        db #0E,6,6,#18,#19,7," choose    "
+        db 6,6,"Enter",7," share    "
+        db 6,6,"Esc",7," exit",0
+UiVolList:      ds FTP_VOLUMES           ; номера томов по строкам окна
+UiVolRows:      db 0
+UiVolSel:       db 0
+
 ; Отказ запуска: включён VDAC4 VFS (как у SMB). Своё окно — только причина и что сделать; полей
 ; сервера нет, ESP не трогали. Закрывается любой клавишей (фон восстанавливает RRESB).
 Ui_VfsRefuse:
@@ -246,7 +473,14 @@ UiPortField:
 UiFirmwareField:
         ds UI_FIELD_FW,' '
         db #0D,#0D
+        IFDEF ZIFI_SPI
+        db "Root   : / of "
+UiRootField:
+        ds UI_FIELD_ROOT,' '
+        db #0D
+        ELSE
         db "Root   : /  (whole selected SD card)",#0D
+        ENDIF
         db "Access : read / write",#0D
         db "Data   : passive FTP (active fallback)",#0D,#0D
         db "Client : "
@@ -265,25 +499,18 @@ UiStageZifi:       db "Detecting ESP",0
         ELSE
 UiStageZifi:       db "Detecting ZiFi",0
         ENDIF
-UiStageWifiSync:   db "Waiting for ESP (READY)",0
 UiStageWifiJoin:   db "Connecting to Wi-Fi",0
-UiStageDhcp:       db "Waiting for IP address",0
 UiStageFtp:        db "Starting FTP listener",0
 UiWifiWaiting:     db "Wi-Fi [................]   0%",0
-UiStageStopping:   db "Stopping",0
 UiErrorSd:         db "ERROR: no readable SD volume",0
 UiErrorDir:        db "ERROR: /zifi directory missing",0
 UiErrorIni:        db "ERROR: /zifi/zifi.ini missing",0
 UiErrorConfig:     db "ERROR: invalid zifi.ini",0
-UiErrorSsid:       db "ERROR: SSID missing or empty",0
-UiErrorPassword:   db "ERROR: password key missing",0
         IFDEF ZIFI_SPI
 UiErrorNoZifi:     db "ERROR: no ESP on the SPI",0
         ELSE
 UiErrorNoZifi:     db "ERROR: ZiFi not detected",0
         ENDIF
-UiErrorWifi:       db "ERROR: Wi-Fi connection failed",0
-UiErrorIp:         db "ERROR: no DHCP IP address",0
 UiErrorServer:     db "ERROR: FTP listener failed",0
 UiErrorFirmware:   db "ERROR: ESP does not answer (no READY)",0
 UiClientNone:      db "not connected",0

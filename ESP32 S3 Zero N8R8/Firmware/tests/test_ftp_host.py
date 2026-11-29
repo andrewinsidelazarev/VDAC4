@@ -9,9 +9,20 @@ Wi-Fi — сокеты Windows. Клиент — обычный ftplib.
 записывает дату в файл; что пояс из zifi.ini сдвигает UTC в нужную сторону.
 С эмулятором старых плагинов (ZIFI_SIM_NO_DATES) сервер обязан обходиться без
 дат и отказывать в MFMT, не трогая файл: старый FTP-плагин понял бы режим
-OPEN=3 как запись и удалил бы его. Без Visual Studio Build Tools тесты
-пропускаются.
+OPEN=3 как запись и удалил бы его.
+
+RMD (0.1.184) удаляет каталог со всем содержимым: файлы по одному, подкаталоги снизу вверх, в
+обход «.» и «..», и больше имён, чем помещается в один проход; первый отказ удаления
+останавливает обход. Со старым плагином (без байта возможностей в FTP_START) RMD отказывает, не
+тронув ни одного файла: тот плагин каталог по DELETE не найдёт, и дерево опустело бы, а папка
+осталась. Без Visual Studio Build Tools тесты пропускаются.
+
+LIST и NLST (0.1.184) разбирают аргумент как «ls»: ключи «-la», путь каталога, путь файла, маска в
+последнем компоненте; записей «.» и «..» (их отдаёт FINDNEXT WC) в них нет. Проверка WinINet — им
+пользуется Проводник Windows: FtpFindFirstFile по подпапке и удаление папки так, как его делает
+Проводник (обход на стороне клиента).
 """
+import ctypes
 import datetime
 import ftplib
 import io
@@ -40,8 +51,15 @@ SOURCES = [
     ('src/protocol.cpp', 'protocol.obj'),
     ('src/z80_transport.cpp', 'z80_transport.obj'),
     ('src/fat_time.cpp', 'fat_time.obj'),
+    # тома «SD Card Tang» и «USB Drive ESP32» (0.1.184): TangVfs прошивки над FatFs на образах
+    ('src/tang_vfs.cpp', 'tang_vfs.obj'),
+    ('tools/host_smb/host_fatfs.cpp', 'host_fatfs.obj'),
 ]
-INCLUDES = ['tools/host_ftp/stubs', 'tests/stubs_host', 'include', 'tools/host_smb']
+INCLUDES = ['tools/host_ftp/stubs', 'tests/stubs_host', 'include', 'tools/host_smb',
+            'components/fatfs/src', 'tools/host_smb/fatfs_host']
+# FatFs (язык C) — отдельным проходом, заглушки FreeRTOS для C — в fatfs_host/c (как host_smb)
+FATFS = [('components/fatfs/src/ff.c', 'ff.obj'), ('components/fatfs/src/ffunicode.c', 'ffunicode.obj')]
+FATFS_INCLUDES = ['tools/host_smb/fatfs_host/c', 'tools/host_smb/fatfs_host', 'components/fatfs/src']
 
 
 def build_host_ftp() -> pathlib.Path | None:
@@ -55,7 +73,11 @@ def build_host_ftp() -> pathlib.Path | None:
     lines = ['@echo off', f'call "{short(vcvars)}" >nul 2>nul || exit /b 1']
     lines += [f'cl {flags} "{short(ROOT / source)}" /Fo:{obj} || exit /b 1'
               for source, obj in SOURCES]
-    lines.append('cl /nologo ' + ' '.join(obj for _, obj in SOURCES) +
+    c_flags = ('/nologo /c /TC /utf-8 /O2 /W3 /D_CRT_SECURE_NO_WARNINGS ' +
+               ' '.join(f'/I "{short(ROOT / path)}"' for path in FATFS_INCLUDES))
+    lines += [f'cl {c_flags} "{short(ROOT / source)}" /Fo:{obj} || exit /b 1'
+              for source, obj in FATFS]
+    lines.append('cl /nologo ' + ' '.join(obj for _, obj in SOURCES + FATFS) +
                  ' /Fe:host_ftp.exe /link ws2_32.lib')
     script = BUILD / 'build_host.bat'
     script.write_text('\r\n'.join(lines) + '\r\n', encoding='ascii')
@@ -105,6 +127,9 @@ class HostFtpDatesTest(unittest.TestCase):
         (self.root / 'DOCS').mkdir()
         self.process = None
         self.ftp = None
+        self.extra_dirs: list[pathlib.Path] = []
+        self.extra_files: list[pathlib.Path] = []
+        self.stdout_file = None
 
     def tearDown(self) -> None:
         if self.ftp is not None:
@@ -116,21 +141,38 @@ class HostFtpDatesTest(unittest.TestCase):
             self.process.kill()
             self.process.wait(timeout=10)
         shutil.rmtree(self.root, ignore_errors=True)
+        if self.stdout_file is not None:
+            self.stdout_file.close()
+        for folder in self.extra_dirs:
+            shutil.rmtree(folder, ignore_errors=True)
+        for file in self.extra_files:
+            file.unlink(missing_ok=True)
 
-    def start(self, timezone_hours: int = 0, dates: bool = True) -> ftplib.FTP:
+    def start(self, timezone_hours: int = 0, dates: bool = True,
+              env: dict[str, str] | None = None, timeout: float = 10,
+              stdout: pathlib.Path | None = None) -> ftplib.FTP:
         port = free_port()
         environment = dict(os.environ)
-        environment.pop('ZIFI_SIM_NO_DATES', None)
+        for name in ('ZIFI_SIM_NO_DATES', 'ZIFI_SIM_FTP_CAPS', 'ZIFI_SIM_DOT_ENTRIES',
+                     'ZIFI_SIM_FAIL_DELETE'):
+            environment.pop(name, None)
         if not dates:
             environment['ZIFI_SIM_NO_DATES'] = '1'
+        environment.update(env or {})
+        target = subprocess.DEVNULL
+        if stdout is not None:
+            if self.stdout_file is not None:
+                self.stdout_file.close()
+            self.stdout_file = open(stdout, 'wb')
+            target = self.stdout_file
         self.process = subprocess.Popen(
             [str(self.exe), str(self.root), str(port), str(timezone_hours)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment)
+            stdout=target, stderr=subprocess.DEVNULL, env=environment)
         deadline = time.monotonic() + 15
         while True:
             try:
                 ftp = ftplib.FTP()
-                ftp.connect('127.0.0.1', port, timeout=10)
+                ftp.connect('127.0.0.1', port, timeout=timeout)
                 break
             except OSError:
                 if time.monotonic() > deadline:
@@ -239,6 +281,272 @@ class HostFtpDatesTest(unittest.TestCase):
             ftp.sendcmd('MFMT 20200102030406 GAME.TAP')
         self.assertEqual((self.root / 'GAME.TAP').read_bytes(), b'x' * 1234)
         self.assertEqual(os.stat(self.root / 'GAME.TAP').st_mtime, self.GAME)
+
+    # --- тома (0.1.184) ---------------------------------------------------------------------------
+
+    def volume_folder(self, name: str) -> pathlib.Path:
+        """Папка-образец для тома: файл и подкаталог с файлом (их копию стенд кладёт в образ)."""
+        folder = self.root.parent / f'{self.root.name}_{name}'
+        (folder / 'SUB').mkdir(parents=True)
+        (folder / f'{name}.TXT').write_bytes(name.encode() * 100)
+        (folder / 'SUB' / 'IN.BIN').write_bytes(bytes(range(256)) * 40)
+        self.extra_dirs.append(folder)
+        return folder
+
+    def start_volume(self, pick: int, **env: str) -> tuple[ftplib.FTP, str]:
+        """Сервер, запущенный как плагином 0.18: вопрос о томах (#FF), затем том pick."""
+        env.update({'ZIFI_SIM_FTP_VOLUME': '255', 'ZIFI_SIM_FTP_PICK': str(pick)})
+        out = self.root.parent / f'{self.root.name}_out.txt'
+        self.extra_files.append(out)
+        ftp = self.start(env=env, stdout=out)
+        return ftp, out.read_text(encoding='utf-8', errors='replace')
+
+    def test_volume_query_lists_present_volumes(self) -> None:
+        tang, usb = self.volume_folder('TANG'), self.volume_folder('USB')
+        _, text = self.start_volume(0, ZIFI_HOST_TANG=str(tang), ZIFI_HOST_USB=str(usb))
+        self.assertIn('FTP volumes mask=7', text, 'Evo, Tang и USB')
+        self.ftp.quit()
+        self.ftp = None
+        self.process.kill()
+        self.process.wait(timeout=10)
+        _, text = self.start_volume(0, ZIFI_HOST_TANG=str(tang), ZIFI_HOST_TANG_ABSENT='1')
+        self.assertIn('FTP volumes mask=1', text, 'карты Tang нет — только Evo')
+
+    def test_evo_volume_is_the_wc_card_as_before(self) -> None:
+        tang = self.volume_folder('TANG')
+        ftp, _ = self.start_volume(0, ZIFI_HOST_TANG=str(tang))
+        names = {name for name, _ in ftp.mlsd()}
+        self.assertIn('GAME.TAP', names)
+        self.assertNotIn('TANG.TXT', names)
+
+    def test_tang_volume_serves_the_tang_card(self) -> None:
+        tang = self.volume_folder('TANG')
+        ftp, text = self.start_volume(1, ZIFI_HOST_TANG=str(tang))
+        self.assertIn('том 1', text)
+        names = {name for name, _ in ftp.mlsd()}
+        self.assertIn('TANG.TXT', names)
+        self.assertNotIn('GAME.TAP', names, 'карта Evo не видна')
+        got = bytearray()
+        ftp.retrbinary('RETR SUB/IN.BIN', got.extend)
+        self.assertEqual(bytes(got), bytes(range(256)) * 40)
+        data = bytes(range(200)) * 300
+        ftp.storbinary('STOR /SUB/UP.BIN', io.BytesIO(data))
+        got = bytearray()
+        ftp.retrbinary('RETR /SUB/UP.BIN', got.extend)
+        self.assertEqual(bytes(got), data, 'запись на карту Tang и чтение обратно')
+        self.assertFalse((self.root / 'SUB').exists(), 'на карту Evo ничего не легло')
+        ftp.mkd('NEWDIR')
+        ftp.storbinary('STOR NEWDIR/X.TXT', io.BytesIO(b'x'))
+        # RMD на томе ESP — без плагина: FatFs удаляет сам, байт возможностей не нужен
+        self.assertEqual(ftp.rmd('SUB'), '250 Directory removed')
+        self.assertEqual(ftp.rmd('NEWDIR'), '250 Directory removed')
+        self.assertEqual({name for name, _ in ftp.mlsd()}, {'TANG.TXT'})
+
+    def test_usb_volume_and_old_plugin_rmd(self) -> None:
+        usb = self.volume_folder('USB')
+        ftp, text = self.start_volume(2, ZIFI_HOST_USB=str(usb), ZIFI_SIM_FTP_CAPS='0')
+        self.assertIn('том 2', text)
+        self.assertIn('USB.TXT', {name for name, _ in ftp.mlsd()})
+        self.assertEqual(ftp.rmd('SUB'), '250 Directory removed', 'флешку удаляет FatFs ESP')
+
+    def test_missing_volume_refuses_to_start(self) -> None:
+        tang = self.volume_folder('TANG')
+        port = free_port()
+        environment = dict(os.environ, ZIFI_HOST_TANG=str(tang), ZIFI_HOST_TANG_ABSENT='1',
+                           ZIFI_SIM_FTP_VOLUME='1')
+        result = subprocess.run([str(self.exe), str(self.root), str(port), '0'], capture_output=True,
+                                env=environment, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'ftp volume not ready', result.stdout)
+
+    # --- LIST / NLST (0.1.184) ---------------------------------------------------------------------
+
+    def test_list_takes_path_options_mask_and_file(self) -> None:
+        self.tree()
+        ftp = self.start(env={'ZIFI_SIM_DOT_ENTRIES': '1'})
+
+        def names(command: str) -> list[str]:
+            lines: list[str] = []
+            ftp.retrlines(command, lines.append)
+            return sorted(line.rsplit(' ', 1)[-1] if command.startswith('LIST') else line for line in lines)
+
+        for command in ('LIST /DOCS/', 'LIST DOCS', 'LIST -la /DOCS', 'LIST -a -l DOCS/'):
+            with self.subTest(command=command):
+                got = names(command)
+                self.assertNotIn('.', got)
+                self.assertNotIn('..', got)
+                self.assertNotIn('GAME.TAP', got, 'не текущий каталог')
+                self.assertTrue({'A.TXT', 'SUB', 'MANY', 'EMPTY'} <= set(got), got)
+        self.assertEqual(names('NLST /DOCS/*.txt'), ['A.TXT'], 'маска — без учёта регистра')
+        self.assertEqual(names('NLST DOCS/SUB/*'), ['B.TXT', 'DEEP'])
+        self.assertEqual(names('NLST /DOCS/MANY/F00?.TXT'), [f'F00{i}.TXT' for i in range(10)])
+        self.assertEqual(names('LIST GAME.TAP'), ['GAME.TAP'], 'LIST файла — одна строка')
+        with self.assertRaises(ftplib.error_perm):
+            ftp.retrlines('LIST /NOSUCH', lambda line: None)
+        ftp.cwd('/DOCS/SUB')
+        self.assertEqual(names('NLST'), ['B.TXT', 'DEEP'], 'и в текущем каталоге — без «.» и «..»')
+        facts = {name: data['type'] for name, data in ftp.mlsd()}
+        self.assertEqual((facts.get('.'), facts.get('..')), ('cdir', 'pdir'), 'MLSD — как прежде')
+
+    def test_wininet_lists_subfolders_and_deletes_like_explorer(self) -> None:
+        if not hasattr(ctypes, 'WinDLL'):
+            self.skipTest('WinINet — только Windows')
+        self.tree()
+        ftp = self.start(env={'ZIFI_SIM_DOT_ENTRIES': '1'}, timeout=60)
+        port = ftp.sock.getpeername()[1]
+        ftp.quit()
+        self.ftp = None
+        net = WinInet('127.0.0.1', port)
+        try:
+            # FtpFindFirstFile по подпапке — её содержимое, без «.» и «..» (прежде — список корня)
+            self.assertEqual(sorted(net.find('/DOCS/SUB/*')), ['D DEEP', 'F B.TXT'])
+            self.assertEqual(sorted(net.find('/DOCS/*'))[:2], ['D EMPTY', 'D MANY'])
+            # Удаление папки, как в Проводнике: обход на стороне клиента, затем RMD пустых каталогов
+            net.delete_tree('/DOCS/SUB')
+            self.assertFalse((self.root / 'DOCS' / 'SUB').exists())
+            # Непустая папка одной RMD (FtpRemoveDirectory) — обход делает сервер
+            self.assertTrue(net.remove_directory('/DOCS'))
+            self.assertFalse((self.root / 'DOCS').exists())
+            self.assertTrue((self.root / 'GAME.TAP').exists())
+        finally:
+            net.close()
+
+    # --- RMD -------------------------------------------------------------------------------------
+
+    def tree(self) -> None:
+        """DOCS: файл, вложенные каталоги, пустой подкаталог и MANY — имён больше, чем в проход."""
+        docs = self.root / 'DOCS'
+        (docs / 'A.TXT').write_bytes(b'a')
+        (docs / 'SUB' / 'DEEP').mkdir(parents=True)
+        (docs / 'SUB' / 'B.TXT').write_bytes(b'b')
+        (docs / 'SUB' / 'DEEP' / 'C.TXT').write_bytes(b'c')
+        (docs / 'EMPTY').mkdir()
+        many = docs / 'MANY'
+        many.mkdir()
+        # 450 имён по 10 байт в буфере прохода (4 КБ) — два прохода по одному каталогу.
+        for index in range(450):
+            (many / f'F{index:03d}.TXT').write_bytes(b'x')
+
+    def test_rmd_removes_directory_with_contents(self) -> None:
+        self.tree()
+        # Весь обход дерева — одна команда: ответ приходит после ~460 удалений через канал Z80.
+        ftp = self.start(env={'ZIFI_SIM_DOT_ENTRIES': '1'}, timeout=60)
+        self.assertEqual(ftp.rmd('DOCS'), '250 Directory removed')
+        self.assertFalse((self.root / 'DOCS').exists(), 'каталог удалён целиком')
+        for name in ('GAME.TAP', 'OLD.TXT', 'RECENT.TXT'):
+            self.assertTrue((self.root / name).exists(), f'{name} рядом не тронут')
+        self.assertNotIn('DOCS', {name for name, _ in ftp.mlsd()})
+
+    def test_rmd_of_empty_directory_and_xrmd(self) -> None:
+        # Так удаляет FileZilla: сначала DELE каждого файла, затем RMD уже пустых каталогов.
+        ftp = self.start(env={'ZIFI_SIM_DOT_ENTRIES': '1'})
+        ftp.mkd('NEW')
+        self.assertTrue((self.root / 'NEW').is_dir())
+        self.assertEqual(ftp.rmd('NEW'), '250 Directory removed')
+        self.assertFalse((self.root / 'NEW').exists())
+        ftp.mkd('NEW2')
+        self.assertEqual(ftp.sendcmd('XRMD NEW2'), '250 Directory removed')
+        self.assertFalse((self.root / 'NEW2').exists())
+
+    def test_rmd_relative_to_current_directory(self) -> None:
+        self.tree()
+        ftp = self.start()
+        ftp.cwd('DOCS')
+        self.assertEqual(ftp.rmd('SUB'), '250 Directory removed')
+        self.assertFalse((self.root / 'DOCS' / 'SUB').exists())
+        self.assertEqual((self.root / 'DOCS' / 'A.TXT').read_bytes(), b'a')
+
+    def test_rmd_refuses_file_root_and_missing_name(self) -> None:
+        ftp = self.start()
+        for name in ('GAME.TAP', '/', 'NOSUCH'):
+            with self.subTest(name=name), self.assertRaises(ftplib.error_perm):
+                ftp.rmd(name)
+        self.assertEqual((self.root / 'GAME.TAP').read_bytes(), b'x' * 1234)
+        self.assertTrue((self.root / 'DOCS').is_dir())
+
+    def test_rmd_with_old_plugin_deletes_nothing(self) -> None:
+        self.tree()
+        ftp = self.start(env={'ZIFI_SIM_FTP_CAPS': 'none'})
+        with self.assertRaises(ftplib.error_perm) as caught:
+            ftp.rmd('DOCS')
+        self.assertIn('VDAC4FTP.WMF 0.18', str(caught.exception))
+        self.assertEqual((self.root / 'DOCS' / 'A.TXT').read_bytes(), b'a')
+        self.assertTrue((self.root / 'DOCS' / 'SUB' / 'DEEP' / 'C.TXT').exists())
+        self.assertEqual(len(list((self.root / 'DOCS' / 'MANY').iterdir())), 450)
+
+    def test_rmd_stops_at_first_refused_delete(self) -> None:
+        self.tree()
+        ftp = self.start(env={'ZIFI_SIM_FAIL_DELETE': 'B.TXT'}, timeout=60)
+        with self.assertRaises(ftplib.error_perm) as caught:
+            ftp.rmd('DOCS')
+        self.assertIn('B.TXT', str(caught.exception))
+        self.assertTrue((self.root / 'DOCS' / 'SUB' / 'B.TXT').exists(), 'отказавший файл на месте')
+        self.assertTrue((self.root / 'DOCS').is_dir(), 'непустой каталог не удалён')
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [('lo', ctypes.c_uint32), ('hi', ctypes.c_uint32)]
+
+
+class _FindData(ctypes.Structure):
+    """WIN32_FIND_DATAW."""
+    _fields_ = [('attrs', ctypes.c_uint32), ('c', _FileTime), ('a', _FileTime), ('m', _FileTime),
+                ('sh', ctypes.c_uint32), ('sl', ctypes.c_uint32), ('r0', ctypes.c_uint32), ('r1', ctypes.c_uint32),
+                ('name', ctypes.c_wchar * 260), ('alt', ctypes.c_wchar * 14)]
+
+
+class WinInet:
+    """FTP-клиент WinINet — тот же, что у Проводника Windows (пассивный режим)."""
+
+    def __init__(self, host: str, port: int) -> None:
+        from ctypes import wintypes
+        lib = ctypes.WinDLL('wininet', use_last_error=True)
+        lib.InternetOpenW.restype = ctypes.c_void_p
+        lib.InternetOpenW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                      wintypes.DWORD]
+        lib.InternetConnectW.restype = ctypes.c_void_p
+        lib.InternetConnectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_ushort, wintypes.LPCWSTR,
+                                         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
+        lib.FtpFindFirstFileW.restype = ctypes.c_void_p
+        lib.FtpFindFirstFileW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(_FindData),
+                                          wintypes.DWORD, ctypes.c_size_t]
+        lib.InternetFindNextFileW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_FindData)]
+        lib.InternetCloseHandle.argtypes = [ctypes.c_void_p]
+        lib.FtpRemoveDirectoryW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        lib.FtpDeleteFileW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        self.lib = lib
+        self.session = lib.InternetOpenW('zifi-test', 1, None, None, 0)
+        self.conn = lib.InternetConnectW(self.session, host, port, 'zx', 'zx', 1, 0x08000000, 0)
+        assert self.conn, ctypes.get_last_error()
+
+    def find(self, pattern: str) -> list[str]:
+        data = _FindData()
+        handle = self.lib.FtpFindFirstFileW(self.conn, pattern, ctypes.byref(data), 0x80000000, 0)
+        out: list[str] = []
+        if handle:
+            while True:
+                out.append(('D ' if data.attrs & 0x10 else 'F ') + data.name)
+                if not self.lib.InternetFindNextFileW(handle, ctypes.byref(data)):
+                    break
+            self.lib.InternetCloseHandle(handle)
+        return out
+
+    def delete_tree(self, path: str) -> None:
+        for item in self.find(path + '/*'):
+            kind, name = item[:1], item[2:]
+            assert name not in ('.', '..'), 'WinINet не должен видеть «.» и «..»'
+            if kind == 'D':
+                self.delete_tree(path + '/' + name)
+            else:
+                assert self.lib.FtpDeleteFileW(self.conn, path + '/' + name), (path, name)
+        assert self.lib.FtpRemoveDirectoryW(self.conn, path), path
+
+    def remove_directory(self, path: str) -> bool:
+        return bool(self.lib.FtpRemoveDirectoryW(self.conn, path))
+
+    def close(self) -> None:
+        self.lib.InternetCloseHandle(self.conn)
+        self.lib.InternetCloseHandle(self.session)
 
 
 if __name__ == '__main__':

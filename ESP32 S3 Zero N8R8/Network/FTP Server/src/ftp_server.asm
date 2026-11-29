@@ -82,6 +82,8 @@ PLUGIN:
 .network_error:
         ; LinkError: 1 — нет ZiFi, 2 — ESP молчит, 3 — Wi-Fi/IP, 4 — FTP не поднялся.
         ld a,(LinkError)
+        cp 5
+        jp z,.exit                       ; Esc в окне выбора тома (0.18): сразу назад в WC
         cp 1
         ld hl,UiErrorNoZifi
         jr z,.fatal
@@ -284,21 +286,39 @@ Link_Start:
         ; Просим ESP поднять FTP-сервер. Вместе с портом отдаём логин и пароль:
         ; в прошивке ESP они не зашиты, поэтому менять их можно правкой плагина,
         ; без перепрошивки модуля.
-        ld a,CMD_FTP_START
-        ld hl,LinkFtpStart
-        ld bc,LinkFtpStartLen
-        call Proto_Send
-        ld a,RESP_ACK
-        ld de,LINK_TRY
-        call Proto_WaitCmd
-        ld a,RESP_FTP_START
-        call Link_WaitResult
+        IFDEF ZIFI_SPI
+        ; (0.18) Сначала вопрос: какие тома есть (байт тома #FF). ESP 0.1.184 отвечает [2][0][0][маска]
+        ; и сервер не запускает; прежняя прошивка байт не читает и сразу запускает сервер на карте
+        ; Evo — ответ [1][порт], дальше всё как прежде.
+        ld a,FTP_VOLUME_QUERY
+        ld (LinkFtpVolume),a
+        call Link_FtpStart
         jr c,.ftp_fail
+        ld a,(ProtoBuf)
+        cp 2
+        jr nz,.started
+        ld a,(ProtoBuf+3)                ; маска томов
+        call Ui_ChooseVolume             ; A — том; CF=1 — Esc
+        jr c,.cancelled
+        ld (LinkFtpVolume),a
+        call Ui_SetRoot                  ; строка Root окна сервера — имя тома
+        ENDIF
+        call Link_FtpStart
+        jr c,.ftp_fail
+.started:
         ld a,(ProtoBuf)
         or a
         jr z,.ftp_fail
         or a
         ret
+        IFDEF ZIFI_SPI
+.cancelled:
+        ld a,5                           ; Esc в окне выбора тома: выйти, ничего не запустив
+        ld (LinkError),a
+        scf
+        ret
+        ENDIF
+
 
 .wifi_fail:
         ld a,3
@@ -310,6 +330,18 @@ Link_Start:
         ld (LinkError),a
         scf
         ret
+
+; FTP_START с телом LinkFtpStart. Выход: CF=1 — ответа нет; иначе ответ в ProtoBuf.
+Link_FtpStart:
+        ld a,CMD_FTP_START
+        ld hl,LinkFtpStart
+        ld bc,LinkFtpStartLen
+        call Proto_Send
+        ld a,RESP_ACK
+        ld de,LINK_TRY
+        call Proto_WaitCmd
+        ld a,RESP_FTP_START
+        jp Link_WaitResult
 
 ; Собрать стойкую строку отказа Wi-Fi: сколько байт zifi.ini прочитано с SD и
 ; что ответил ESP. Висит в окне до Esc, поэтому её всегда можно прочитать.
@@ -535,19 +567,26 @@ LinkWant:       db 0
 LinkSilence:    db 0                     ; счётчик пингов без ответа
 ; Тело команды FTP_START: порт (младший байт первым), затем логин и пароль,
 ; каждый с завершающим нулём. Менять учётные данные здесь.
+; За паролем — байт возможностей плагина (FTP 0.18): бит 0 — DELETE удаляет и пустой
+; каталог. По нему ESP разрешает RMD; старая прошивка этот байт просто не читает, а
+; старому плагину без байта новая RMD не выполняет — ничего не удалив.
+; За ним — том (0.18): 0 — карта Evo (том панели WC, как прежде), 1 — microSD Tang, 2 — флешка
+; USB-C ESP32, #FF — только вопрос, какие тома есть (ответ — маска, сервер не запускается).
+FTP_CAP_RMDIR   equ %00000001
+FTP_VOLUMES     equ 3
+FTP_VOLUME_QUERY equ #FF
 LinkFtpStart:
 LinkFtpPort:    dw 21
                 db "zx",0                ; логин
                 db "zx",0                ; пароль
+                db FTP_CAP_RMDIR         ; возможности плагина
+LinkFtpVolume:  db 0                     ; том
 LinkFtpStartLen equ $-LinkFtpStart
 LinkIniMsg:     db "ini=",0
 LinkNoReply:    db "no ESP reply",0
 LinkNativePrefix: db "Native C++ ",0
 LinkFailBuf:    ds 80
-VfsCount:       dw 0                     ; сколько файловых запросов обслужено
 VfsChanged:     db 0                     ; 1 — клиент менял диск: при выходе WC перечитает панели
-VfsCountMsg:    db "VFS requests: ",0
-VfsCountBuf:    ds 24
 LocalIp:        ds 4                     ; IP, выданный роутером (его печатает окно)
 
         INCLUDE "ui.asm"

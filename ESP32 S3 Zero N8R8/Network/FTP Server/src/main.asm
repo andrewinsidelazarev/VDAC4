@@ -47,6 +47,15 @@ WC_ANYK:                                 ; NZ — нажата любая кла
 WC_WAITUP:                               ; ждать отпускания всех клавиш
         ld a,FN_WAITUP
         jp WC_API
+WC_UP:                                   ; NZ — нажата «вверх» (окно выбора тома, 0.18)
+        ld a,FN_UP
+        jp WC_API
+WC_DOWN:
+        ld a,FN_DOWN
+        jp WC_API
+WC_ENTER:
+        ld a,FN_ENTER
+        jp WC_API
         ENDIF
 WC_LOAD512:
         ld a,FN_LOAD512
@@ -108,7 +117,10 @@ WC_INT_PL:
 ; Таблицы табличного CRC16. Выравнивание на 256 обязательно: индекс кладётся
 ; прямо в L, а старший байт адреса берётся константой, поэтому таблица обязана
 ; начинаться на границе страницы. Заполняет их Vfs_Crc16Init при старте.
-        ALIGN 256
+; (FTP 0.18) Таблицы — в самом конце окна, #BE00…#BFFF: прежде ALIGN 256 после кода терял до 255
+; байтов, а места под окно выбора тома иначе не хватало.
+        ASSERT $ <= #BE00, "plugin code reaches the CRC tables at #BE00"
+        DS #BE00-$,0
 VfsCrcHi:       ds 256
 VfsCrcLo:       ds 256
 

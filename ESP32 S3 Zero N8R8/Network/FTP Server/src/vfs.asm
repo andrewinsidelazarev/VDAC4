@@ -2291,7 +2291,70 @@ Vfs_Delete:
         call Fs_SelectWork
         ld hl,FsEntry
         call WC_FENTRY
-        jp z,Vfs_Refuse
+        IFDEF VFS_WRITE_NEW_ONLY
+        jp z,Vfs_Refuse                 ; обновляторам WC каталоги удалять незачем
+        ELSE
+        jr nz,.entry_found              ; это файл
+        ; (FTP 0.18, 29.11.2026) Не файл — ищем каталог: так команда RMD удаляет папку. Атрибут 0
+        ; находит только файлы, каталогу FENTRY нужен бит #10 — и для удаления тоже.
+        ld a,#10
+        ld (FsEntry),a
+        call Fs_SelectWork
+        ld hl,FsEntry
+        call WC_FENTRY
+        jp z,Vfs_Refuse                 ; ни файла, ни каталога с таким именем
+        ; Удаление WC (API 75, DELFL) пустоту каталога не проверяет: у непустого оно освободило бы
+        ; цепочку самого каталога, а кластеры его файлов остались бы потерянными. Поэтому входим в
+        ; каталог тем же путём, что OPENDIR (GDIR, затем ADIR), и FINDNEXT ищем в нём хоть одну
+        ; запись, кроме «.» и «..». Содержимое удаляет ESP заранее — файл за файлом, снизу вверх.
+        call WC_GDIR
+        call Fs_SelectWork
+        ld a,1
+        call WC_ADIR
+.check_directory:
+        call Fs_SelectWork
+        ld de,DirEntryBuffer
+        ld a,FINDNEXT_TIME|FINDNEXT_DATE|FINDNEXT_SIZE
+        call WC_FINDNEXT
+        jr z,.directory_empty           ; записи кончились: каталог пуст (флаг Z)
+        ld hl,DirEntryBuffer+9          ; имя записи
+        ld de,PathDot
+        call String_Equals
+        jr z,.check_directory
+        ld hl,DirEntryBuffer+9
+        ld de,PathDotDot
+        call String_Equals
+        jr z,.check_directory
+        ld a,1
+        or a                            ; NZ: в каталоге есть настоящая запись
+.directory_empty:
+        push af
+        ; Обратно в родительский каталог: DELETE ищет имя в текущем каталоге потока. Vfs_SplitPath
+        ; оставил в VfsPath путь родителя; путь без косой черты (имя прямо в корне тома) оставляет
+        ; там само имя — тогда родитель и есть корень.
+        call Fs_ResetRoot
+        ld a,(VfsPath)
+        cp '/'
+        jr nz,.parent_ready
+        ld hl,VfsPath
+        call Fs_ChangePath
+        jr c,.restore_failed
+.parent_ready:
+        ; Fs_ChangePath входит в каталоги через FsEntry — запись [#10][имя] собираем заново.
+        ld a,#10
+        ld (FsEntry),a
+        ld hl,VfsName
+        ld de,FsEntry+1
+        call Vfs_CopyZ
+        pop af
+        jp nz,Vfs_Refuse                ; непустой каталог не удаляем
+        call Fs_SelectWork
+        jr .entry_found
+.restore_failed:
+        pop af
+        jp Vfs_Refuse
+.entry_found:
+        ENDIF
         ld hl,FsEntry
         call WC_DELETE
         jp z,Vfs_Refuse

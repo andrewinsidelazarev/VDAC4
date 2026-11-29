@@ -824,6 +824,18 @@ void Z80Simulator::handleOpenDir(const std::vector<uint8_t>& payload) {
     replyStatus(kVfsOpenDir, kStatusFail);
     return;
   }
+  // ZIFI_SIM_DOT_ENTRIES=1: подкаталог начинается записями «.» и «..», как в FAT, — их отдаёт и
+  // FINDNEXT Wild Commander.
+  const char* dots = std::getenv("ZIFI_SIM_DOT_ENTRIES");
+  if (dots != nullptr && std::strcmp(dots, "1") == 0 && path != "/" && !path.empty()) {
+    for (const char* dot : {".", ".."}) {
+      Entry item;
+      item.name = dot;
+      item.directory = true;
+      item.size = 0;
+      entries_.push_back(std::move(item));
+    }
+  }
   // ZIFI_SIM_HIDE_ENTRY=<имя>: READDIR это имя не отдаёт, хотя файл есть —
   // опись сочтёт его отсутствующим (повреждённый каталог).
   const char* hide = std::getenv("ZIFI_SIM_HIDE_ENTRY");

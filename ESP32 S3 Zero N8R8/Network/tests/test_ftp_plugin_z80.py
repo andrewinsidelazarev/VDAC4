@@ -16,7 +16,10 @@ Commander (#6006) и портов ZiFi. Проверяется:
 - оба плагина объявляют в OPENDIR пакетный READDIR и отдают пачку записей
   отдельными кадрами с итогом [2] (каталог продолжается) или [1] (конец);
 - шкала Wi-Fi в поле Status цветная: клетки и процент — зелёные от 60 %,
-  жёлтые от 30 %, ниже красные (коды цвета TXTPR, модель — по исходнику WC).
+  жёлтые от 30 %, ниже красные (коды цвета TXTPR, модель — по исходнику WC);
+- DELETE каталога (FTP 0.18, как у SMB-плагина): пустой каталог удаляется, непустой — нет
+  (FINDNEXT в нём нашёл запись, кроме «.» и «..»), файл удаляется по-прежнему; тело FTP_START
+  несёт байт возможностей плагина с битом «удаляет каталоги».
 Нужна сборка: "FTP Server\\build.bat".
 """
 import pathlib
@@ -53,10 +56,12 @@ CMD_SMB_STOP = 0x0C
 FN_PRWOW, FN_RRESB, FN_PRSRW, FN_TXTPR, FN_GEDPL, FN_ESC = 1, 2, 3, 11, 15, 23
 FN_STREAM, FN_FENTRY, FN_MKFILE, FN_MKDIR, FN_DELETE, FN_INT_PL = 57, 59, 72, 73, 75, 86
 FN_FINDNEXT, FN_FILEX, FN_ADIR = 58, 77, 56
+FN_GDIR = 63
 FILEX_QUERY_CAPS, FILEX_SET_METADATA, FILEX_GET_METADATA = 0, 6, 8
 FILEX_CAP_SET_METADATA, FILEX_CAP2_GET_METADATA = 0x20, 0x01
 VFS_STAT, VFS_READDIR, VFS_OPEN, VFS_SET_METADATA = 0x40, 0x42, 0x50, 0x5E
 VFS_OPENDIR = 0x41
+VFS_DELETE = 0x54
 EVT_WIFI_SIGNAL = 0x66
 WINDOW_COLOR, GREEN, YELLOW, RED = 0x17, 0x1C, 0x1E, 0x1A
 
@@ -118,6 +123,9 @@ class Harness:
         # Очередь записей для FINDNEXT: (размер, дата, время, флаг, имя).
         self.dir_entries: list[tuple[int, int, int, int, bytes]] = []
         self.findnext_masks: list[int] = []
+        # DELETE (API 75): удаётся, только если delete_ok; записи [тип][имя] — в deleted.
+        self.delete_ok = False
+        self.deleted: list[bytes] = []
         self.filex_caps = 0
         self.filex_caps2 = 0
         self.metadata = bytes(16)           # что отдаёт GET_METADATA
@@ -191,7 +199,13 @@ class Harness:
         elif api == FN_FILEX:
             self.filex(m)
         elif api == FN_DELETE:
-            self.flags(zero=True)           # удалить не удалось
+            entry = bytes(self.memory[m.hl:m.hl + 258])
+            entry = entry[:1] + entry[1:].split(bytes(1), 1)[0]
+            if self.delete_ok:
+                self.deleted.append(entry)
+            self.flags(zero=not self.delete_ok)  # Z — удалить не удалось
+        elif api == FN_GDIR:
+            self.flags(zero=True)           # войти в каталог, найденный FENTRY
         elif api in (FN_MKFILE, FN_MKDIR):
             m.a = 3
             self.flags()                    # NZ — создать не удалось
@@ -969,6 +983,87 @@ class SmbPluginDirBatchTest(unittest.TestCase):
         self.assertEqual(len(frames), 1)
         self.assertEqual(frames[0][1][6:-5], b"ONE.TXT")
         self.assertEqual(len(h.dir_entries), 1, "вторая запись осталась в каталоге")
+
+
+class SmbDirectoryDeleteTest(unittest.TestCase):
+    """DELETE каталога: WC (API 75) пустоту не проверяет — проверяет плагин, FINDNEXT внутри."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not SMB_WMF.exists() or not SMB_SYM.exists():
+            raise unittest.SkipTest("нет сборки SMB Server/build: запустите build.bat")
+
+    def harness(self) -> Harness:
+        return Harness(SMB_WMF, SMB_SYM)
+
+    def delete(self, h: Harness, path: bytes) -> list[tuple[int, bytes]]:
+        h.set_request(path + bytes(1))
+        h.run(h.symbol("Vfs_Delete"))
+        self.assertTrue(h.machine.f & 1, "запрос обработан (CF=1)")
+        return h.frames()
+
+    def test_empty_directory_is_deleted(self) -> None:
+        h = self.harness()
+        h.files[b"EMPTY"] = (0, True)
+        h.delete_ok = True
+        h.dir_entries += [(0, 0, 0, 0x10, b"."), (0, 0, 0, 0x10, b"..")]
+        self.assertEqual(self.delete(h, b"/EMPTY"), [(VFS_DELETE, bytes([0]))])
+        self.assertIn(FN_GDIR, h.calls, "в каталог входили — проверить, что он пуст")
+        self.assertEqual(h.deleted, [b"\x10EMPTY"], "удаляется каталог: атрибут #10")
+        self.assertEqual(h.dir_entries, [], "FINDNEXT прошёл каталог до конца")
+
+    def test_non_empty_directory_is_kept(self) -> None:
+        h = self.harness()
+        h.files[b"GAMES"] = (0, True)
+        h.delete_ok = True
+        h.dir_entries += [(0, 0, 0, 0x10, b"."), (0, 0, 0, 0x10, b".."),
+                          (6912, 0, 0, 0, b"ELITE.SCR")]
+        self.assertEqual(self.delete(h, b"/GAMES"), [(VFS_DELETE, bytes([1]))])
+        self.assertNotIn(FN_DELETE, h.calls, "непустой каталог API 75 не отдаётся")
+
+    def test_file_is_deleted_without_directory_check(self) -> None:
+        h = self.harness()
+        h.files[b"OLD.TXT"] = (3, False)
+        h.delete_ok = True
+        self.assertEqual(self.delete(h, b"/OLD.TXT"), [(VFS_DELETE, bytes([0]))])
+        self.assertEqual(h.deleted, [b"\x00OLD.TXT"])
+        self.assertNotIn(FN_GDIR, h.calls)
+        self.assertEqual(h.findnext_masks, [], "у файла каталог не перебирается")
+
+    def test_missing_name_is_refused(self) -> None:
+        h = self.harness()
+        h.delete_ok = True
+        self.assertEqual(self.delete(h, b"/NOSUCH"), [(VFS_DELETE, bytes([1]))])
+        self.assertEqual(h.deleted, [])
+
+
+class FtpDirectoryDeleteTest(SmbDirectoryDeleteTest):
+    """Тот же DELETE каталога — у FTP-плагина 0.18 (команда RMD)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not WMF.exists() or not SYM.exists():
+            raise unittest.SkipTest("нет сборки FTP Server/build: запустите build.bat")
+
+    def harness(self) -> Harness:
+        return Harness(WMF, SYM)
+
+    def test_deleting_marks_disk_changed(self) -> None:
+        h = self.harness()
+        h.files[b"EMPTY"] = (0, True)
+        h.delete_ok = True
+        h.memory[h.symbol("VfsChanged")] = 0
+        self.delete(h, b"/EMPTY")
+        self.assertEqual(h.changed(), 1, "при выходе WC перечитает панели")
+
+    def test_ftp_start_announces_directory_delete(self) -> None:
+        # [порт LE16][логин,0][пароль,0][возможности][том]: бит 0 — DELETE удаляет и каталог;
+        # том 0 — карта Evo (перед запуском плагин ставит #FF — вопрос о томах, test_spi_link_z80).
+        h = self.harness()
+        start = h.symbol("LinkFtpStart")
+        length = h.symbol("LinkFtpStartLen")
+        body = bytes(h.memory[start:start + length])
+        self.assertEqual(body, (21).to_bytes(2, "little") + b"zx\x00zx\x00\x01\x00")
 
 
 class FtpPluginWaitTest(SmbPluginWaitTest):

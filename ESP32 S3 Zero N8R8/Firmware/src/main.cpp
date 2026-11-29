@@ -553,12 +553,17 @@ void Application::begin() {
   // Есть, пока Tang на связи, карта вставлена и WC её не держит (SD2).
   vfsBridge_.attachLocal(SmbServer::kTangRoot, &tang_sd::vfs());
   smb_.setTangShare([](void*) { return tang_sd::shareReady(); }, nullptr);
+  // Тот же источник — том FTP «SD Card Tang» (0.1.184): выбирают его в окне плагина FTP.
+  ftp_.setLocalVolume(FtpServer::kVolumeTang, SmbServer::kTangRoot,
+                      [](void*) { return tang_sd::shareReady(); }, nullptr);
 #endif
 #if ZIFI_HAS_USB_DRIVE
   // Шара SMB «USB» (0.1.171): флешка в USB-C ESP32 через FatFs ESP, тем же TangVfs. Есть, пока
   // флешка вставлена и смонтирована и WC не держит её как SD2 (VDAC4 VFS, режим «USB Flash»).
   vfsBridge_.attachLocal(SmbServer::kUsbRoot, &usb_share::vfs());
   smb_.setUsbShare([](void*) { return usb_share::shareReady(); }, nullptr);
+  ftp_.setLocalVolume(FtpServer::kVolumeUsb, SmbServer::kUsbRoot,
+                      [](void*) { return usb_share::shareReady(); }, nullptr);
 #endif
 #if ZIFI_HAS_SPI_LINK
   // Сторож обмена: встала задача обмена — запись в журнал и перезапуск ESP.
@@ -1005,7 +1010,24 @@ void Application::processNetProxyStatus() {
 void Application::processFtpStart() {
   exchange_->responseCommand = kRespFtpStart;
   exchange_->responseLength = 3;
-  memset(exchange_->response, 0, 3);
+  memset(exchange_->response, 0, 4);
+  // (0.1.184) Байт тома #FF — плагин FTP 0.18 только спрашивает, какие тома есть, чтобы
+  // показать выбор: [2][0][0][маска томов], сервер не запускается и ничего не останавливается.
+  // Старая прошивка этот байт не читает и сразу запускает сервер на томе WC — плагин 0.18 видит
+  // [1][порт] и работает, как прежде.
+  if (FtpServer::isVolumeQuery(exchange_->request, exchange_->requestLength)) {
+#if ZIFI_HAS_SPI_LINK
+    // Как SMB_START: связь с Tang поднимается не раньше 10 с после старта ESP — подождать её,
+    // иначе карта Tang в списке не появится.
+    for (uint32_t waited = 0; tang::starting() && waited < 15000; waited += 100) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+#endif
+    exchange_->response[0] = 2;
+    exchange_->response[3] = ftp_.availableVolumes();
+    exchange_->responseLength = 4;
+    return;
+  }
   if (otaHoldsNetwork("ftp")) {
     setNetworkError("ftp:ota active");
     return;
@@ -1031,6 +1053,8 @@ void Application::processFtpStart() {
   if (started) {
     exchange_->response[0] = 1;
     writeLe16(exchange_->response + 1, port);
+    exchange_->response[3] = ftp_.volume();  // какой том отдаёт сервер (0.1.184)
+    exchange_->responseLength = 4;
 #if ZIFI_HAS_SPI_LINK
     // Время в LIST, MLSD и MDTM — UTC: местное время карты минус пояс time:.
     bringupLog("zifi-ftp", "FTP on port %u: file times in UTC = card time %+d h",

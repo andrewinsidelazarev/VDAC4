@@ -24,9 +24,33 @@ class FtpServer {
   FtpServer(VfsBridge& bridge, EventSink eventSink, void* eventContext);
 
   // Тело команды — как его шлёт плагин VDAC4FTP.WMF:
-  // [port LE16][user\0][password\0], хвост необязателен.
+  // [port LE16][user\0][password\0][возможности плагина][том], хвост необязателен.
+  // Возможности (с VDAC4FTP 0.18): бит 0 — DELETE плагина удаляет и пустой каталог.
+  // Том (0.1.184): Volume ниже; без байта — том WC, как прежде.
   bool start(const uint8_t* payload, uint16_t length,
              uint16_t& actualPort, char* error, size_t errorSize);
+
+  // Что отдаёт FTP (0.1.184; пользователь: «FTP сервер при старте если находит SD-Card Tang
+  // и/или Flash Drive ESP должен выводить список выбора что расшаривать»): том WC — карта Evo,
+  // как прежде, весь обмен через Z80; microSD Tang и флешка в USB-C ESP32 — местные источники
+  // моста VFS (attachLocal, те же, что у шар SMB TANG и USB), их файлы ESP читает сама.
+  enum Volume : uint8_t {
+    kVolumeEvo = 0,
+    kVolumeTang = 1,
+    kVolumeUsb = 2,
+    kVolumeCount = 3,
+    // Байт тома #FF — только вопрос «какие тома есть»: сервер не запускается.
+    kVolumeQuery = 0xFF,
+  };
+  using VolumeProbe = bool (*)(void* context);
+  // Местный том: корень его источника у моста VFS и проба «том есть сейчас».
+  void setLocalVolume(uint8_t volume, const char* root, VolumeProbe probe, void* context);
+  // Тома, которые есть сейчас: бит N — том N (бит 0, том WC, есть всегда).
+  uint8_t availableVolumes() const;
+  // FTP_START с байтом тома kVolumeQuery — вопрос о томах, а не запуск.
+  static bool isVolumeQuery(const uint8_t* payload, uint16_t length);
+  // Том, который отдаёт запущенный сервер.
+  uint8_t volume() const { return volume_; }
   void stop();
   void poll();
 
@@ -44,6 +68,9 @@ class FtpServer {
   static constexpr size_t kMaxLine = 512;
   static constexpr size_t kMaxPath = 255;
   static constexpr size_t kDataChunk = 1024;
+  // RMD: имена одного прохода по каталогу ([признак каталога][имя][0]…) — в PSRAM.
+  static constexpr size_t kRemoveNamesBytes = 4096;
+  static constexpr uint8_t kPluginCapRemoveDirectory = 0x01;
 
   using WaitHook = void (*)(void* context);
 
@@ -131,6 +158,8 @@ class FtpServer {
   void store(Session& session, const char* argument);
   void deleteFile(Session& session, const char* argument);
   void makeDirectory(Session& session, const char* argument);
+  void removeDirectory(Session& session, const char* argument);
+  bool removeTree(const char* root, char* failure, size_t failureSize);
 
   bool prefetchStore(Session& session);
   static void prefetchStoreThunk(void* context);
@@ -143,6 +172,18 @@ class FtpServer {
   Session* vfsOwner_;
 
   bool running_;
+  // Плагин удаляет каталоги (байт возможностей FTP_START). Без этого RMD на томе WC отказывает:
+  // старый плагин ищет при DELETE только файлы — дерево опустело бы, а сам каталог остался.
+  bool pluginRemovesDirectories_;
+  // Отдаваемый том и корень его источника у моста VFS (nullptr — том WC: пути как есть).
+  uint8_t volume_;
+  const char* rootPrefix_;
+  struct LocalVolume {
+    const char* root;
+    VolumeProbe probe;
+    void* context;
+  };
+  LocalVolume localVolumes_[kVolumeCount];
   uint16_t port_;
   int32_t timezoneSeconds_;
 

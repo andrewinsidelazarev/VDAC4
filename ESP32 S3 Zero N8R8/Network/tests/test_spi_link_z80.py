@@ -808,7 +808,7 @@ def spi_variant(case: type, plugins: tuple = ()) -> type:
 class SpiFtpExitRefreshTest(spi_variant(base.FtpExitRefreshTest)):
     def test_header_version(self) -> None:
         data = FTP_WMF.read_bytes()
-        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 FTP Server v0.17")
+        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 FTP Server v0.18")
         self.assertEqual(data[197], 3, "плагин меню F10")
 
 
@@ -822,6 +822,8 @@ SpiSmbPluginWaitTest = spi_variant(base.SmbPluginWaitTest)
 SpiSmbPluginDirBatchTest = spi_variant(base.SmbPluginDirBatchTest)
 SpiFtpPluginWaitTest = spi_variant(base.FtpPluginWaitTest)
 SpiFtpPluginDirBatchTest = spi_variant(base.FtpPluginDirBatchTest)
+SpiSmbDirectoryDeleteTest = spi_variant(base.SmbDirectoryDeleteTest)
+SpiFtpDirectoryDeleteTest = spi_variant(base.FtpDirectoryDeleteTest)
 
 
 class SmbLayoutTest(unittest.TestCase):
@@ -2054,6 +2056,165 @@ class VfsRefuseTest(unittest.TestCase):
                 text = bytes(h.memory[h.symbol("UiVfsText"):h.symbol("UiVfsText") + 40])
                 self.assertIn(name + b" cannot start: VDAC4 VFS is on.", text)
                 self.assertIn(VfsRefuseHarness.FN_ANYK, h.calls, "ждёт клавишу")
+
+
+CMD_FTP_START, CMD_FTP_STOP, RESP_FTP_START, RESP_FTP_STOP = 0x06, 0x07, 0x86, 0x87
+
+
+class FtpStartApp(EspApp):
+    """ESP с FTP-сервером. volumes — маска томов ESP 0.1.184 (ответ на вопрос #FF); None — прежняя
+    прошивка: байт тома не читает и сразу запускает сервер."""
+
+    def __init__(self, volumes: int | None) -> None:
+        super().__init__()
+        self.volumes = volumes
+        self.starts: list[bytes] = []
+
+    def __call__(self, command: int, payload: bytes) -> bytes:
+        if command == CMD_FTP_START:
+            self.commands.append(command)
+            self.starts.append(payload)
+            if self.volumes is not None and payload[-1:] == b"\xFF":
+                return frame(RESP_ACK) + frame(RESP_FTP_START, bytes([2, 0, 0, self.volumes]))
+            reply = bytes([1, 21, 0]) + (payload[-1:] if self.volumes is not None else b"")
+            return frame(RESP_ACK) + frame(RESP_FTP_START, reply)
+        if command == CMD_FTP_STOP:
+            self.commands.append(command)
+            return frame(RESP_ACK) + frame(RESP_FTP_STOP, b"\1")
+        return super().__call__(command, payload)
+
+
+class FtpVolumeHarness(NtpHarness):
+    """FTP-плагин целиком: zifi.ini «на карте», клавиши WC — по сценарию keys (каждая — один опрос
+    своего API), снимки экрана окна выбора тома при каждой его перерисовке."""
+
+    FN_UP, FN_DOWN, FN_ENTER, FN_ANYK, FN_WAITUP = 0x11, 0x12, 0x16, 0x2D, 0x2E
+    KEYS = {"up": 0x11, "down": 0x12, "enter": 0x16, "esc": base.FN_ESC}
+
+    def __init__(self, keys: list[str]) -> None:
+        SpiHarness.__init__(self, FTP_WMF, FTP_SYM)
+        self.files = {b"zifi": (0, True), b"zifi.ini": (len(self.INI), False)}
+        self.clock = {}
+        self.clock_register = 0
+        self.keys = list(keys)
+        self.menu_screens: list[dict[int, bytes]] = []
+        self.menu_colors: list[dict[int, list[int]]] = []
+        self.machine.iff1 = self.machine.iff2 = 1
+
+    def handle_api(self) -> None:
+        m = self.machine
+        api = m.a
+        if api in self.KEYS.values():
+            self.calls.append(api)
+            pressed = bool(self.keys) and self.KEYS[self.keys[0]] == api
+            if pressed:
+                self.keys.pop(0)
+            self.flags(zero=not pressed)
+            self.ret()
+            return
+        if api in (self.FN_ANYK, self.FN_WAITUP):
+            self.calls.append(api)
+            self.flags(zero=True)
+            self.ret()
+            return
+        menu = api == base.FN_TXTPR and m.ix == self.symbol("VolWindow")
+        if menu:
+            self.screen, self.colors = {}, {}
+        super().handle_api()
+        if menu:
+            self.menu_screens.append({row: bytes(text) for row, text in self.screen.items()})
+            self.menu_colors.append({row: list(c) for row, c in self.colors.items()})
+
+    def text(self, row: int, screen: int = -1) -> bytes:
+        """Строка row окна выбора на снимке screen; знаки — байтами CP866 (#10 — «►»)."""
+        return self.menu_screens[screen].get(row, b"").rstrip()
+
+    def root(self) -> str:
+        field = self.symbol("UiRootField")
+        return bytes(self.memory[field:field + 16]).decode("ascii").rstrip()
+
+
+class FtpVolumeChoiceTest(unittest.TestCase):
+    """FTP 0.18: при старте — вопрос о томах (байт тома #FF) и окно выбора, если кроме карты Evo
+    есть microSD Tang или флешка USB-C ESP32; карта Evo — как прежде. Окно — в стиле VDAC4 VFS."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        need(FTP_WMF, FTP_SYM)
+
+    def run_plugin(self, volumes: int | None, keys: list[str]) -> tuple[FtpVolumeHarness, FtpStartApp]:
+        h = FtpVolumeHarness(keys)
+        h.app = app = FtpStartApp(volumes)
+        h.run(h.symbol("PLUGIN"))
+        self.assertEqual(h.keys, [], "все клавиши сценария прочитаны")
+        return h, app
+
+    def test_header_and_start_body(self) -> None:
+        data = FTP_WMF.read_bytes()
+        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 FTP Server v0.18")
+        h = FtpVolumeHarness([])
+        self.assertEqual(h.symbol("LinkFtpStartLen"), 10, "порт, логин, пароль, возможности, том")
+        self.assertEqual(h.symbol("VfsCrcHi"), 0xBE00, "таблицы CRC — в конце окна")
+        self.assertEqual(h.symbol("VfsCrcLo"), 0xBF00)
+
+    def test_tang_is_chosen_from_three_volumes(self) -> None:
+        h, app = self.run_plugin(7, ["down", "enter", "esc"])
+        self.assertEqual([s[-1] for s in app.starts], [0xFF, 1], "вопрос, затем том 1 — microSD Tang")
+        self.assertEqual(app.starts[1][:-1], app.starts[0][:-1], "остальное тело то же")
+        self.assertEqual(app.commands[-1], CMD_FTP_STOP, "Esc остановил сервер")
+        window = h.prwow_windows[1]
+        self.assertEqual((window[4], window[5], window[6]), (46, 11, 0x17), "окно выбора: 3 строки")
+        # Строки окна: 1 — пусто, 2 — вопрос (#0E — по центру; модель TXTPR центр не считает),
+        # 4…6 — тома, 8 — разделитель ╟──╢ (его рисует PRWOW), 9 — клавиши.
+        self.assertEqual(h.text(2, 0), b"Share over FTP")
+        rows = [h.text(row, 0) for row in (4, 5, 6)]
+        self.assertTrue(rows[0].startswith(b"  \x10 ZX Evo"), rows[0])
+        self.assertIn(b"card of the WC panel", rows[0])
+        self.assertTrue(rows[1].startswith(b"    SD Card Tang"), rows[1])
+        self.assertTrue(rows[2].startswith(b"    USB Drive ESP32"), rows[2])
+        keys = h.text(9, 0)
+        for word in (b"\x18\x19 choose", b"Enter share", b"Esc exit"):
+            self.assertIn(word, keys)
+        # После «вниз» полоса — на второй строке: чёрный по голубому во всю ширину, по знаку поля
+        colors = h.menu_colors[1]
+        self.assertTrue(h.text(5, 1).startswith(b"  \x10 SD Card Tang"))
+        self.assertEqual(set(colors[5][1:43]), {0x50}, "полоса — одним цветом")
+        self.assertEqual(colors[5][0], 0x17, "поле слева — цветом окна")
+        self.assertEqual(colors[4][4], 0x1F, "имя на прочих строках — ярко-белое")
+        self.assertEqual(colors[4][20], 0x15, "пояснение — голубое")
+        self.assertEqual(h.root(), "SD Card Tang", "в окне сервера — отдаваемый том")
+
+    def test_usb_with_two_rows(self) -> None:
+        h, app = self.run_plugin(0b101, ["down", "down", "enter", "esc"])
+        self.assertEqual([s[-1] for s in app.starts], [0xFF, 2], "второй строкой — флешка, том 2")
+        self.assertEqual(h.prwow_windows[1][5], 10, "две строки — окно ниже")
+        self.assertTrue(h.text(5, -1).startswith(b"  \x10 USB Drive ESP32"))
+        self.assertNotIn(b"SD Card Tang", b" ".join(h.text(r, -1) for r in range(1, 10)))
+        self.assertEqual(h.root(), "USB Drive ESP32")
+
+    def test_enter_keeps_zx_evo(self) -> None:
+        h, app = self.run_plugin(7, ["enter", "esc"])
+        self.assertEqual([s[-1] for s in app.starts], [0xFF, 0], "карта Evo — как прежде")
+        self.assertEqual(h.root(), "ZX Evo")
+
+    def test_only_evo_shows_no_window(self) -> None:
+        h, app = self.run_plugin(1, ["esc"])
+        self.assertEqual([s[-1] for s in app.starts], [0xFF, 0])
+        self.assertEqual(h.menu_screens, [], "выбирать не из чего — окна нет")
+        self.assertEqual(len(h.prwow_windows), 1, "только окно сервера")
+
+    def test_old_firmware_starts_at_once(self) -> None:
+        # Прошивка до 0.1.184: байт тома не читает и на вопрос сразу запускает сервер на карте Evo
+        h, app = self.run_plugin(None, ["esc"])
+        self.assertEqual(len(app.starts), 1, "второго FTP_START нет")
+        self.assertEqual(h.menu_screens, [])
+        self.assertEqual(h.root(), "ZX Evo")
+        self.assertEqual(app.commands[-1], CMD_FTP_STOP)
+
+    def test_esc_in_the_window_exits(self) -> None:
+        h, app = self.run_plugin(7, ["esc"])
+        self.assertEqual([s[-1] for s in app.starts], [0xFF], "сервер не запускали")
+        self.assertEqual(h.machine.a, 0, "панели не перечитывать")
 
 
 def current_byte_variant(case: type) -> type:

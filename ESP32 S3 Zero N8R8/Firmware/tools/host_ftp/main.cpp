@@ -8,6 +8,12 @@
 // Запуск:
 //   host_ftp.exe <папка-корень> [порт] [пояс, часы]
 //
+// Местные тома (0.1.184), как у стенда SMB: ZIFI_HOST_TANG=<папка> — microSD Tang (образ FatFs в
+// памяти с копией папки, «-» — пустая карта), ZIFI_HOST_USB=<папка> — флешка USB-C ESP32;
+// ZIFI_HOST_*_ABSENT=1 — тома нет. ZIFI_SIM_FTP_VOLUME=<0|1|2|255> — байт тома в FTP_START
+// (255 — только вопрос о томах: стенд печатает маску и запускает сервер на томе из
+// ZIFI_SIM_FTP_PICK, по умолчанию 0).
+//
 // К нему подключается любой FTP-клиент по 127.0.0.1, вход zx / zx.
 
 #include <atomic>
@@ -22,6 +28,9 @@
 #include <WiFi.h>
 
 #include "zifi/ftp_server.hpp"
+#include "zifi/smb_server.hpp"
+#include "zifi/tang_vfs.hpp"
+#include "host_fatfs.hpp"
 #include "zifi/z80_transport.hpp"
 #include "host_serial_link.hpp"
 #include "zifi/vfs_bridge.hpp"
@@ -85,8 +94,39 @@ int main(int argc, char** argv) {
 
   zifi::FtpServer server(bridge, printEvent, nullptr);
   server.setTimezoneHours(static_cast<int8_t>(timezoneHours));
+  // Тома, как на плате (main.cpp): источники моста с корнями шар SMB и пробы «том есть».
+  if (const char* tang = std::getenv("ZIFI_HOST_TANG")) {
+    std::string problem;
+    if (!zifi::host::createTangCard(std::strcmp(tang, "-") == 0 ? "" : tang, 64, problem)) {
+      std::printf("Карта Tang не создана: %s\n", problem.c_str());
+      return 1;
+    }
+    static zifi::TangVfs tangVfs(zifi::host::tangVolume());
+    bridge.attachLocal(zifi::SmbServer::kTangRoot, &tangVfs);
+    server.setLocalVolume(zifi::FtpServer::kVolumeTang, zifi::SmbServer::kTangRoot,
+                          [](void*) { return zifi::host::tangCardPresent(); }, nullptr);
+    if (std::getenv("ZIFI_HOST_TANG_ABSENT") != nullptr) {
+      zifi::host::setTangCardPresent(false);
+    }
+  }
+  if (const char* usb = std::getenv("ZIFI_HOST_USB")) {
+    std::string problem;
+    if (!zifi::host::createUsbFlash(std::strcmp(usb, "-") == 0 ? "" : usb, 64, problem)) {
+      std::printf("Флешка USB не создана: %s\n", problem.c_str());
+      return 1;
+    }
+    static zifi::TangVfs usbVfs(zifi::host::usbVolume(), zifi::TangVfs::kUsbSerial, "USB");
+    bridge.attachLocal(zifi::SmbServer::kUsbRoot, &usbVfs);
+    server.setLocalVolume(zifi::FtpServer::kVolumeUsb, zifi::SmbServer::kUsbRoot,
+                          [](void*) { return zifi::host::usbFlashPresent(); }, nullptr);
+    if (std::getenv("ZIFI_HOST_USB_ABSENT") != nullptr) {
+      zifi::host::setUsbFlashPresent(false);
+    }
+  }
 
-  // Тело FTP_START, как его шлёт VDAC4FTP.WMF: [порт LE16][логин,0][пароль,0].
+  // Тело FTP_START, как его шлёт VDAC4FTP.WMF: [порт LE16][логин,0][пароль,0][возможности].
+  // ZIFI_SIM_FTP_CAPS=<число> — байт возможностей (по умолчанию 1, как у 0.18: DELETE удаляет и
+  // пустой каталог); «none» — без байта, как у плагина до 0.18.
   uint8_t payload[32] = {};
   size_t offset = 0;
   payload[offset++] = static_cast<uint8_t>(port);
@@ -96,6 +136,22 @@ int main(int argc, char** argv) {
     std::memcpy(payload + offset, field, size);
     offset += size;
   }
+  const char* caps = std::getenv("ZIFI_SIM_FTP_CAPS");
+  if (caps == nullptr || std::strcmp(caps, "none") != 0) {
+    payload[offset++] =
+        static_cast<uint8_t>(caps == nullptr ? 1 : std::atoi(caps));
+  }
+  // Байт тома (0.1.184). 255 — как плагин 0.18: сначала вопрос о томах, затем запуск.
+  const char* volume = std::getenv("ZIFI_SIM_FTP_VOLUME");
+  if (volume != nullptr) {
+    payload[offset++] = static_cast<uint8_t>(std::atoi(volume));
+    if (zifi::FtpServer::isVolumeQuery(payload, static_cast<uint16_t>(offset))) {
+      std::printf("FTP volumes mask=%u\n", server.availableVolumes());
+      std::fflush(stdout);
+      const char* pick = std::getenv("ZIFI_SIM_FTP_PICK");
+      payload[offset - 1] = static_cast<uint8_t>(pick != nullptr ? std::atoi(pick) : 0);
+    }
+  }
   uint16_t actualPort = 0;
   char error[96] = {};
   if (!server.start(payload, static_cast<uint16_t>(offset), actualPort, error,
@@ -103,8 +159,8 @@ int main(int argc, char** argv) {
     std::printf("FTP не поднялся: %s\n", error);
     return 1;
   }
-  std::printf("FTP-стенд слушает 127.0.0.1:%u, корень %s, пояс %+d\n",
-              actualPort, root.c_str(), timezoneHours);
+  std::printf("FTP-стенд слушает 127.0.0.1:%u, корень %s, пояс %+d, том %u\n",
+              actualPort, root.c_str(), timezoneHours, server.volume());
   std::fflush(stdout);
 
   // Сетевая сторона — «ядро 0»: FtpServer::poll ждёт результатов VFS и сам

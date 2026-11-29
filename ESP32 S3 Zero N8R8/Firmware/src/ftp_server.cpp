@@ -9,6 +9,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <esp_heap_caps.h>
+
 #include "zifi/arduino_compat.hpp"
 #include "zifi/fat_time.hpp"
 #include "zifi/protocol.hpp"
@@ -51,6 +53,76 @@ bool copyCredential(const uint8_t* payload, uint16_t length, uint16_t& offset,
 
 size_t minimum(size_t left, size_t right) {
   return left < right ? left : right;
+}
+
+// Ключи «ls» в начале аргумента LIST и NLST («-la», «-a -l»): пропускаются, остальное — путь.
+const char* skipListOptions(const char* argument) {
+  const char* p = argument == nullptr ? "" : argument;
+  while (*p == '-') {
+    while (*p != 0 && *p != ' ' && *p != '\t') {
+      ++p;
+    }
+    while (*p == ' ' || *p == '\t') {
+      ++p;
+    }
+  }
+  return p;
+}
+
+// Маска имени: «*» — любые знаки, «?» — один; латиница без учёта регистра, как имена FAT.
+bool wildcardMatch(const char* pattern, const char* name) {
+  const char* star = nullptr;
+  const char* resume = nullptr;
+  while (*name != 0) {
+    if (*pattern == '*') {
+      star = pattern++;
+      resume = name;
+      continue;
+    }
+    if (*pattern != 0 &&
+        (*pattern == '?' ||
+         tolower(static_cast<unsigned char>(*pattern)) ==
+             tolower(static_cast<unsigned char>(*name)))) {
+      ++pattern;
+      ++name;
+      continue;
+    }
+    if (star == nullptr) {
+      return false;
+    }
+    pattern = star + 1;
+    name = ++resume;
+  }
+  while (*pattern == '*') {
+    ++pattern;
+  }
+  return *pattern == 0;
+}
+
+// Хвост FTP_START за паролем: [возможности][том]. Строки логина и пароля пропускаются так же,
+// как их читает copyCredential. Нет байта — возможностей нет, том WC (0).
+void parseStartTail(const uint8_t* payload, uint16_t length, uint8_t& caps,
+                    uint8_t& volume) {
+  caps = 0;
+  volume = 0;
+  if (payload == nullptr || length < 2) {
+    return;
+  }
+  uint16_t offset = 2;
+  for (int field = 0; field < 2 && offset < length; ++field) {
+    while (offset < length && payload[offset] != 0) {
+      ++offset;
+    }
+    if (offset < length) {
+      ++offset;  // ноль строки
+    }
+  }
+  if (offset < length) {
+    caps = payload[offset++];
+  }
+  if (offset < length) {
+    volume = payload[offset];
+  }
 }
 
 // Часы ESP идут от NTP; до синхронизации time() показывает 1970-й. Раньше
@@ -103,6 +175,10 @@ FtpServer::FtpServer(VfsBridge& bridge, EventSink eventSink,
       sessions_{},
       vfsOwner_(nullptr),
       running_(false),
+      pluginRemovesDirectories_(false),
+      volume_(kVolumeEvo),
+      rootPrefix_(nullptr),
+      localVolumes_{},
       port_(21),
       timezoneSeconds_(0),
       user_{},
@@ -161,6 +237,28 @@ bool FtpServer::start(const uint8_t* payload, uint16_t length,
       snprintf(password_, sizeof(password_), "%s", parsed);
     }
   }
+  // За паролем — байт возможностей плагина (VDAC4FTP 0.18) и том (0.1.184). Старый плагин их
+  // не шлёт: том WC, каталоги по DELETE он не удаляет.
+  uint8_t caps = 0;
+  uint8_t volume = kVolumeEvo;
+  parseStartTail(payload, length, caps, volume);
+  pluginRemovesDirectories_ = (caps & kPluginCapRemoveDirectory) != 0;
+  volume_ = kVolumeEvo;
+  rootPrefix_ = nullptr;
+  if (volume >= kVolumeCount) {
+    setExternalError(error, errorSize, "ftp bad volume");
+    return false;
+  }
+  if (volume != kVolumeEvo) {
+    const LocalVolume& local = localVolumes_[volume];
+    if (local.root == nullptr || local.probe == nullptr ||
+        !local.probe(local.context)) {
+      setExternalError(error, errorSize, "ftp volume not ready");
+      return false;
+    }
+    volume_ = volume;
+    rootPrefix_ = local.root;
+  }
   if (WiFi.status() != WL_CONNECTED) {
     setExternalError(error, errorSize, "ftp no wifi");
     return false;
@@ -181,6 +279,33 @@ bool FtpServer::start(const uint8_t* payload, uint16_t length,
   actualPort = port_;
   setExternalError(error, errorSize, "");
   return true;
+}
+
+void FtpServer::setLocalVolume(uint8_t volume, const char* root,
+                               VolumeProbe probe, void* context) {
+  if (volume == kVolumeEvo || volume >= kVolumeCount) {
+    return;
+  }
+  localVolumes_[volume] = LocalVolume{root, probe, context};
+}
+
+uint8_t FtpServer::availableVolumes() const {
+  uint8_t mask = 1u << kVolumeEvo;
+  for (uint8_t volume = kVolumeTang; volume < kVolumeCount; ++volume) {
+    const LocalVolume& local = localVolumes_[volume];
+    if (local.root != nullptr && local.probe != nullptr &&
+        local.probe(local.context)) {
+      mask |= static_cast<uint8_t>(1u << volume);
+    }
+  }
+  return mask;
+}
+
+bool FtpServer::isVolumeQuery(const uint8_t* payload, uint16_t length) {
+  uint8_t caps = 0;
+  uint8_t volume = kVolumeEvo;
+  parseStartTail(payload, length, caps, volume);
+  return volume == kVolumeQuery;
 }
 
 void FtpServer::stop() {
@@ -373,7 +498,7 @@ bool FtpServer::commandUsesVfs(const char* line) {
   command[used] = 0;
   static constexpr const char* kVfsCommands[] = {
       "CWD", "XCWD", "CDUP", "SIZE", "LIST", "NLST",
-      "RETR", "STOR", "DELE", "MKD", "XMKD",
+      "RETR", "STOR", "DELE", "MKD", "XMKD", "RMD", "XRMD",
       "MDTM", "MFMT", "MLSD", "MLST"};
   for (const char* candidate : kVfsCommands) {
     if (strcmp(command, candidate) == 0) {
@@ -716,6 +841,18 @@ bool FtpServer::requestVfs(VfsOperation operation, const char* path,
                            uint32_t timeoutMs, WaitHook hook,
                            void* hookContext) {
   memset(&result, 0, sizeof(result));
+  // Местный том (microSD Tang, флешка): путь FTP «/A/B» уходит мосту как «корень/A/B», корень FTP
+  // «/» — как сам корень; мост по нему отдаёт запрос источнику тома (VfsBridge::route).
+  char routed[kMaxPath + 1];
+  if (path != nullptr && rootPrefix_ != nullptr) {
+    const int written = snprintf(routed, sizeof(routed), "%s%s", rootPrefix_,
+                                 strcmp(path, "/") == 0 ? "" : path);
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(routed)) {
+      snprintf(lastVfsError_, sizeof(lastVfsError_), "path-too-long");
+      return false;
+    }
+    path = routed;
+  }
   if (!bridge_.submit(operation, path, value)) {
     snprintf(lastVfsError_, sizeof(lastVfsError_), "bridge-busy");
     return false;
@@ -968,25 +1105,53 @@ void FtpServer::setModificationTime(Session& session, const char* argument) {
 
 void FtpServer::list(Session& session, ListFormat format,
                      const char* argument) {
-  // LIST и NLST аргумент не разбирают: клиенты шлют туда ключи «-la». MLSD
-  // по RFC 3659 принимает только путь каталога.
+  // MLSD по RFC 3659 принимает только путь каталога. LIST и NLST (0.1.184) — как «ls»: ключи «-la»
+  // пропускаются, остальное — путь каталога, путь файла (одна строка о нём) или маска в последнем
+  // компоненте («/DOCS/*.TXT»). Прежде их аргумент не разбирался вовсе, и WinINet — им пользуется
+  // Проводник Windows: FtpFindFirstFile по «/DOCS/*» шлёт «LIST /DOCS/» — получал список текущего
+  // каталога вместо подкаталога. Папку на карте Evo Проводник так и не удалял: искал в ней чужие имена
+  // и через время сообщал «ресурс недоступен» (плата, 29.11.2026).
   char path[kMaxPath + 1];
+  char pattern[kMaxPath + 1] = "";
   const char* directory = session.cwd;
-  if (format == ListFormat::kMachine && argument != nullptr &&
-      *argument != 0) {
-    if (!normalizePath(session, argument, path)) {
+  const char* target = format == ListFormat::kMachine
+                           ? (argument == nullptr ? "" : argument)
+                           : skipListOptions(argument);
+  if (*target != 0) {
+    if (!normalizePath(session, target, path)) {
       closePassive(session);
       reply(session, "550 Cannot list directory\r\n");
       return;
     }
+    if (format != ListFormat::kMachine) {
+      char* slash = strrchr(path, '/');
+      if (slash != nullptr && strpbrk(slash + 1, "*?") != nullptr) {
+        snprintf(pattern, sizeof(pattern), "%s", slash + 1);
+        if (slash == path) {
+          slash[1] = 0;  // маска в корне: каталог — сам корень
+        } else {
+          *slash = 0;
+        }
+      }
+    }
     directory = path;
   }
   VfsResult result;
+  VfsResult single;
+  bool listFile = false;
   if (!requestVfs(VfsOperation::kOpenDirectory, directory, 0, result,
                   kVfsNormalTimeoutMs)) {
-    closePassive(session);
-    reply(session, "550 Cannot list directory\r\n");
-    return;
+    // «LIST файл» — одна строка о нём, как «ls -l файл»
+    if (format == ListFormat::kMachine || pattern[0] != 0 || *target == 0 ||
+        !statPath(directory, single) || single.isDirectory) {
+      closePassive(session);
+      reply(session, "550 Cannot list directory\r\n");
+      return;
+    }
+    listFile = true;
+    const char* slash = strrchr(directory, '/');
+    snprintf(single.name, sizeof(single.name), "%s",
+             slash != nullptr ? slash + 1 : directory);
   }
   reply(session, "150 Here comes the directory listing\r\n");
   if (!openData(session)) {
@@ -994,16 +1159,35 @@ void FtpServer::list(Session& session, ListFormat format,
   }
 
   bool failed = false;
+  bool fileSent = false;
   char failure[sizeof(lastVfsError_)] = "none";
   while (!failed) {
-    if (!requestVfs(VfsOperation::kReadDirectory, nullptr, 0, result,
-                    kVfsNormalTimeoutMs)) {
-      snprintf(failure, sizeof(failure), "%s", lastVfsError_);
-      failed = true;
-      break;
-    }
-    if (result.atEnd) {
-      break;
+    if (listFile) {
+      if (fileSent) {
+        break;
+      }
+      result = single;
+      fileSent = true;
+    } else {
+      if (!requestVfs(VfsOperation::kReadDirectory, nullptr, 0, result,
+                      kVfsNormalTimeoutMs)) {
+        snprintf(failure, sizeof(failure), "%s", lastVfsError_);
+        failed = true;
+        break;
+      }
+      if (result.atEnd) {
+        break;
+      }
+      // «.» и «..» — записи самого каталога FAT, их отдаёт FINDNEXT WC (с флешки и карты Tang их нет).
+      // В LIST и NLST их нет, как у «ls» без -a: WinINet отдавал их Проводнику как подкаталоги. В MLSD
+      // они остаются — с фактами cdir и pdir (RFC 3659).
+      if (format != ListFormat::kMachine &&
+          (strcmp(result.name, ".") == 0 || strcmp(result.name, "..") == 0)) {
+        continue;
+      }
+      if (pattern[0] != 0 && !wildcardMatch(pattern, result.name)) {
+        continue;
+      }
     }
     if (format == ListFormat::kNames) {
       failed = !sendAll(session.dataClient,
@@ -1355,6 +1539,157 @@ void FtpServer::makeDirectory(Session& session, const char* argument) {
   }
 }
 
+// RMD (0.1.184): удалить каталог вместе со всем, что в нём есть. Wild Commander сам непустую
+// папку удалить не умеет, а его функция удаления (API 75) пустоту каталога не проверяет — у
+// непустого она освободила бы цепочку самого каталога, а кластеры файлов в нём потерялись бы.
+// Поэтому дерево разбирает ESP, снизу вверх: файлы удаляет по одному, в подкаталоги спускается,
+// каталог удаляет, только когда он пуст; плагин (VDAC4FTP 0.18) перед удалением каталога ещё
+// раз проверяет его пустоту сам. FileZilla и другие клиенты обычно чистят папку сами (DELE
+// каждого файла) — тогда RMD приходит уже на пустой каталог и проходит одним шагом.
+void FtpServer::removeDirectory(Session& session, const char* argument) {
+  if (argument == nullptr || *argument == 0) {
+    reply(session, "501 Missing directory name\r\n");
+    return;
+  }
+  char path[kMaxPath + 1];
+  VfsResult result;
+  if (!normalizePath(session, argument, path) || strcmp(path, "/") == 0) {
+    reply(session, "550 Cannot remove this directory\r\n");
+    return;
+  }
+  if (!statPath(path, result) || !result.isDirectory) {
+    reply(session, "550 No such directory\r\n");
+    return;
+  }
+  // Тома ESP (microSD Tang, флешка) удаляет FatFs — ему плагин не нужен.
+  if (rootPrefix_ == nullptr && !pluginRemovesDirectories_) {
+    reply(session, "550 Directory removal needs VDAC4FTP.WMF 0.18 or newer\r\n");
+    return;
+  }
+  char failure[sizeof(lastVfsError_)] = "none";
+  if (removeTree(path, failure, sizeof(failure))) {
+    reply(session, "250 Directory removed\r\n");
+  } else {
+    replyFormat(session, "550 Remove failed (%s)\r\n", failure);
+  }
+}
+
+// Дерево разбирается без рекурсии: «текущий» каталог — строка пути. Проход читает каталог до
+// конца (или пока имена помещаются в буфер) и только потом удаляет: перечисление на Z80 одно,
+// и удаление посреди него сбило бы обход. Найден подкаталог — спускаемся в него; каталог пуст —
+// удаляем его и поднимаемся к родителю, пока не удалим сам root. Каждый проход что-то удаляет
+// или спускается глубже, поэтому обход конечен; первый же отказ его останавливает.
+bool FtpServer::removeTree(const char* root, char* failure, size_t failureSize) {
+  char* names = static_cast<char*>(
+      heap_caps_malloc(kRemoveNamesBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (names == nullptr) {
+    snprintf(failure, failureSize, "no-memory");
+    return false;
+  }
+  char current[kMaxPath + 1];
+  snprintf(current, sizeof(current), "%s", root);
+  const size_t rootLength = strlen(root);
+  VfsResult result;
+  bool removed = false;
+  // Предохранитель от зацикливания, если том отвечает «удалено», а запись остаётся.
+  for (uint32_t steps = 0; steps < 100000; ++steps) {
+    if (!requestVfs(VfsOperation::kOpenDirectory, current, 0, result,
+                    kVfsNormalTimeoutMs)) {
+      snprintf(failure, failureSize, "opendir %s", lastVfsError_);
+      break;
+    }
+    size_t used = 0;
+    bool more = false;
+    bool readFailed = false;
+    while (true) {
+      if (!requestVfs(VfsOperation::kReadDirectory, nullptr, 0, result,
+                      kVfsNormalTimeoutMs)) {
+        snprintf(failure, failureSize, "readdir %s", lastVfsError_);
+        readFailed = true;
+        break;
+      }
+      if (result.atEnd) {
+        break;
+      }
+      // «.» и «..» есть в каждом подкаталоге FAT: это не содержимое.
+      if (strcmp(result.name, ".") == 0 || strcmp(result.name, "..") == 0) {
+        continue;
+      }
+      const size_t length = strlen(result.name);
+      if (used + length + 2 > kRemoveNamesBytes) {
+        more = true;  // остальное — следующим проходом, после удаления этих
+        break;
+      }
+      names[used++] = result.isDirectory ? 1 : 0;
+      memcpy(names + used, result.name, length + 1);
+      used += length + 1;
+    }
+    if (readFailed) {
+      break;
+    }
+
+    // Файлы прохода — удалить; первый подкаталог — запомнить.
+    const char* subdirectory = nullptr;
+    bool deleteFailed = false;
+    char child[kMaxPath + 1];
+    for (size_t at = 0; at < used;) {
+      const bool isDirectory = names[at] != 0;
+      const char* name = names + at + 1;
+      at += 2 + strlen(name);
+      if (isDirectory) {
+        if (subdirectory == nullptr) {
+          subdirectory = name;
+        }
+        continue;
+      }
+      if (snprintf(child, sizeof(child), "%s/%s", current, name) >=
+          static_cast<int>(sizeof(child))) {
+        snprintf(failure, failureSize, "path too long");
+        deleteFailed = true;
+        break;
+      }
+      if (!requestVfs(VfsOperation::kDelete, child, 0, result,
+                      kVfsMutateTimeoutMs)) {
+        snprintf(failure, failureSize, "delete %.40s", name);
+        deleteFailed = true;
+        break;
+      }
+    }
+    if (deleteFailed) {
+      break;
+    }
+    if (subdirectory != nullptr) {
+      if (snprintf(child, sizeof(child), "%s/%s", current, subdirectory) >=
+          static_cast<int>(sizeof(child))) {
+        snprintf(failure, failureSize, "path too long");
+        break;
+      }
+      memcpy(current, child, strlen(child) + 1);
+      continue;
+    }
+    if (more) {
+      continue;
+    }
+    // Каталог пуст: удалить его и вернуться к родителю.
+    if (!requestVfs(VfsOperation::kDelete, current, 0, result,
+                    kVfsMutateTimeoutMs)) {
+      snprintf(failure, failureSize, "rmdir %s", lastVfsError_);
+      break;
+    }
+    if (strlen(current) <= rootLength) {
+      removed = true;
+      break;
+    }
+    char* slash = strrchr(current, '/');
+    *slash = 0;  // путь глубже root: косая черта в нём есть
+  }
+  if (!removed && strcmp(failure, "none") == 0) {
+    snprintf(failure, failureSize, "too many steps");
+  }
+  heap_caps_free(names);
+  return removed;
+}
+
 void FtpServer::executeCommand(Session& session, char* line) {
   while (*line == ' ' || *line == '\t') {
     ++line;
@@ -1441,6 +1776,8 @@ void FtpServer::executeCommand(Session& session, char* line) {
     deleteFile(session, argument);
   } else if (strcmp(line, "MKD") == 0 || strcmp(line, "XMKD") == 0) {
     makeDirectory(session, argument);
+  } else if (strcmp(line, "RMD") == 0 || strcmp(line, "XRMD") == 0) {
+    removeDirectory(session, argument);
   } else if (strcmp(line, "QUIT") == 0) {
     reply(session, "221 Goodbye\r\n");
     dropControl(session, "quit");
