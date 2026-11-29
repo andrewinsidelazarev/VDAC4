@@ -122,6 +122,7 @@ extern int ftc3d_strip_lines;
 int ftc3d_disable_order;
 int ftc3d_exact;                /* 1 — без быстрого пути raster_tex_fast: эталон побайтно */
 int ftc3d_variant = -1;         /* ≥ 0 — вариант работы с памятью вместо обычного (render_variant) */
+int ftc3d_ssaa_per_sample;      /* 1 — SSAA быстрого пути прежний (прошивки 36–41): цвет у каждого отсчёта */
 #endif
 #ifdef FTC3D_STATS              /* счёт работы быстрого пути (проверки на ПК) */
 uint64_t ftc3d_fast_rows, ftc3d_fast_segments, ftc3d_fast_tested, ftc3d_fast_shaded, ftc3d_fast_calls, ftc3d_fast_spans;
@@ -185,6 +186,7 @@ void ftc3d_scratch_lost(ftc3d_t *g)
     g->ntris = g->dropped = 0;
     g->ncached = g->cache_used = 0;
     g->tex_valid = 0;
+    g->zgen = FTC3D_ZGEN_MAX;       /* z-буфер затёрт чужой задачей: следующая полоса его очистит */
 }
 
 void ftc3d_reset(ftc3d_t *g)
@@ -207,6 +209,8 @@ void ftc3d_reset(ftc3d_t *g)
     g->ncached = g->cache_used = 0;
     g->tex_valid = 0;
     g->fast_lut_steps = -1.0f;
+    g->zgen = FTC3D_ZGEN_MAX;       /* содержимое z-буфера неизвестно: следующая полоса его очистит */
+    g->zbase = 0;
 }
 
 /* m = m × n (обе — аффинные 3×4) */
@@ -535,34 +539,56 @@ static int texture(ftc_t *c)
     return 1;
 }
 
+/* Сетка без флага 8 на месте закэшированной: копия в кэше могла устареть — выбросить её (как это
+   делает mesh_words без keep). */
+static void mesh_forget(ftc3d_t *g, uint32_t addr, uint32_t words)
+{
+    for (uint32_t i = 0; i < g->ncached; i++)
+        if (g->cached[i].addr == addr && g->cached[i].words == words)
+            g->cached[i].addr = 0xFFFFFFFFu;
+}
+
 /* Q8.8 XYZ, unsigned Q12.4 UV, unsigned Q4.12 RGB: 16 bytes per vertex.
-   Faces are three uint16 indices and a reserved zero uint16. */
+   Faces are three uint16 indices and a reserved zero uint16.
+   flags: 1 — отбросить нелицевые грани; 8 (прошивка 42, 3D API 4) — сетка не меняется: грани и
+   все вершины BL616 читает из RAM_G один раз и держит копию в кэше неизменных сеток (тот же, что у
+   CMD_3D_MESH, FTC3D_CACHE_WORDS слов), дальше — из неё. Чтение по шине — 3,4 мс кадра ROOMTEST
+   (замер на плате 28.11.2026: комната — две сетки, 13,4 КБ). Без 8 — как прежде: грани и нужный
+   кусок вершин читаются заново, а копия в кэше (если была) выбрасывается. */
 static FTC3D_HOT int texmesh(ftc_t *c)
 {
     ftc3d_t *g = &c->g3d;
     uint32_t nv = c->p[2] & 65535u, nf = c->p[2] >> 16, flags = c->p[3];
     if (!g->tex_valid || !g->w || nv > FTC3D_MAX_VERTS || nf > FTC3D_MAX_FACES ||
-        flags & ~1u || !ram_range(c->p[0], nv * 16) || !ram_range(c->p[1], nf * 8)) return 0;
-    uint32_t *raw = (uint32_t *)g->pix[0];
-    c->bus.rd(c->bus.ctx, c->p[1], g->faces, nf * 2);
+        flags & ~(MESH_CULL | MESH_STATIC) || !ram_range(c->p[0], nv * 16) || !ram_range(c->p[1], nf * 8)) return 0;
+    if(!nf)return 1;
+    const int keep = (flags & MESH_STATIC) != 0;
+    uint32_t *const tmp = (uint32_t *)g->pix[0];
+    const uint32_t *const fw = mesh_words(c, c->p[1], nf * 2, g->faces, keep);   /* грани */
     uint32_t first=nv,last=0;
     for(uint32_t f=0;f<nf;f++) {
-        uint32_t indices[3]={g->faces[f*2]&65535u,g->faces[f*2]>>16,g->faces[f*2+1]&65535u};
-        if(g->faces[f*2+1]>>16)return 0;
+        uint32_t indices[3]={fw[f*2]&65535u,fw[f*2]>>16,fw[f*2+1]&65535u};
+        if(fw[f*2+1]>>16)return 0;
         for(int i=0;i<3;i++) {
             if(indices[i]>=nv)return 0;
             if(indices[i]<first)first=indices[i];
             if(indices[i]>last)last=indices[i];
         }
     }
-    if(!nf)return 1;
-    /* Fetch only the referenced interval, preserving the dynamic-source rules.
-       The entire declared source range was still validated above. */
-    c->bus.rd(c->bus.ctx,c->p[0]+first*16,raw+first*4,(last-first+1)*4);
+    /* Без 8 — fetch only the referenced interval, preserving the dynamic-source rules (the entire
+       declared source range was still validated above). С 8 — все вершины, один раз, в кэш. */
+    const uint32_t *raw;
+    if (keep) {
+        raw = mesh_words(c, c->p[0], nv * 4, tmp, 1);
+    } else {
+        mesh_forget(g, c->p[0], nv * 4);
+        c->bus.rd(c->bus.ctx,c->p[0]+first*16,tmp+first*4,(last-first+1)*4);
+        raw = tmp;
+    }
     memset(g->vsh+first,0,last-first+1);
     for (uint32_t f = 0; f < nf; f++) {
-        uint32_t ids[3] = {g->faces[f*2] & 65535u, g->faces[f*2] >> 16, g->faces[f*2+1] & 65535u};
-        if (g->faces[f*2+1] >> 16) return 0;
+        uint32_t ids[3] = {fw[f*2] & 65535u, fw[f*2] >> 16, fw[f*2+1] & 65535u};
+        if (fw[f*2+1] >> 16) return 0;
         cv_t v[3];
         for (int i = 0; i < 3; i++) {
             if (ids[i] >= nv) return 0;
@@ -767,11 +793,12 @@ static void raster(ftc3d_t *g, const ftc3d_tri_t *t, int ys, int rows, uint8_t *
             bus->pump(bus->ctx);                 /* прошлая полоса уходит, пока считается эта */
         uint8_t *row = pix + (size_t)(y - ys) * (size_t)w * bytes;
         const uint8_t *bay = bayer + 4 * (y & 3);
+        const uint32_t zbase = g->zbase;
         for (int x = (int)lo; x <= (int)hi; x++, z += dz, s += ds) {
 #ifdef FTC3D_PROBE
             ftc3d_probe(x, y);
 #endif
-            uint32_t zq = (uint32_t)z;                 /* 1…2^24 */
+            uint32_t zq = (uint32_t)z + zbase;         /* поколение полосы | 1…2^24 */
             if (zq <= zp[x])
                 continue;
             zp[x] = zq;
@@ -897,7 +924,7 @@ static void raster_aa(ftc3d_t *g, const ftc3d_tri_t *t, int ys, int rows, uint16
             if (bus->pump && !((uint32_t)y & pump_mask))
                 bus->pump(bus->ctx);
             for (int x = (int)lo; x <= (int)hi; x++, z += dz, sh += ds) {
-                uint32_t zq = (uint32_t)z;
+                uint32_t zq = (uint32_t)z + g->zbase;   /* поколение полосы | 1…2^24 */
                 if (zq <= zp[4 * x])
                     continue;
                 zp[4 * x] = zq;
@@ -915,7 +942,7 @@ static void raster_aa(ftc3d_t *g, const ftc3d_tri_t *t, int ys, int rows, uint16
 }
 
 /* SSAA: 4 отсчёта каждой из rows·w точек полосы → точка цели, в начало той же полосы. Покрытие
-   отсчёта — его z (0 — фон). У прозрачного фона (ARGB1555, ARGB2 с альфой < 3) цвет — среднее
+   отсчёта — его z (меньше поколения полосы g->zbase — фон). У прозрачного фона (ARGB1555, ARGB2 с альфой < 3) цвет — среднее
    покрытых отсчётов, альфа — по их числу; иначе — среднее всех четырёх. */
 static void resolve_aa(const ftc3d_t *g, uint8_t *pix, int ys, int rows)
 {
@@ -945,7 +972,7 @@ static void resolve_aa(const ftc3d_t *g, uint8_t *pix, int ys, int rows)
         for (int s = 0; s < 4; s++) {
             uint32_t v = sp[s], r = v >> 11, gg = (v >> 5) & 63u, b = v & 31u;
             sr += r; sg += gg; sb += b;
-            if (zp[s]) {
+            if (zp[s] >= g->zbase) {   /* отсчёт покрыт в этой полосе (меньше — прошлые поколения, фон) */
                 cr += r; cg += gg; cb += b;
                 k++;
             }
@@ -1058,10 +1085,12 @@ static FTC3D_HOT uint32_t tex_depth_upper(float z,float step,int n)
     return (uint32_t)(int32_t)depth_upper;
 }
 
-static FTC3D_HOT int tex_hidden(const uint32_t *depth,int stride,int count,float z,float step)
+/* Строка заведомо закрыта: везде в z-буфере уже ближе, чем самая ближняя её точка. zbase —
+   поколение полосы (прошивка 42): значения меньше него — «пусто», такая строка не закрыта. */
+static FTC3D_HOT int tex_hidden(const uint32_t *depth,int stride,int count,float z,float step,uint32_t zbase)
 {
-    if(count<8 || !depth[0] || !depth[(count-1)*stride])return 0;
-    uint32_t upper=tex_depth_upper(z,step,count-1);
+    if(count<8 || depth[0]<zbase || depth[(count-1)*stride]<zbase)return 0;
+    uint32_t upper=tex_depth_upper(z,step,count-1)+zbase;
     if(depth[0]<=upper || depth[(count-1)*stride]<=upper)return 0;
     for(int i=1;i<count-1;i++)if(depth[i*stride]<=upper)return 0;
 #ifdef FTC3D_PROBE
@@ -1109,7 +1138,7 @@ static __attribute__((noinline)) void raster_tex(ftc3d_t *g, const ftc3d_tri_t *
             if (bus->pump) bus->pump(bus->ctx);
             float px=(float)(16*lo+ox-t->x[0]),py=(float)(16*y+oy-t->y[0]);
             float first_z=base[0]+gx[0]*px+gy[0]*py;
-            if(tex_hidden(g->zb+((y-ys)*w+lo)*ns+sample,ns,hi-lo+1,first_z,gx[0]*16))continue;
+            if(tex_hidden(g->zb+((y-ys)*w+lo)*ns+sample,ns,hi-lo+1,first_z,gx[0]*16,g->zbase))continue;
             float a[6], step[6];
             a[0]=first_z;step[0]=gx[0]*16;
             for (int k=1;k<6;k++) {
@@ -1122,7 +1151,7 @@ static __attribute__((noinline)) void raster_tex(ftc3d_t *g, const ftc3d_tri_t *
             const float dz=step[0],du=step[1],dv=step[2],dr=step[3],dg=step[4],db=step[5];
             for (int x=(int)lo;x<=(int)hi;x++) {
                 uint32_t at=(uint32_t)(((y-ys)*w+x)*ns+sample);
-                uint32_t z=(uint32_t)clampi(az*16777216.0f,1,1<<24);
+                uint32_t z=(uint32_t)clampi(az*16777216.0f,1,1<<24)+g->zbase;   /* поколение | 1…2^24 */
                 if (az>0 && (z>g->zb[at] || (ordered && z==g->zb[at] && primitive<g->owner[at]))) {
                     float iz=1.0f/az;
                     int u=clampi(au*iz,0,tex_right);
@@ -1261,6 +1290,13 @@ typedef struct fast_seg {
     const uint32_t *pal; const uint8_t *tex;
     const uint16_t *qr, *qg, *qb;
     uint32_t tex_width, tex_right, tex_bottom, wmax, kr_round, primitive;
+    uint32_t zbase;                /* поколение полосы (прошивка 42): прибавка к z при записи */
+    /* SSAA с цветом раз на точку (прошивка 42, raster_tex_ms): z отсчёта s = z в центре точки +
+       постоянная поправка — в единицах z-буфера (2^24, off24) и в долях (offz) */
+    float off24[4], offz[4];
+    /* покрытие строки: отсчёт s покрыт в точке x при cov_lo[s] ≤ x ≤ cov_hi[s]; в [cov_il, cov_ih]
+       покрыты все четыре */
+    int cov_lo[4], cov_hi[4], cov_il, cov_ih;
     float ks;
     fast_end_t *s, *e;             /* начало куска и точка через n (конец): два буфера по очереди */
     float rn;                      /* 1/n */
@@ -1300,11 +1336,12 @@ static inline __attribute__((always_inline)) float fast_run(const fast_seg_t *q,
     float az=q->az*FTC3D_K(16777216.0f); const float dz=q->dz*FTC3D_K(16777216.0f);
     int32_t U=q->U, V=q->V; const int32_t dU=q->dU, dV=q->dV;
     uint32_t Kr=q->Kr, Kg=q->Kg, Kb=q->Kb; const int32_t dKr=q->dKr, dKg=q->dKg, dKb=q->dKb;
+    const uint32_t zbase=q->zbase;                  /* поколение полосы (прошивка 42) */
     /* Счётчика точек нет (прошивка 29): конец — по указателю, номер точки для редкого текселя
        — из него же. */
     uint16_t *const end=pp+n*st;                    /* st — шаг: 1, а у SSAA 4 (отсчёт той же точки) */
     for (;pp<end;zp+=st,pp+=st,op+=st) {
-        const uint32_t z=(uint32_t)az;
+        const uint32_t z=(uint32_t)az+zbase;
         if (__builtin_expect(z>*zp || (ordered && z==*zp && primitive<*op),1)) {
             const uint32_t e=pal[tex[(uint32_t)(V>>16)*tw+(uint32_t)(U>>16)]];
             if (__builtin_expect((e&FAST_OPAQUE)!=0,1)) {
@@ -1356,6 +1393,7 @@ static __attribute__((noinline)) float fast_run_safe(const fast_seg_t *q, uint32
         if (az>0) {
             uint32_t z=(uint32_t)(fast_fmin(az,1.0f)*16777216.0f);
             z+=(z==0);
+            z+=q->zbase;                                /* поколение полосы (прошивка 42) */
             if (z>q->zb[at] || (ordered && z==q->zb[at] && q->primitive<q->owner[at])) {
                 uint32_t ui=(uint32_t)(U>>16), vi=(uint32_t)(V>>16);
                 if (ui>q->tex_right) ui=U<0?0:q->tex_right;
@@ -1577,7 +1615,7 @@ static FTC3D_HOT __attribute__((noinline)) void raster_tex_fast(ftc3d_t *g, cons
     fast_seg_t q;
     fast_end_t ends[2];
     q.s=&ends[0];q.e=&ends[1];
-    q.zb=g->zb;q.owner=g->owner;q.pix=pix;q.pal=g->fast_pal;q.tex=g->texture;
+    q.zb=g->zb;q.owner=g->owner;q.pix=pix;q.pal=g->fast_pal;q.tex=g->texture;q.zbase=g->zbase;
     q.qr=g->fast_q565[0];q.qg=g->fast_q565[1];q.qb=g->fast_q565[2];
     q.tex_width=g->tex_w;q.tex_right=g->tex_w-1;q.tex_bottom=g->tex_h-1;
     q.wmax=(uint32_t)g->fast_wmax;q.kr_round=g->color_steps>0?0u:1u<<(FAST_KSHIFT-1);q.primitive=primitive;
@@ -1642,7 +1680,7 @@ static FTC3D_HOT __attribute__((noinline)) void raster_tex_fast(ftc3d_t *g, cons
         float px=(float)(16*lo+ox-t->x[0]),py=(float)(16*y+oy-t->y[0]);
         float first_z=base[0]+gx[0]*px+gy[0]*py;
         const uint32_t row=(uint32_t)((y-ys)*w);
-        if(tex_hidden(q.zb+((row+(uint32_t)lo)<<ns_shift)+(uint32_t)sample,ns,hi-lo+1,first_z,gx[0]*FTC3D_K(16.0f)))continue;
+        if(tex_hidden(q.zb+((row+(uint32_t)lo)<<ns_shift)+(uint32_t)sample,ns,hi-lo+1,first_z,gx[0]*FTC3D_K(16.0f),q.zbase))continue;
 #ifdef FTC3D_STATS
         ftc3d_fast_rows++;ftc3d_fast_tested+=(unsigned)(hi-lo+1);
 #endif
@@ -1729,6 +1767,361 @@ static FTC3D_HOT __attribute__((noinline)) void raster_tex_fast(ftc3d_t *g, cons
     }
     }
 }
+
+/* --- SSAA с цветом раз на точку (прошивка 42) -----------------------------------------------------
+ *
+ * Было (прошивки 36–41): быстрый путь SSAA проходил треугольник четыре раза — по разу на отсчёт
+ * (AA_X, AA_Y): заново рёбра, строки, куски перспективы, и в каждой точке каждого отсчёта — тексель,
+ * свет и цвет. На плате (ROOMTEST 256×192, 28.11.2026) растеризация — 70,3 мс на кадр против 14,5
+ * без SSAA. Пользователь выбрал «цвет раз на точку» — так же устроено MSAA видеокарт:
+ *   - рёбра считаются для всех четырёх отсчётов сразу (четыре набора ms_edges_t, по строкам
+ *     вместе): у каждого отсчёта на строке свой отрезок [lo, hi]; объединение [L, H] — точки, где
+ *     треугольник задевает хоть один отсчёт, пересечение [IL, IH] — точки, где все четыре;
+ *   - цвет точки один: u, v, свет и туман — в центре точки (8, 8), как без SSAA, тексель
+ *     выбирается один раз. Глубина у каждого отсчёта своя: z в центре плюс постоянная поправка
+ *     отсчёта (z = znear/z линейна на экране), сравнение — у каждого отдельно, как прежде;
+ *   - покрытые отсчёты получают этот цвет, свёртка (resolve_aa) усредняет четыре отсчёта точки:
+ *     края сглажены, как прежде, а внутри треугольника все четыре отсчёта одного цвета — текстура
+ *     не усредняется по четырём местам точки (чуть резче, чем у прежнего SSAA);
+ *   - строка [L, H] идёт кусками перспективы, как в raster_tex_fast. В середине строки [IL, IH]
+ *     покрыты все четыре отсчёта; у крайних точек (отсчёты точки ближе 1 точки друг к другу, так
+ *     что крайних — не больше пары с каждой стороны) маска покрытия считается по отрезкам
+ *     отсчётов прямо в цикле точек. Куски, прошедшие проверки, — циклом ms_run, остальные —
+ *     осторожным ms_run_safe с проверками на каждой точке. У крайней точки центр может лежать вне
+ *     треугольника: u и v там продолжены за край (и зажимаются в текстуру в ms_run_safe).
+ *     Первый вариант (прошивка 42 в работе) резал строку на края и середину отдельными кусками:
+ *     у мелких треугольников комнаты это втрое больше делений перспективы и почти треть точек в
+ *     осторожном цикле — в модели rvsim медленнее на ~20 %. */
+typedef struct ms_edges {
+    int mode;                      /* 1 — два ребра (tex_two), 2 — три в 32 битах, 3 — tex_span */
+    int first, last;               /* строки, где у этого отсчёта могут быть точки */
+    int32_t q0, q1, q2;            /* то, что меняется по строкам (как в raster_tex_fast) */
+    uint32_t r0, r1, r2;
+    tex_two_t tw;
+    tex_edge32_t e32[3];
+    tex_edge_t edge[3];
+} ms_edges_t;
+
+/* Рёбра отсчёта (ox, oy) для строк ya…yb — тот же выбор пути, что в raster_tex_fast. */
+static FTC3D_HOT void ms_setup(const ftc3d_tri_t *t, int64_t area, int ox, int oy, int ya, int yb, ms_edges_t *m)
+{
+    m->first=ya;m->last=yb;
+    if (area>0&&tex_two_setup(t,ox,oy,ya,yb,&m->tw)) {
+        m->mode=1;m->first=m->tw.first;m->last=m->tw.last;
+        if (m->first<=m->last) {m->q0=m->tw.lng.q;m->r0=m->tw.lng.rem;m->q1=m->tw.sh.q;m->r1=m->tw.sh.rem;}
+        return;
+    }
+    int narrow=tex_edges32_direct(t,ox,oy,ya,yb-ya+1,m->e32);
+    if (!narrow) {tex_edges(t,ox,oy,ya,m->edge);narrow=tex_edges32(m->edge,yb-ya+1,m->e32);}
+    if (narrow) {
+        m->mode=2;
+        m->q0=m->e32[0].q;m->q1=m->e32[1].q;m->q2=m->e32[2].q;
+        m->r0=m->e32[0].rem;m->r1=m->e32[1].rem;m->r2=m->e32[2].rem;
+    } else
+        m->mode=3;
+}
+
+/* Отрезок отсчёта на строке y: 1 и [lo, hi] — точки есть. Звать подряд по строкам first…last
+   (состояние рёбер шагает на строку), вне их — 0, состояние не трогается. */
+static inline __attribute__((always_inline)) int ms_row(ms_edges_t *m, int y, int w, int *lo, int *hi)
+{
+    if (y<m->first||y>m->last) return 0;
+    int32_t lo_=0,hi_=w-1;
+    if (m->mode==1) {
+        FAST_TWO_ROW(m->tw,m->q0,m->r0,m->q1,m->r1,y,lo_,hi_);
+    } else if (m->mode==2) {
+        FAST_EDGE(m->q0,m->r0,m->e32[0],lo_,hi_);FAST_EDGE(m->q1,m->r1,m->e32[1],lo_,hi_);FAST_EDGE(m->q2,m->r2,m->e32[2],lo_,hi_);
+    } else {
+        int l,h;
+        if (!tex_span(m->edge,w,&l,&h)) return 0;
+        lo_=l;hi_=h;
+    }
+    *lo=lo_;*hi=hi_;
+    return lo_<=hi_;
+}
+
+/* Цвет точки RGB565 из текселя e (палитра fast_pal) и K куска; i — номер точки в куске (для редкого
+   текселя UNLIT/NO_FOG, см. fast_run). */
+#define MS_COLOR(Q, E, I, KR, KG, KB, RND, OUT) do { \
+        if (__builtin_expect(((E)>>25)!=0,0)) { \
+            uint32_t kr_,kg_,kb_; FAST_RARE(Q,E,I,kr_,kg_,kb_); \
+            uint32_t wr_=((((E)>>16)&255u)*kr_+(RND))>>FAST_KSHIFT, wg_=((((E)>>8)&255u)*kg_+(RND))>>FAST_KSHIFT, wb_=(((E)&255u)*kb_+(RND))>>FAST_KSHIFT; \
+            if (wr_>FAST_QN-1u) wr_=FAST_QN-1u; \
+            if (wg_>FAST_QN-1u) wg_=FAST_QN-1u; \
+            if (wb_>FAST_QN-1u) wb_=FAST_QN-1u; \
+            (OUT)=(uint16_t)((Q)->qr[wr_]|(Q)->qr[FAST_QN+wg_]|(Q)->qr[2*FAST_QN+wb_]); \
+        } else { \
+            (OUT)=(uint16_t)((Q)->qr[((((E)>>16)&255u)*(KR)+(RND))>>FAST_KSHIFT]|(Q)->qr[FAST_QN+(((((E)>>8)&255u)*(KG)+(RND))>>FAST_KSHIFT)]| \
+                             (Q)->qr[2*FAST_QN+((((E)&255u)*(KB)+(RND))>>FAST_KSHIFT)]); \
+        } \
+    } while (0)
+
+/* Отсчёт s точки: z (уже с поколением) ближе того, что в буфере (или равен и треугольник раньше в
+   порядке подачи) — бит s маски */
+#define MS_TEST(S, Z) ((Z)>zp[S] || (ordered && (Z)==zp[S] && primitive<op[S]))
+
+/* Кусок строки, прошедший проверки (z, u, v, ступень — как у fast_run). at — номер первого отсчёта
+   первой точки (4 · точка), x — сама точка. В середине строки [cov_il, cov_ih] покрыты все четыре
+   отсчёта; у крайних точек (не больше пары с каждой стороны) маска покрытия — по отрезкам
+   отсчётов. Сначала глубина отсчётов: если все закрыты — тексель не нужен (треугольники идут от
+   ближних к дальним, и так отсекается много). Возвращает z в центре после куска. */
+static inline __attribute__((always_inline)) float ms_run(const fast_seg_t *q, uint32_t at, int n, int x, const int ordered, const uint32_t rnd)
+{
+    uint32_t *zp=q->zb+at; uint16_t *pp=q->pix+at, *op=q->owner+at;
+    const uint32_t *pal=q->pal; const uint8_t *tex=q->tex;
+    const uint32_t tw=q->tex_width, primitive=q->primitive, zbase=q->zbase;
+    float az=q->az*FTC3D_K(16777216.0f); const float dz=q->dz*FTC3D_K(16777216.0f);
+    const float o0=q->off24[0], o1=q->off24[1], o2=q->off24[2], o3=q->off24[3];
+    int32_t U=q->U, V=q->V; const int32_t dU=q->dU, dV=q->dV;
+    uint32_t Kr=q->Kr, Kg=q->Kg, Kb=q->Kb; const int32_t dKr=q->dKr, dKg=q->dKg, dKb=q->dKb;
+    const int il=q->cov_il, ih=q->cov_ih;
+    uint16_t *const end=pp+4*n;
+    for (;pp<end;zp+=4,pp+=4,op+=4,x++) {
+        uint32_t cov=15u, ui=(uint32_t)(U>>16), vi=(uint32_t)(V>>16);
+        if (__builtin_expect(x<il || x>ih,0)) {
+            /* крайняя точка: маска покрытия; центр может быть за краем треугольника — u и v,
+               продолженные туда, зажимаются в текстуру (проверка куска их не охватывает) */
+            const int *lo=q->cov_lo, *hi=q->cov_hi;
+            cov=(uint32_t)(x>=lo[0]&&x<=hi[0])|(uint32_t)(x>=lo[1]&&x<=hi[1])<<1|
+                (uint32_t)(x>=lo[2]&&x<=hi[2])<<2|(uint32_t)(x>=lo[3]&&x<=hi[3])<<3;
+            if (ui>q->tex_right) ui=U<0?0:q->tex_right;
+            if (vi>q->tex_bottom) vi=V<0?0:q->tex_bottom;
+        }
+        const uint32_t z0=(uint32_t)(az+o0)+zbase, z1=(uint32_t)(az+o1)+zbase;
+        const uint32_t z2=(uint32_t)(az+o2)+zbase, z3=(uint32_t)(az+o3)+zbase;
+        const uint32_t m=cov&((uint32_t)MS_TEST(0,z0)|(uint32_t)MS_TEST(1,z1)<<1|(uint32_t)MS_TEST(2,z2)<<2|(uint32_t)MS_TEST(3,z3)<<3);
+        if (__builtin_expect(m!=0,1)) {
+            const uint32_t e=pal[tex[vi*tw+ui]];
+            if (__builtin_expect((e&FAST_OPAQUE)!=0,1)) {
+                uint16_t c;
+                MS_COLOR(q,e,(int)(n-(end-pp)/4),Kr,Kg,Kb,rnd,c);
+                if (m&1u) {zp[0]=z0;if (ordered) op[0]=(uint16_t)primitive;pp[0]=c;}
+                if (m&2u) {zp[1]=z1;if (ordered) op[1]=(uint16_t)primitive;pp[1]=c;}
+                if (m&4u) {zp[2]=z2;if (ordered) op[2]=(uint16_t)primitive;pp[2]=c;}
+                if (m&8u) {zp[3]=z3;if (ordered) op[3]=(uint16_t)primitive;pp[3]=c;}
+            }
+        }
+        az+=dz;U+=dU;V+=dV;Kr+=(uint32_t)dKr;Kg+=(uint32_t)dKg;Kb+=(uint32_t)dKb;
+    }
+    return az*FTC3D_K(1.0f/16777216.0f);
+}
+static FTC3D_HOT __attribute__((noinline)) float ms_run_o(const fast_seg_t *q, uint32_t at, int n, int x) { return ms_run(q, at, n, x, 1, 0); }
+static FTC3D_HOT __attribute__((noinline)) float ms_run_u(const fast_seg_t *q, uint32_t at, int n, int x) { return ms_run(q, at, n, x, 0, 0); }
+static FTC3D_HOT __attribute__((noinline)) float ms_run_or(const fast_seg_t *q, uint32_t at, int n, int x) { return ms_run(q, at, n, x, 1, FAST_RND); }
+static FTC3D_HOT __attribute__((noinline)) float ms_run_ur(const fast_seg_t *q, uint32_t at, int n, int x) { return ms_run(q, at, n, x, 0, FAST_RND); }
+
+/* Кусок, не прошедший проверок: x — первая точка куска; покрытие — как в ms_run. Проверки на
+   каждой точке, как в fast_run_safe: z > 0 у отсчёта, u и v зажаты в текстуру (у крайней точки
+   центр может быть вне треугольника), ступень обрезана по таблице. */
+static __attribute__((noinline)) float ms_run_safe(const fast_seg_t *q, uint32_t at, int n, int ordered, int x)
+{
+    const int *const lo=q->cov_lo, *const hi=q->cov_hi;
+    const uint32_t wmax=FAST_QN-1, primitive=q->primitive;
+    float az=q->az; const float dz=q->dz;
+    int32_t U=q->U, V=q->V; const int32_t dU=q->dU, dV=q->dV;
+    uint32_t Kr=q->Kr, Kg=q->Kg, Kb=q->Kb; const int32_t dKr=q->dKr, dKg=q->dKg, dKb=q->dKb;
+    for (int i=0;i<n;i++,at+=4u,x++) {
+        uint32_t *zp=q->zb+at; uint16_t *op=q->owner+at;
+        uint32_t m=0, zs[4];
+        for (int s=0;s<4;s++) {
+            const float a=az+q->offz[s];
+            if (x<lo[s] || x>hi[s] || !(a>0)) continue;
+            uint32_t z=(uint32_t)(fast_fmin(a,1.0f)*16777216.0f);
+            z+=(z==0);
+            z+=q->zbase;
+            zs[s]=z;
+            if (MS_TEST(s,z)) m|=1u<<s;
+        }
+        if (m) {
+            uint32_t ui=(uint32_t)(U>>16), vi=(uint32_t)(V>>16);
+            if (ui>q->tex_right) ui=U<0?0:q->tex_right;
+            if (vi>q->tex_bottom) vi=V<0?0:q->tex_bottom;
+            const uint32_t e=q->pal[q->tex[vi*q->tex_width+ui]];
+            if (e&FAST_OPAQUE) {
+                uint32_t kr=(int32_t)Kr<0?0:Kr,kg=(int32_t)Kg<0?0:Kg,kb=(int32_t)Kb<0?0:Kb;
+                if (e&(FAST_UNLIT|FAST_NOFOG)) FAST_RARE(q,e,i,kr,kg,kb);
+                uint32_t wr=(((e>>16)&255u)*kr+q->kr_round)>>FAST_KSHIFT;
+                uint32_t wg=(((e>>8)&255u)*kg+q->kr_round)>>FAST_KSHIFT;
+                uint32_t wb=((e&255u)*kb+q->kr_round)>>FAST_KSHIFT;
+                if (wr>wmax) wr=wmax;
+                if (wg>wmax) wg=wmax;
+                if (wb>wmax) wb=wmax;
+                const uint16_t c=(uint16_t)(q->qr[wr]|q->qg[wg]|q->qb[wb]);
+                for (int s=0;s<4;s++)
+                    if (m&(1u<<s)) {zp[s]=zs[s];if (ordered) op[s]=(uint16_t)primitive;q->pix[at+(uint32_t)s]=c;}
+            }
+        }
+        az+=dz;U+=dU;V+=dV;Kr+=(uint32_t)dKr;Kg+=(uint32_t)dKg;Kb+=(uint32_t)dKb;
+    }
+    return az;
+}
+
+/* Строка заведомо закрыта: все 4 · count отсчётов в z-буфере уже ближе, чем самый ближний отсчёт
+   строки (z в центре — от z до z + step · (count − 1), отсчёты — не дальше offmax от центра). */
+static FTC3D_HOT int ms_hidden(const uint32_t *depth, int count, float z, float step, float offmax, uint32_t zbase)
+{
+    const int nz=4*count;
+    if (count<2 || depth[0]<zbase || depth[nz-1]<zbase) return 0;
+    const uint32_t upper=tex_depth_upper(z+offmax,step,count-1)+zbase;
+    for (int i=0;i<nz;i++) if (depth[i]<=upper) return 0;
+#ifdef FTC3D_PROBE
+    ftc3d_hidden_spans++;ftc3d_hidden_samples+=(unsigned)nz;
+#endif
+    return 1;
+}
+
+static FTC3D_HOT __attribute__((noinline)) void raster_tex_ms(ftc3d_t *g, const ftc3d_tri_t *t, int ys, int rows,
+                       uint16_t *pix, const ftc_bus_t *bus, uint32_t primitive, int ordered)
+{
+    /* Плоскости атрибутов — как в raster_tex_fast */
+    float dx1=(float)(t->x[1]-t->x[0]), dx2=(float)(t->x[2]-t->x[0]);
+    float dy1=(float)(t->y[1]-t->y[0]), dy2=(float)(t->y[2]-t->y[0]);
+    int64_t area=(int64_t)(t->x[1]-t->x[0])*(t->y[2]-t->y[0])-
+                 (int64_t)(t->x[2]-t->x[0])*(t->y[1]-t->y[0]);
+    float inv=FTC3D_K(FTC3D_K(1.0f))/(area>=-0x7fffffffLL && area<=0x7fffffffLL?(float)(int32_t)area:(float)area), gx[6], gy[6], base[6];
+    for (int k=0;k<6;k++) {
+        const float *a=k ? t->attr[k-1] : t->iz;
+        base[k]=a[0];
+        gx[k]=((a[1]-a[0])*dy2-(a[2]-a[0])*dy1)*inv;
+        gy[k]=((a[2]-a[0])*dx1-(a[1]-a[0])*dx2)*inv;
+    }
+    const int w=(int)g->w;
+    const float znear=g->znear, fog_far=g->fog_far;
+    const int fog_on=(g->material&1)!=0, smooth=(g->material&2)!=0;
+    const float inv_fog=fog_on?FTC3D_K(FTC3D_K(1.0f))/(g->fog_far-g->fog_near):0;
+    const float S=g->color_steps>0?g->color_steps:FTC3D_K(FTC3D_K(255.0f));
+    fast_seg_t q;
+    fast_end_t ends[2];
+    q.s=&ends[0];q.e=&ends[1];
+    q.zb=g->zb;q.owner=g->owner;q.pix=pix;q.pal=g->fast_pal;q.tex=g->texture;q.zbase=g->zbase;
+    q.qr=g->fast_q565[0];q.qg=g->fast_q565[1];q.qb=g->fast_q565[2];
+    q.tex_width=g->tex_w;q.tex_right=g->tex_w-1;q.tex_bottom=g->tex_h-1;
+    q.wmax=(uint32_t)g->fast_wmax;q.kr_round=g->color_steps>0?0u:1u<<(FAST_KSHIFT-1);q.primitive=primitive;
+    q.ks=S/FTC3D_K(FTC3D_K(255.0f))*FTC3D_K((float)(1u<<FAST_KSHIFT));
+    const int wfits=FTC3D_K(FTC3D_K(16.0f))*S+FTC3D_K(FTC3D_K(1.0f))<FTC3D_K((float)FAST_QN);
+    const uint32_t kmax=(((uint32_t)FAST_QN-1u)<<FAST_KSHIFT)/255u-4096u;
+    float (*const run_fn)(const fast_seg_t *, uint32_t, int, int)=q.kr_round?(ordered?ms_run_or:ms_run_ur):(ordered?ms_run_o:ms_run_u);
+    const int32_t umax=(int32_t)(q.tex_right<<16|0xffffu), vmax=(int32_t)(q.tex_bottom<<16|0xffffu);
+    const float UV=FTC3D_K(FTC3D_K(65536.0f));
+    /* Поправки z отсчётов к z в центре: смещение отсчёта от (8, 8), в 1/16 точки, на градиент */
+    float offmin=0, offmax=0;
+    for (int s=0;s<4;s++) {
+        const float o=gx[0]*(float)(AA_X[s]-8)+gy[0]*(float)(AA_Y[s]-8);
+        q.offz[s]=o;q.off24[s]=o*FTC3D_K(16777216.0f);
+        if (s==0||o<offmin) offmin=o;
+        if (s==0||o>offmax) offmax=o;
+    }
+    int ya=t->y0>ys?t->y0:ys, yb=t->y1<ys+rows-1?t->y1:ys+rows-1;
+    const uint32_t pump_mask=g->fast_pump_mask;
+    ms_edges_t me[4];
+    int y0=yb+1, y1=ya-1;
+    for (int s=0;s<4;s++) {
+        ms_setup(t,area,AA_X[s],AA_Y[s],ya,yb,&me[s]);
+        if (me[s].first<=me[s].last) {
+            if (me[s].first<y0) y0=me[s].first;
+            if (me[s].last>y1) y1=me[s].last;
+        }
+    }
+    for (int y=y0;y<=y1;y++) {
+        int *const lo=q.cov_lo, *const hi=q.cov_hi;
+        int L=w,H=-1,IL=0,IH=w-1;
+        for (int s=0;s<4;s++) {
+            if (ms_row(&me[s],y,w,&lo[s],&hi[s])) {
+                if (lo[s]<L) L=lo[s];
+                if (hi[s]>H) H=hi[s];
+                if (lo[s]>IL) IL=lo[s];
+                if (hi[s]<IH) IH=hi[s];
+            } else {
+                lo[s]=1;hi[s]=0;          /* пусто */
+                IL=w;IH=-1;               /* все четыре здесь не покрыты нигде */
+            }
+        }
+        if (L>H) continue;
+        q.cov_il=IL;q.cov_ih=IH;
+        if (bus->pump && !((uint32_t)y&pump_mask)) bus->pump(bus->ctx);
+        const float px=(float)(16*L+8-t->x[0]),py=(float)(16*y+8-t->y[0]);
+        const float first_z=base[0]+gx[0]*px+gy[0]*py;
+        const uint32_t row=(uint32_t)((y-ys)*w);
+        if (ms_hidden(q.zb+((row+(uint32_t)L)<<2),H-L+1,first_z,gx[0]*FTC3D_K(16.0f),offmax,q.zbase)) continue;
+        float az=first_z,au=base[1]+gx[1]*px+gy[1]*py,av=base[2]+gx[2]*px+gy[2]*py;
+        float ar=base[3]+gx[3]*px+gy[3]*py,ag=base[4]+gx[4]*px+gy[4]*py,ab=base[5]+gx[5]*px+gy[5]*py;
+        const float dz=gx[0]*FTC3D_K(16.0f),du=gx[1]*FTC3D_K(16.0f),dv=gx[2]*FTC3D_K(16.0f),dr=gx[3]*FTC3D_K(16.0f),dg=gx[4]*FTC3D_K(16.0f),db=gx[5]*FTC3D_K(16.0f);
+#define MS_AT(P, Z, A_U, A_V, A_R, A_G, A_B) do { \
+            const float iz_=FTC3D_K(FTC3D_K(1.0f))/(Z); \
+            const float r_=fast_fmax(FTC3D_K(0.0f),fast_fmin(FTC3D_K(16.0f),(A_R)*iz_)); \
+            const float g_=fast_fmax(FTC3D_K(0.0f),fast_fmin(FTC3D_K(16.0f),(A_G)*iz_)); \
+            const float b_=fast_fmax(FTC3D_K(0.0f),fast_fmin(FTC3D_K(16.0f),(A_B)*iz_)); \
+            float f_=FTC3D_K(FTC3D_K(1.0f)); \
+            if (fog_on) { f_=fast_fmax(FTC3D_K(0.0f),fast_fmin(FTC3D_K(1.0f),(fog_far-znear*iz_)*inv_fog)); if (smooth) f_=f_*f_*(FTC3D_K(3.0f)-FTC3D_K(2.0f)*f_); } \
+            (P)->u=(A_U)*iz_*UV; (P)->v=(A_V)*iz_*UV; (P)->r=r_; (P)->g=g_; (P)->b=b_; (P)->f=f_; \
+            const float fk_=f_*q.ks; \
+            (P)->kr=r_*fk_; (P)->kg=g_*fk_; (P)->kb=b_*fk_; } while (0)
+        int have_start=0;
+        for (int x=L;x<=H;) {
+            int n=H-x+1;if(n>FAST_SEG)n=FAST_SEG;
+            float azE=az+dz*(float)n;
+            while (n>2) {
+                const float m=az<azE?az:azE, dd=azE-az;
+                if (!(m>0) || (dd<0?-dd:dd)<=FTC3D_K(FTC3D_K(0.03f))*m) break;
+                n=(n+1)>>1;
+                azE=az+dz*(float)n;
+            }
+            const float fn=(float)n, azL=az+dz*(fn-FTC3D_K(1.0f));
+            const float auE=au+du*fn, avE=av+dv*fn, arE=ar+dr*fn, agE=ag+dg*fn, abE=ab+db*fn;
+            if (!(az>0) && !(azL>0)) {
+                /* z в центре ≤ 0 во всём куске (за горизонтом) — как в raster_tex_fast: не рисуется */
+                for (int i=0;i<n;i++) az+=dz;
+                au=auE;av=avE;ar=arE;ag=agE;ab=abE;
+                have_start=0;x+=n;continue;
+            }
+            if (!have_start) {
+                const float zs=az>0?az:azL;
+                MS_AT(q.s, zs, au, av, ar, ag, ab);
+            }
+            int span=n;
+            if (azE>0) {
+                MS_AT(q.e, azE, auE, avE, arE, agE, abE);
+            } else {
+                const float fl=fn-FTC3D_K(1.0f), zl=azL>0?azL:az;
+                MS_AT(q.e, zl, au+du*fl, av+dv*fl, ar+dr*fl, ag+dg*fl, ab+db*fl);
+                span=n>1?n-1:1;
+            }
+            q.rn=fast_rcp[span];
+            const int32_t U=(int32_t)q.s->u, dU=(int32_t)((q.e->u-q.s->u)*q.rn);
+            const int32_t V=(int32_t)q.s->v, dV=(int32_t)((q.e->v-q.s->v)*q.rn);
+            q.az=az;q.dz=dz;q.U=U;q.dU=dU;q.V=V;q.dV=dV;
+            q.Kr=(uint32_t)q.s->kr;q.Kg=(uint32_t)q.s->kg;q.Kb=(uint32_t)q.s->kb;
+            q.dKr=(int32_t)((q.e->kr-q.s->kr)*q.rn);q.dKg=(int32_t)((q.e->kg-q.s->kg)*q.rn);q.dKb=(int32_t)((q.e->kb-q.s->kb)*q.rn);
+            const uint32_t at=(row+(uint32_t)x)<<2;
+            {
+                int kfits=wfits;
+                if (!kfits) {
+                    const uint32_t KrL=q.Kr+(uint32_t)q.dKr*(uint32_t)(n-1), KgL=q.Kg+(uint32_t)q.dKg*(uint32_t)(n-1), KbL=q.Kb+(uint32_t)q.dKb*(uint32_t)(n-1);
+                    kfits=q.Kr<kmax && q.Kg<kmax && q.Kb<kmax && KrL<kmax && KgL<kmax && KbL<kmax;
+                }
+                /* u и v — только на точках середины [IL, IH] этого куска (u, v линейны): крайние ms_run
+                   зажимает в текстуру сама, у них центр бывает за краем треугольника */
+                const int ia=(x>IL?x:IL)-x, ib=(x+n-1<IH?x+n-1:IH)-x;
+                int uv=1;
+                if (ia<=ib) {
+                    const int32_t Ua=U+dU*ia, Ub=U+dU*ib, Va=V+dV*ia, Vb=V+dV*ib;
+                    uv=(uint32_t)Ua<=(uint32_t)umax && (uint32_t)Ub<=(uint32_t)umax &&
+                       (uint32_t)Va<=(uint32_t)vmax && (uint32_t)Vb<=(uint32_t)vmax;
+                }
+                /* z каждого отсчёта — внутри (0, 1) с запасом на концах куска (z линейна) */
+                const int ok=az+offmin>=FAST_Z_MIN && azL+offmin>=FAST_Z_MIN && az+offmax<=FAST_Z_MAX && azL+offmax<=FAST_Z_MAX &&
+                   kfits && uv;
+                az=ok?run_fn(&q,at,n,x):ms_run_safe(&q,at,n,ordered,x);
+            }
+            au=auE;av=avE;ar=arE;ag=agE;ab=abE;
+            if (azE>0 && span==n) {fast_end_t *t_=q.s;q.s=q.e;q.e=t_;have_start=1;} else have_start=0;
+            x+=n;
+        }
+#undef MS_AT
+    }
+}
+#undef MS_TEST
+#undef MS_COLOR
 
 /* Front-to-back ordering reduces expensive shading of hidden texels. Stable
    radix sorting is bounded; original primitive IDs preserve first-wins Z ties.
@@ -1933,6 +2326,12 @@ static FTC3D_HOT int render(ftc_t *c)
     const int fast = fast_ok(g);
     if (fast)
         fast_tables(g);
+    /* SSAA быстрого пути — с цветом раз на точку (прошивка 42, raster_tex_ms) */
+#ifdef FTC3D_PROBE
+    const int ssaa_ms = g->aa && !ftc3d_ssaa_per_sample;
+#else
+    const int ssaa_ms = g->aa != 0;
+#endif
     const uint32_t var = render_variant(g);
     const int nwa_clear = (int)(var & 1u), nwa_raster = (int)((var >> 1) & 1u);
     g->fast_pump_mask = (var & 4u) ? 3u : 0u;
@@ -1954,20 +2353,27 @@ static FTC3D_HOT int render(ftc_t *c)
         uint8_t *pix = g->pix[cur];
         uint32_t ua = us ? us(uctx) : 0;
         /* Очистка словами (fill32): w кратно 4, так что точек всегда чётно, а байтов — кратно 4.
-           owner не чистится (прошивка 28): он читается только при z, равном z-буферу, а z точки
-           всегда ≥ 1 и z-буфер чистится нулём — значит, равенство бывает только там, где эта
-           полоса уже писала, и owner там записан вместе с z. */
+           owner не чистится (прошивка 28): он читается только при z, равном z-буферу, а в z
+           каждой записи — поколение полосы (см. ниже), значит, равенство бывает только там, где
+           эта полоса уже писала, и owner там записан вместе с z.
+           z-буфер не чистится (прошивка 42): полоса берёт следующее поколение (FTC3D_ZGEN_SHIFT),
+           и всё, что в буфере от прошлых полос, меньше любого её z — как будто там 0. Очистка
+           z-буфера была 2/3 всей очистки: у SSAA на плате 7,0 мс на кадр 256×192 из 79,6.
+           Поколения кончились (или буфер неизвестен) — буфер чистится целиком, счёт — с 1. */
         if (nwa_clear)
             cache_wa(0);
+        if (++g->zgen > FTC3D_ZGEN_MAX) {
+            fill32(g->zb, 0, FTC3D_STRIP / 2);
+            g->zgen = 1;
+        }
+        g->zbase = g->zgen << FTC3D_ZGEN_SHIFT;
         if (g->aa) {
             fill32((uint32_t *)pix, (uint32_t)bg565 * 0x10001u, 2 * rows * w);   /* 4 · rows · w по 16 бит */
-            fill32(g->zb, 0, 4 * rows * w);
         } else {
             if (bytes == 2)
                 fill32((uint32_t *)pix, (uint32_t)(uint16_t)bg * 0x10001u, rows * w / 2);
             else
                 fill32((uint32_t *)pix, (uint32_t)(uint8_t)bg * 0x01010101u, rows * w / 4);
-            fill32(g->zb, 0, rows * w);
         }
         if (nwa_clear != nwa_raster)
             cache_wa(!nwa_raster);
@@ -1984,7 +2390,9 @@ static FTC3D_HOT int render(ftc_t *c)
                 /* на почти пустых полосах растеризатор зовёт pump редко, и хвост досылался бы в wr_wait */
                 if (c->bus.pump && !(i & 7u))
                     c->bus.pump(c->bus.ctx);
-                if (t->pad && fast)
+                if (t->pad && fast && ssaa_ms)
+                    raster_tex_ms(g, t, (int)ys, (int)rows, (uint16_t *)pix, &c->bus,id,ordered);
+                else if (t->pad && fast)
                     raster_tex_fast(g, t, (int)ys, (int)rows, (uint16_t *)pix, &c->bus,id,ordered);
                 else if (t->pad)
                     raster_tex(g, t, (int)ys, (int)rows, pix, &c->bus,id,ordered);

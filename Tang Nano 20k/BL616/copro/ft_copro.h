@@ -93,11 +93,18 @@ enum {
 #define FTC_TEXT_TRIES   8u            /* ... или (нет часов) столько раз подряд */
 
 /* --- 3D: расширение VDAC4 (ft_3d.c) ------------------------------------------------------- */
-#define FTC3D_VERSION    3         /* 3 — indexed textures, perspective UV/RGB, material */
+#define FTC3D_VERSION    4         /* 3 — indexed textures, perspective UV/RGB, material; 4 (прошивка 42) —
+                                      флаг 8 «сетка не меняется» и у CMD_3D_TEXMESH */
 #define FTC3D_MAX_TRIS   1280      /* треугольников в кадре (после отсечения) */
 #define FTC3D_MAX_VERTS  512       /* вершин в одной CMD_3D_MESH */
 #define FTC3D_MAX_FACES  1024      /* граней в одной CMD_3D_MESH */
 #define FTC3D_STRIP      16384     /* байтов полосы цвета (точек — вдвое меньше); z — по 4 байта */
+/* z-буфер без очистки (прошивка 42). Слово z-буфера — поколение << FTC3D_ZGEN_SHIFT | z, где z —
+   znear/z · 2^24, от 1 до 2^24 (25 разрядов). Каждая полоса берёт следующее поколение: всё, что
+   записали прошлые полосы, меньше любого нового z этой полосы — как будто буфер очищен нулём.
+   Поколений FTC3D_ZGEN_MAX; потом буфер чистится по-настоящему и счёт идёт с 1. */
+#define FTC3D_ZGEN_SHIFT 25
+#define FTC3D_ZGEN_MAX   127u
 #define FTC3D_STACK      8         /* глубина CMD_3D_PUSH */
 #define FTC3D_CACHE_WORDS 6144    /* кэш неизменных сеток (флаг 8 CMD_3D_MESH): слов */
 #define FTC3D_CACHE_ITEMS 16
@@ -162,6 +169,10 @@ typedef struct ftc3d {
     uint16_t fast_q565[3][512];
     int32_t  fast_wmax;
     float    fast_lut_steps;
+    /* z-буфер без очистки (прошивка 42): поколение текущей полосы и оно же, сдвинутое на место
+       (zbase — прибавка к z при записи; всё, что меньше zbase, — «пусто»). zgen = FTC3D_ZGEN_MAX —
+       буфер неизвестен (запуск, чужая задача в рабочей памяти): следующая полоса его очистит. */
+    uint32_t zgen, zbase;
     /* С tris — общая рабочая память сопроцессора (FTC_SCRATCH): у 3D — треугольники кадра,
        сетка команды, кэш сеток, полосы, z-буфер; у CMD_LOADIMAGE — состояние ft_image.c и с
        FTC_IMG_BYTES — inflate (PNG); у CMD_INFLATE — inflate; при обновлении прошивки — образ.
@@ -177,7 +188,7 @@ typedef struct ftc3d {
     uint32_t palette[512];        /* ARGB8888 + optional generic per-entry material flags */
     uint8_t texture[16384];       /* indexed atlas, loaded explicitly by CMD_3D_TEXTURE */
     _Alignas(32) uint8_t pix[2][FTC3D_STRIP];   /* полосы: одна считается, другая уходит */
-    uint32_t zb[FTC3D_STRIP / 2];  /* z-буфер полосы: znear/z · 2^24 */
+    uint32_t zb[FTC3D_STRIP / 2];  /* z-буфер полосы: поколение << 25 | znear/z · 2^24 (прошивка 42) */
     uint16_t owner[FTC3D_STRIP / 2]; /* original primitive order for exact depth ties */
     uint16_t order[FTC3D_MAX_TRIS], sort_tmp[FTC3D_MAX_TRIS];
     uint32_t sort_key[FTC3D_MAX_TRIS];
