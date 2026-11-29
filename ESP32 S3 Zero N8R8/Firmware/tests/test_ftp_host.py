@@ -232,6 +232,20 @@ class HostFtpDatesTest(unittest.TestCase):
         ftp.retrbinary('RETR UP.BIN', got.extend)
         self.assertEqual(bytes(got), data, 'RETR после STOR')
 
+    def test_failed_stor_keeps_the_session(self) -> None:
+        # 0.1.186: запись на карту отказала (ZIFI_SIM_FAIL_WRITE=all — каждое окно, как сбой SD) —
+        # 426, недописанного файла нет, а сеанс жив: следующие команды идут. До 0.1.186 после этого
+        # 426 сервер закрывал и управляющее соединение (dropControl) — клиент входил заново.
+        ftp = self.start(env={'ZIFI_SIM_FAIL_WRITE': 'all'})
+        with self.assertRaises(ftplib.error_temp) as raised:
+            ftp.storbinary('STOR CUT.BIN', io.BytesIO(b'x' * 50_000))
+        self.assertTrue(str(raised.exception).startswith('426'), str(raised.exception))
+        self.assertEqual(ftp.sendcmd('NOOP')[:3], '200', 'сеанс после 426 жив')
+        self.assertNotIn('CUT.BIN', ftp.nlst())
+        self.assertFalse((self.root / 'CUT.BIN').exists())
+        ftp.storbinary('STOR AFTER.TXT', io.BytesIO(b''))   # без окон записи — проходит
+        self.assertEqual((self.root / 'AFTER.TXT').read_bytes(), b'', 'и после 426 запись идёт')
+
     def test_mfmt_writes_modification_time_into_file(self) -> None:
         ftp = self.start()
         self.assertEqual(ftp.sendcmd('MFMT 20200102030406 GAME.TAP'),
@@ -311,6 +325,34 @@ class HostFtpDatesTest(unittest.TestCase):
         self.process.wait(timeout=10)
         _, text = self.start_volume(0, ZIFI_HOST_TANG=str(tang), ZIFI_HOST_TANG_ABSENT='1')
         self.assertIn('FTP volumes mask=1', text, 'карты Tang нет — только Evo')
+
+    def test_empty_file_is_stored_on_every_volume(self) -> None:
+        # 0.1.186: файл длиной 0 — 226 и пустой файл; поверх непустого — тоже пустой. До 0.1.186 —
+        # 426 data-empty, файл удалялся, сеанс закрывался (на плате 29.11.2026, том SD Card Tang).
+        # Карта Evo — через плагин (MKFILE размера 0), карта Tang и флешка — FatFs ESP.
+        tang, usb = self.volume_folder('TANG'), self.volume_folder('USB')
+        for pick in (0, 1, 2):
+            with self.subTest(volume=pick):
+                if self.ftp is not None:
+                    self.ftp.quit()
+                    self.ftp = None
+                    self.process.kill()
+                    self.process.wait(timeout=10)
+                ftp, _ = self.start_volume(pick, ZIFI_HOST_TANG=str(tang), ZIFI_HOST_USB=str(usb))
+                self.assertTrue(ftp.storbinary('STOR EMPTY.TXT', io.BytesIO(b'')).startswith('226'))
+                self.assertEqual(ftp.size('EMPTY.TXT'), 0)
+                self.assertIn('EMPTY.TXT', ftp.nlst())
+                got = bytearray()
+                ftp.retrbinary('RETR EMPTY.TXT', got.extend)
+                self.assertEqual(bytes(got), b'')
+                ftp.storbinary('STOR FULL.TXT', io.BytesIO(b'some data'))
+                self.assertEqual(ftp.size('FULL.TXT'), 9)
+                ftp.storbinary('STOR FULL.TXT', io.BytesIO(b''))
+                self.assertEqual(ftp.size('FULL.TXT'), 0, 'пустой поверх непустого')
+                self.assertEqual(ftp.sendcmd('NOOP')[:3], '200', 'сеанс жив')
+                if pick == 0:
+                    self.assertEqual((self.root / 'EMPTY.TXT').read_bytes(), b'', 'на карте Evo')
+                    self.assertEqual((self.root / 'FULL.TXT').read_bytes(), b'')
 
     def test_evo_volume_is_the_wc_card_as_before(self) -> None:
         tang = self.volume_folder('TANG')

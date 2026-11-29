@@ -1478,10 +1478,9 @@ void FtpServer::store(Session& session, const char* argument) {
     serviceSessions(&session);
     vTaskDelay(pdMS_TO_TICKS(2));
   }
-  if (!failed && storReceived_ == 0) {
-    snprintf(failure, sizeof(failure), "data-empty");
-    failed = true;
-  }
+  // (0.1.186) Конец передачи без единого байта — пустой файл: так FileZilla и Проводник шлют
+  // файл длиной 0 (.gitkeep, пустой .txt). OPEN уже создал его пустым, CLOSE его оставляет. До
+  // 0.1.186 это считалось обрывом (426 data-empty): файл удалялся, а сеанс закрывался.
 
   closeData(session);
   if (failed) {
@@ -1503,9 +1502,11 @@ void FtpServer::store(Session& session, const char* argument) {
   ramStatFree_[1] = ESP.getFreeHeap();
   ramStatCount_ = 2;
   if (failed) {
+    // (0.1.186) Сеанс остаётся, как после неудачного RETR: клиент сам решит, повторить ли. До
+    // 0.1.186 сервер после этого 426 закрывал и управляющее соединение — клиент входил заново.
+    // Мост VFS от этого не зависит: он общий для сеансов, его чистят CLOSE abort и DELETE выше.
     replyFormat(session, "426 Transfer aborted (%s bytes=%lu)\r\n", failure,
                 static_cast<unsigned long>(storReceived_));
-    dropControl(session, "stor failed");
   } else {
     reply(session, "226 Transfer complete\r\n");
   }
