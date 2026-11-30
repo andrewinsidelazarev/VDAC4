@@ -451,6 +451,41 @@ int main(int argc, char **argv)
     const int stuck_ok = (got[0] | got[1] | got[2] | got[3]) == 0 && fpga_stuck() == stuck_before + 1;
     printf("чтение у ядра без чтения: %s\n", stuck_ok ? "брошено, нули" : "НЕ ВЕРНУЛОСЬ ВЕРНО");
     err |= !stuck_ok;
+    model_no_read = 0;
+    /* Очередь посылок (прошивка 43): фон — 7 повторов блока 3 строки по 128 слов, остаток — 1 строка;
+       три буфера по 3000 слов, буфер 0 — второй раз (после wr_until его прошлой посылки) с другими
+       словами; pump между посылками. Потом wr_wait и снимок (очередь ПЛИС пуста): RAM_G — ровно
+       как задумано. */
+    {
+        static uint32_t bgb[384], qb[3][3000];
+        const uint32_t bga = 0x70000u, qa[4] = {0x80000u, 0x80000u + 12000u, 0x80000u + 24000u, 0x80000u + 36000u};
+        for (uint32_t i = 0; i < 384; i++)
+            bgb[i] = 0xB6000000u | i;
+        const uint32_t s_bg = bus.wr_queue(bus.ctx, bga, bgb, 384, 7);
+        bus.wr_queue(bus.ctx, bga + 7u * 1536u, bgb, 128, 1);
+        uint32_t seq[3] = {0, 0, 0};
+        for (uint32_t k = 0; k < 4; k++) {
+            const uint32_t b = k % 3;
+            if (seq[b])
+                bus.wr_until(bus.ctx, seq[b]);
+            for (uint32_t i = 0; i < 3000; i++)
+                qb[b][i] = 0x43000000u | k << 16 | i;
+            seq[b] = bus.wr_queue(bus.ctx, qa[k], qb[b], 3000, 1);
+            for (int j = 0; j < 3; j++)
+                bus.pump(bus.ctx);
+        }
+        bus.wr_wait(bus.ctx);
+        ftc_status_t st;
+        bus.status(bus.ctx, &st);            /* снимок — когда очередь ПЛИС пуста: всё уже в памяти */
+        uint32_t bad = s_bg == 0;
+        for (uint32_t i = 0; i < 7u * 384u + 128u; i++)
+            bad += peek32(bga + 4u * i) != (0xB6000000u | (i % 384u));
+        for (uint32_t k = 0; k < 4; k++)
+            for (uint32_t i = 0; i < 3000; i++)
+                bad += peek32(qa[k] + 4u * i) != (0x43000000u | k << 16 | i);
+        printf("очередь посылок wr_queue/wr_until (фон с повтором, три буфера): %s\n", bad ? "НЕВЕРНО" : "да");
+        err |= bad != 0;
+    }
     printf(err ? "ТЕСТ НЕ ПРОЙДЕН\n" : "ТЕСТ ПРОЙДЕН\n");
     return err;
 }

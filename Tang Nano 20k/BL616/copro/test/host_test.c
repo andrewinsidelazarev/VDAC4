@@ -131,6 +131,27 @@ static struct {
     const uint32_t *w;
 } pend;
 
+/* Очередь посылок (прошивка 43, wr_queue/wr_until): посылки откладываются и выполняются по порядку,
+   только когда их ждут (wr_until, wr_wait) или очередь полна (PQ_MAX, как кольцо шины BL616), — как
+   DMA, только как можно позже. Буфер, который 3D тронет раньше, чем дождётся своей посылки,
+   испортит кадр. */
+#define PQ_MAX 32u
+static struct {
+    uint32_t a, n, rep;
+    const uint32_t *w;
+} pq[PQ_MAX];
+static uint32_t pq_head, pq_n, pq_seq, pq_done, pq_reps;
+
+static void pq_one(void *ctx)
+{
+    const uint32_t i = pq_head;
+    for (uint32_t r = 0; r < pq[i].rep; r++)
+        b_wr(ctx, pq[i].a + 4u * pq[i].n * r, pq[i].w, pq[i].n);
+    pq_head = (pq_head + 1) % PQ_MAX;
+    pq_n--;
+    pq_done++;
+}
+
 static void b_wr_wait(void *ctx)
 {
     if (pend.n) {
@@ -138,6 +159,33 @@ static void b_wr_wait(void *ctx)
         pend.n = 0;
         b_wr(ctx, pend.a, pend.w, n);
     }
+    while (pq_n)
+        pq_one(ctx);
+}
+
+static uint32_t b_wr_queue(void *ctx, uint32_t a, const uint32_t *w, uint32_t n, uint32_t rep)
+{
+    if (pend.n) {                            /* порядок записей: посылка wr_async — раньше */
+        uint32_t k = pend.n;
+        pend.n = 0;
+        b_wr(ctx, pend.a, pend.w, k);
+    }
+    if (pq_n == PQ_MAX)
+        pq_one(ctx);
+    const uint32_t i = (pq_head + pq_n) % PQ_MAX;
+    pq[i].a = a;
+    pq[i].w = w;
+    pq[i].n = n;
+    pq[i].rep = rep;
+    pq_n++;
+    pq_reps += rep > 1;
+    return ++pq_seq;
+}
+
+static void b_wr_until(void *ctx, uint32_t seq)
+{
+    while (pq_n && (int32_t)(pq_done - seq) < 0)
+        pq_one(ctx);
 }
 
 static void b_wr_async(void *ctx, uint32_t a, const uint32_t *w, uint32_t n)
@@ -158,12 +206,17 @@ static void chip_reset(void)
     memset(mem, 0, sizeof mem);
     memset(dl_front, 0, sizeof dl_front);
     ftc_bus_t bus = {NULL, b_rd, b_wr, b_status, b_irq, NULL, NULL, NULL, NULL};
-    if (async_bus) {
+    if (async_bus) {                         /* 1 — запись без ожидания, 2 — и очередь посылок */
         bus.wr_async = b_wr_async;
         bus.pump = b_pump;
         bus.wr_wait = b_wr_wait;
+        if (async_bus == 2) {
+            bus.wr_queue = b_wr_queue;
+            bus.wr_until = b_wr_until;
+        }
     }
     pend.n = 0;
+    pq_head = pq_n = pq_seq = pq_done = 0;
     ftc_init(&cop, &bus);
 }
 
@@ -353,6 +406,7 @@ static int recovery(void)
    Сборка с FTC3D_PROBE: ft_3d.c сообщает каждую закрашиваемую точку (до проверки глубины) —
    так видно, сколько треугольников накрыли точку, — и даёт задать высоту полосы. */
 int ftc3d_strip_lines;
+extern int ftc3d_strip_bufs, ftc3d_strip_notail, ftc3d_strip_nobg;   /* пробы ft_3d.c (прошивка 43) */
 static uint8_t cover[1024][1024];
 static int probe_on;
 
@@ -607,11 +661,16 @@ static int t3_scene(void)
     const uint32_t fmts[] = {7, 0, 4, 5, 3};
     for (size_t fi = 0; fi < sizeof fmts / sizeof fmts[0]; fi++) {
         uint32_t fmt = fmts[fi], bytes = (fmt == 7 || fmt == 0) ? 2 : 1, size = 256 * 192 * bytes;
-        const int strips[] = {0, 1, 7, 13, 0};       /* 0 — как в прошивке (32 строки); последний —
-                                                        запись без ожидания */
-        for (size_t si = 0; si < 5; si++)
+        /* 0 — как в прошивке; 4 — запись без ожидания; дальше — очередь посылок (прошивка 43):
+           5 — как в прошивке, 6 — без хвоста, 7 — без отдельного фона, 8 — без очереди (два
+           буфера), 9 — полосы по 9 строк */
+        const int strips[] = {0, 1, 7, 13, 0, 0, 0, 0, 0, 9};
+        for (size_t si = 0; si < 10; si++)
             for (uint32_t cull = 0; cull <= 1; cull++) {
-                async_bus = si == 4;
+                async_bus = si == 4 ? 1 : si >= 5 ? 2 : 0;
+                ftc3d_strip_notail = si == 6;
+                ftc3d_strip_nobg = si == 7;
+                ftc3d_strip_bufs = si == 8 ? 2 : 0;
                 chip_reset();
                 put_scene();
                 ftc3d_strip_lines = strips[si];
@@ -650,8 +709,10 @@ static int t3_scene(void)
         }
     }
     ftc3d_strip_lines = 0;
+    ftc3d_strip_notail = ftc3d_strip_nobg = ftc3d_strip_bufs = 0;
     async_bus = 0;
-    printf("3D, кадр не зависит от полос, отбрасывания и записи без ожидания: %s\n", err ? "НЕТ" : "да");
+    printf("3D, кадр не зависит от полос, отбрасывания, записи без ожидания и очереди посылок (фон посылками с повтором: %u): %s\n", pq_reps, err ? "НЕТ" : "да");
+    err |= pq_reps == 0;                     /* фон отдельно должен был пойти хоть раз */
     return err;
 }
 
@@ -857,10 +918,10 @@ static int t3_aa(void)
         snprintf(path, sizeof path, "%s/scene_aa_x4.ppm", dir);
         save_ppm_x4(path, aa, 256, 192);
     }
-    /* полосы 1 и 3 строки, запись без ожидания — тот же кадр */
-    const int strips[] = {1, 3, 0};
-    for (size_t si = 0; si < 3; si++) {
-        async_bus = si == 2;
+    /* полосы 1 и 3 строки, запись без ожидания и очередь посылок — тот же кадр */
+    const int strips[] = {1, 3, 0, 0};
+    for (size_t si = 0; si < 4; si++) {
+        async_bus = si == 2 ? 1 : si == 3 ? 2 : 0;
         chip_reset();
         put_scene();
         ftc3d_strip_lines = strips[si];

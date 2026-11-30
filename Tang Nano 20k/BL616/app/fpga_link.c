@@ -33,6 +33,11 @@
  * до WRITE_CHUNK слов сменяют друг друга в fpga_pump, а процессор тем временем считает (3D рисует
  * следующую полосу, ft_3d.c). Любой другой обмен сначала дожидается её конца.
  *
+ * Очередь посылок (прошивка 43, wr_queue/wr_until): кольцо до AQ_MAX посылок с номерами; каждая —
+ * rep раз по n слов из одного буфера подряд в RAM_G. Посылки уходят одна за другой в fpga_pump, пока
+ * 3D считает: сперва строки фона (из маленького буфера, с повтором), потом полосы в три буфера;
+ * растеризатор ждёт (wr_until) только когда берёт буфер, который ещё уходит.
+ *
  * Выводы BL616 (Tang Nano 20K rev 3923, как в FPGA Companion): CS GPIO0, SCK GPIO1,
  * MOSI GPIO27, MISO GPIO30, IRQ GPIO13 (низкий — есть работа). JTAG (GPIO 10, 12, 14, 16) —
  * FPGA Partner, на время перезагрузки ПЛИС — fpga_jtag.c.
@@ -101,6 +106,19 @@ static struct {
     uint32_t ca, cn;
     const uint32_t *cw;
 } aw;
+
+/* очередь посылок (прошивка 43): кольцо; посылка — rep раз по n слов из w подряд в RAM_G с a */
+#define AQ_MAX 32u
+static struct {
+    uint32_t a, n, rep, seq;
+    const uint32_t *w;
+} aq[AQ_MAX];
+static uint32_t aq_head, aq_n;            /* старшая посылка кольца и сколько их */
+static uint32_t aq_seq, aq_done;          /* номер последней поставленной и последней законченной */
+/* текущая посылка из очереди (в aw): номер (0 — не из очереди), повторов вместе с текущим, начало
+   и длина повтора в словах */
+static uint32_t aw_seq, aw_rep, aw_len;
+static const uint32_t *aw_src;
 
 typedef struct {
     uint8_t flags, resets;
@@ -340,7 +358,29 @@ static void pump_step(int may_wait)
         aw.busy = 0;
         chunk_done(aw.ca, aw.cw, aw.cn);
     }
-    while (!aw.busy && aw.n) {
+    for (;;) {
+        if (!aw.busy && !aw.n) {
+            if (aw_rep > 1) {                 /* следующий повтор: те же слова, адрес — дальше */
+                aw_rep--;
+                aw.w = aw_src;
+                aw.n = aw_len;
+            } else {
+                if (aw_seq)                   /* посылка из очереди кончилась */
+                    aq_done = aw_seq;
+                aw_seq = aw_rep = 0;
+                if (!aq_n)
+                    break;
+                aw.a = aq[aq_head].a;
+                aw.w = aw_src = aq[aq_head].w;
+                aw.n = aw_len = aq[aq_head].n;
+                aw_rep = aq[aq_head].rep;
+                aw_seq = aq[aq_head].seq;
+                aq_head = (aq_head + 1) % AQ_MAX;
+                aq_n--;
+            }
+        }
+        if (aw.busy || !aw.n)
+            break;
         /* Start once a useful packet fits, then consume available capacity.
            Do not wait for an entirely empty queue just to send a larger packet. */
         uint32_t minimum=aw.n<DMA_MIN?aw.n:DMA_MIN;
@@ -373,7 +413,7 @@ void fpga_pump(void)
 
 void fpga_wr_wait(void)
 {
-    while (aw.busy || aw.n)
+    while (aw.busy || aw.n || aq_n || aw_seq)
         pump_step(1);
 }
 
@@ -385,6 +425,38 @@ static void b_wr_async(void *ctx, uint32_t a, const uint32_t *w, uint32_t n)
     aw.w = w;
     aw.n = n;
     pump_step(0);
+}
+
+/* Очередь посылок (прошивка 43, ftc_bus_t.wr_queue): посылка встаёт в кольцо и уходит в своё время в
+   pump_step; кольцо полно — сперва дождаться места. Номер 0 не выдаётся. */
+static uint32_t b_wr_queue(void *ctx, uint32_t a, const uint32_t *w, uint32_t n, uint32_t rep)
+{
+    (void)ctx;
+    if (!n || !rep)
+        return aq_seq;
+    while (aq_n == AQ_MAX)
+        pump_step(1);
+    if (++aq_seq == 0)
+        aq_seq = 1;
+    const uint32_t i = (aq_head + aq_n) % AQ_MAX, seq = aq_seq;
+    aq[i].a = a;
+    aq[i].w = w;
+    aq[i].n = n;
+    aq[i].rep = rep;
+    aq[i].seq = seq;
+    aq_n++;
+    pump_step(0);
+    return seq;
+}
+
+/* дождаться конца посылки seq из очереди (и всех до неё) */
+static void b_wr_until(void *ctx, uint32_t seq)
+{
+    (void)ctx;
+    if ((int32_t)(seq - aq_seq) > 0)
+        seq = aq_seq;                        /* такой ещё не ставили — ждать нечего сверх последней */
+    while ((int32_t)(aq_done - seq) < 0)
+        pump_step(1);
 }
 
 static void b_pump(void *ctx)
@@ -544,6 +616,8 @@ void fpga_bus(ftc_bus_t *bus)
     bus->irq = b_irq;
     bus->ms = b_ms;
     bus->wr_async = b_wr_async;
+    bus->wr_queue = b_wr_queue;
+    bus->wr_until = b_wr_until;
     bus->pump = b_pump;
     bus->wr_wait = b_wr_wait;
     bus->us = b_us;

@@ -67,6 +67,15 @@ typedef struct ftc_bus {
        ожидая места в очереди ПЛИС (room) и читая из ПЛИС (read). */
     uint32_t (*us)(void *ctx);
     void (*link_us)(void *ctx, uint32_t link[5]);   /* room, read мкс; кусков; опросов; частота данных */
+    /* Необязательно (прошивка 43): очередь посылок для полос 3D. Посылка — rep раз по n слов из w
+       подряд в RAM_G с addr (так строки фона уходят из одного маленького буфера); встаёт за прежними
+       и уходит в свой черёд, пока процессор считает. Возвращает номер посылки (растёт с каждой).
+       wr_until — дождаться конца посылки с этим номером (и всех до неё); до того слова w не
+       трогать. Конец всех — wr_wait. Очередь полна — wr_queue сперва ждёт места. У wr_async этого
+       нет: она сперва дожидается конца прошлой посылки (на этом стоит двойной буфер записи байтов,
+       mw_flush). */
+    uint32_t (*wr_queue)(void *ctx, uint32_t addr, const uint32_t *w, uint32_t n, uint32_t rep);
+    void (*wr_until)(void *ctx, uint32_t seq);
 } ftc_bus_t;
 
 /* Ошибки (REG_CMD_READ = 0xFFF) */
@@ -99,6 +108,12 @@ enum {
 #define FTC3D_MAX_VERTS  512       /* вершин в одной CMD_3D_MESH */
 #define FTC3D_MAX_FACES  1024      /* граней в одной CMD_3D_MESH */
 #define FTC3D_STRIP      16384     /* байтов полосы цвета (точек — вдвое меньше); z — по 4 байта */
+/* Полосы с очередью посылок (прошивка 43): область pix (2 · FTC3D_STRIP байтов) — три буфера полос по
+   FTC3D_BUFQ байтов и в конце буфер фона FTC3D_BGBUF байтов; так — только если полоса выходит не
+   меньше FTC3D_LINESQ строк, иначе два буфера по FTC3D_STRIP, как прежде. */
+#define FTC3D_BUFQ       10240u
+#define FTC3D_BGBUF      (2u * FTC3D_STRIP - 3u * FTC3D_BUFQ)
+#define FTC3D_LINESQ     8u
 /* z-буфер без очистки (прошивка 42). Слово z-буфера — поколение << FTC3D_ZGEN_SHIFT | z, где z —
    znear/z · 2^24, от 1 до 2^24 (25 разрядов). Каждая полоса берёт следующее поколение: всё, что
    записали прошлые полосы, меньше любого нового z этой полосы — как будто буфер очищен нулём.
@@ -148,6 +163,8 @@ typedef struct ftc3d {
     uint32_t ambient, diffuse;
     uint32_t clear;                /* ARGB8888 */
     uint32_t ntris, dropped;
+    int32_t  rows_lo, rows_hi;     /* строки цели, которые задевают треугольники кадра (прошивка 43);
+                                      rows_hi < rows_lo — ни одной */
     uint32_t last_tris, last_ms;
     float fog_near, fog_far, color_steps;
     uint32_t material, fog_color, tex_w, tex_h, tex_valid, tex_format;
@@ -187,7 +204,9 @@ typedef struct ftc3d {
     uint32_t ncached, cache_used;
     uint32_t palette[512];        /* ARGB8888 + optional generic per-entry material flags */
     uint8_t texture[16384];       /* indexed atlas, loaded explicitly by CMD_3D_TEXTURE */
-    _Alignas(32) uint8_t pix[2][FTC3D_STRIP];   /* полосы: одна считается, другая уходит */
+    /* полосы: одна считается, другие уходят; два буфера по FTC3D_STRIP или (прошивка 43) три по
+       FTC3D_BUFQ и буфер фона — подряд с начала pix[0] */
+    _Alignas(32) uint8_t pix[2][FTC3D_STRIP];
     uint32_t zb[FTC3D_STRIP / 2];  /* z-буфер полосы: поколение << 25 | znear/z · 2^24 (прошивка 42) */
     uint16_t owner[FTC3D_STRIP / 2]; /* original primitive order for exact depth ties */
     uint16_t order[FTC3D_MAX_TRIS], sort_tmp[FTC3D_MAX_TRIS];

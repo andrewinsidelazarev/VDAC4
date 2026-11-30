@@ -5,10 +5,15 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 CC=${CC:-clang}
 OUT=${OUT:-$HERE/link_test}
-"$CC" -std=c11 -O2 -Wall -Wextra -D_CRT_SECURE_NO_WARNINGS -DFPGA_LINK_HOST_TEST -I"$HERE/stub" -I"$HERE/.." -I"$HERE/../../copro" \
-    "$HERE/link_test.c" "$HERE/../fpga_link.c" "$HERE/../../copro/ft_copro.c" "$HERE/../../copro/ft_inflate.c" "$HERE/../../copro/ft_image.c" "$HERE/../../copro/ft_3d.c" -o "$OUT"
+# WebP (прошивка 40): ft_image.c — с libwebp, файлы из vdac4_sources.txt, как в прошивке
+WEBP="$HERE/../../copro/third_party/libwebp"
+set --
+while read -r s; do set -- "$@" "$WEBP/$(echo "$s" | tr -d '\r')"; done < "$WEBP/vdac4_sources.txt"
+"$CC" -std=c11 -O2 -Wall -Wextra -D_CRT_SECURE_NO_WARNINGS -DFPGA_LINK_HOST_TEST -DHAVE_CONFIG_H -DWEBP_REDUCE_SIZE -DWEBP_REDUCE_CSP \
+    -I"$HERE/stub" -I"$HERE/.." -I"$HERE/../../copro" -I"$WEBP" \
+    "$HERE/link_test.c" "$HERE/../fpga_link.c" "$HERE/../../copro/ft_copro.c" "$HERE/../../copro/ft_inflate.c" "$HERE/../../copro/ft_image.c" "$HERE/../../copro/ft_3d.c" "$@" -o "$OUT"
 for exec in 8 512; do       # очередь ПЛИС: медленная (прошивка ждёт места) и быстрая
-    "$OUT" "$HERE/../../copro/test/data" "$ROOT/VDAC4/ESP32 S3 Zero N8R8/Network/Weather screensaver VDAC2/build/ramg.bin" $exec
+    "$OUT" "$HERE/../../copro/test/data" "$ROOT/../ESP32 S3 Zero N8R8/Network/Weather screensaver VDAC2/build/ramg.bin" $exec
 done
 # Перезагрузка ПЛИС по JTAG с BL616 (fpga_jtag.c) против модели TAP Gowin
 "$CC" -std=c11 -O2 -Wall -Wextra -D_CRT_SECURE_NO_WARNINGS -DFPGA_JTAG_HOST_TEST -I"$HERE/stub" -I"$HERE/.." \

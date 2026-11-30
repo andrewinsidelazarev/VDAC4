@@ -6,7 +6,7 @@
  * Растеризатор Tang рисует дисплей-лист заново на каждой строке и косых краёв не умеет, поэтому
  * сцену считает BL616 целиком: преобразование, отсечение, свет, растеризацию с z-буфером. Итог —
  * обычный битмап в RAM_G (цель), который хост показывает сам: CMD_SETBITMAP, BITMAPS, при нужде
- * с увеличением (CMD_SCALE + CMD_SETMATRIX). Цель считается полосами по FTC3D_STRIP байтов, и
+ * с увеличением (CMD_SCALE + CMD_SETMATRIX). Цель считается полосами (до FTC3D_STRIP байтов), и
  * каждая полоса сразу уходит в RAM_G: память BL616 — только на полосу, а размер цели — любой до
  * 1024 точек в ширину. Предел скорости — SPI к ПЛИС (~3 МБ/с): 256×192 по байту на точку —
  * ~15 мс, по два байта — ~30 мс. Пока BL616 пишет цель, её не надо показывать: две цели
@@ -123,6 +123,9 @@ int ftc3d_disable_order;
 int ftc3d_exact;                /* 1 — без быстрого пути raster_tex_fast: эталон побайтно */
 int ftc3d_variant = -1;         /* ≥ 0 — вариант работы с памятью вместо обычного (render_variant) */
 int ftc3d_ssaa_per_sample;      /* 1 — SSAA быстрого пути прежний (прошивки 36–41): цвет у каждого отсчёта */
+int ftc3d_strip_bufs;           /* 2 — полосы как до прошивки 43 (без очереди посылок) */
+int ftc3d_strip_notail;         /* 1 — без мелких полос внизу (хвоста) */
+int ftc3d_strip_nobg;           /* 1 — без отдельной посылки строк фона */
 #endif
 #ifdef FTC3D_STATS              /* счёт работы быстрого пути (проверки на ПК) */
 uint64_t ftc3d_fast_rows, ftc3d_fast_segments, ftc3d_fast_tested, ftc3d_fast_shaded, ftc3d_fast_calls, ftc3d_fast_spans;
@@ -184,6 +187,8 @@ static void set_light(ftc3d_t *g, float x, float y, float z)
 void ftc3d_scratch_lost(ftc3d_t *g)
 {
     g->ntris = g->dropped = 0;
+    g->rows_lo = INT32_MAX;
+    g->rows_hi = -1;
     g->ncached = g->cache_used = 0;
     g->tex_valid = 0;
     g->zgen = FTC3D_ZGEN_MAX;       /* z-буфер затёрт чужой задачей: следующая полоса его очистит */
@@ -205,6 +210,8 @@ void ftc3d_reset(ftc3d_t *g)
     g->material = 128u << 8;
     g->fog_color = 0;
     g->ntris = g->dropped = 0;
+    g->rows_lo = INT32_MAX;
+    g->rows_hi = -1;
     g->last_tris = g->last_ms = 0;
     g->ncached = g->cache_used = 0;
     g->tex_valid = 0;
@@ -342,6 +349,10 @@ static FTC3D_HOT void add_tri(ftc3d_t *g, const cv_t *a, const cv_t *b, const cv
         return;
     }
     ftc3d_tri_t *t = &g->tris[g->ntris++];
+    if (r0 < g->rows_lo)
+        g->rows_lo = r0;
+    if (r1 > g->rows_hi)
+        g->rows_hi = r1;
     for (int i = 0; i < 3; i++) {
         t->x[i] = X[i];
         t->y[i] = Y[i];
@@ -1631,6 +1642,8 @@ static FTC3D_HOT __attribute__((noinline)) void raster_tex_fast(ftc3d_t *g, cons
     const float UV=FTC3D_K(FTC3D_K(65536.0f));   /* u, v — тексели · 2^16 */
     int ya=t->y0>ys?t->y0:ys, yb=t->y1<ys+rows-1?t->y1:ys+rows-1;
     const uint32_t pump_mask=g->fast_pump_mask;
+    void (*const pump)(void *)=bus->pump;
+    void *const pump_ctx=bus->ctx;
     /* SSAA (прошивка 36): четыре прохода, по одному на отсчёт, с его смещением; отсчёт s точки i —
        в буферах под номером 4·i + s, как в raster_tex */
     const int ns=g->aa?4:1;
@@ -1673,14 +1686,14 @@ static FTC3D_HOT __attribute__((noinline)) void raster_tex_fast(ftc3d_t *g, cons
             lo=lo_;hi=hi_;
         }
         else if(!tex_span(edge,w,&lo,&hi))continue;
-        if (bus->pump && !((uint32_t)y&pump_mask)) bus->pump(bus->ctx);
+        if (pump && !((uint32_t)y&pump_mask)) pump(pump_ctx);
 #ifdef FTC3D_STATS
         ftc3d_fast_spans++;
 #endif
         float px=(float)(16*lo+ox-t->x[0]),py=(float)(16*y+oy-t->y[0]);
         float first_z=base[0]+gx[0]*px+gy[0]*py;
         const uint32_t row=(uint32_t)((y-ys)*w);
-        if(tex_hidden(q.zb+((row+(uint32_t)lo)<<ns_shift)+(uint32_t)sample,ns,hi-lo+1,first_z,gx[0]*FTC3D_K(16.0f),q.zbase))continue;
+        if(hi-lo>=7 && tex_hidden(q.zb+((row+(uint32_t)lo)<<ns_shift)+(uint32_t)sample,ns,hi-lo+1,first_z,gx[0]*FTC3D_K(16.0f),q.zbase))continue;
 #ifdef FTC3D_STATS
         ftc3d_fast_rows++;ftc3d_fast_tested+=(unsigned)(hi-lo+1);
 #endif
@@ -1698,6 +1711,46 @@ static FTC3D_HOT __attribute__((noinline)) void raster_tex_fast(ftc3d_t *g, cons
             (P)->u=(A_U)*iz_*UV; (P)->v=(A_V)*iz_*UV; (P)->r=r_; (P)->g=g_; (P)->b=b_; (P)->f=f_; \
             const float fk_=f_*q.ks; \
             (P)->kr=r_*fk_; (P)->kg=g_*fk_; (P)->kb=b_*fk_; } while (0)
+        /* Строка — один кусок (прошивка 43). У мелких треугольников строка короче FAST_SEG точек
+           (у комнаты WALL-E — в среднем 7), и общий цикл кусков ниже тратил на неё больше, чем сами
+           точки: деление куска, буферы концов по меняющимся указателям, учёт «начало уже есть».
+           Здесь — те же действия с плавающей точкой в том же порядке (картинка та же), только
+           напрямую. Условия — ровно те, при которых общий цикл сделал бы один кусок на всю строку:
+           строка не длиннее FAST_SEG, z > 0 на обоих концах и меняется на ней не больше чем на 3 %. */
+        if (ns==1) {
+            const int n=hi-lo+1;
+            const float azE=az+dz*(float)n;
+            const float zm=az<azE?az:azE, zd=azE-az;
+            if (n<=FAST_SEG && az>0 && azE>0 && (n<=2 || (zd<0?-zd:zd)<=FTC3D_K(FTC3D_K(0.03f))*zm)) {
+#ifdef FTC3D_STATS
+                ftc3d_fast_segments++;
+#endif
+                const float fn=(float)n, azL=az+dz*(fn-FTC3D_K(1.0f));
+                fast_end_t *const s=&ends[0], *const e=&ends[1];
+                FAST_AT(s, az, au, av, ar, ag, ab);
+                FAST_AT(e, azE, au+du*fn, av+dv*fn, ar+dr*fn, ag+dg*fn, ab+db*fn);
+                const float rn=fast_rcp[n];
+                q.s=s;q.e=e;q.rn=rn;
+                const int32_t U=(int32_t)s->u, dU=(int32_t)((e->u-s->u)*rn);
+                const int32_t V=(int32_t)s->v, dV=(int32_t)((e->v-s->v)*rn);
+                q.az=az;q.dz=dz;q.U=U;q.dU=dU;q.V=V;q.dV=dV;
+                q.Kr=(uint32_t)s->kr;q.Kg=(uint32_t)s->kg;q.Kb=(uint32_t)s->kb;
+                q.dKr=(int32_t)((e->kr-s->kr)*rn);q.dKg=(int32_t)((e->kg-s->kg)*rn);q.dKb=(int32_t)((e->kb-s->kb)*rn);
+                const int32_t UL=U+dU*(n-1), VL=V+dV*(n-1);
+                const uint32_t at=row+(uint32_t)lo;
+                int kfits=wfits;
+                if (!kfits) {
+                    const uint32_t KrL=q.Kr+(uint32_t)q.dKr*(uint32_t)(n-1), KgL=q.Kg+(uint32_t)q.dKg*(uint32_t)(n-1), KbL=q.Kb+(uint32_t)q.dKb*(uint32_t)(n-1);
+                    kfits=q.Kr<kmax && q.Kg<kmax && q.Kb<kmax && KrL<kmax && KgL<kmax && KbL<kmax;
+                }
+                if (az>=FAST_Z_MIN && azL>=FAST_Z_MIN && az<=FAST_Z_MAX && azL<=FAST_Z_MAX && kfits && (uint32_t)U<=(uint32_t)umax && (uint32_t)UL<=(uint32_t)umax &&
+                    (uint32_t)V<=(uint32_t)vmax && (uint32_t)VL<=(uint32_t)vmax)
+                    run_fn(&q,at,n);
+                else
+                    fast_run_safe(&q,at,n,ordered,1);
+                continue;
+            }
+        }
         int have_start=0;
         for (int x=lo;x<=hi;) {
             int n=hi-x+1;if(n>FAST_SEG)n=FAST_SEG;
@@ -2251,13 +2304,69 @@ static uint32_t render_variant(ftc3d_t *g)
     return FTC3D_VARIANT;
 }
 
+/* План полос (прошивка 43). Полоса — строки цели, которые считаются в один буфер и уходят в RAM_G
+   одной посылкой. Область полос — строки [y0, y0 + h): сверху неполная полоса (остаток деления; её
+   может не быть), дальше — обычные по lines строк, внизу — хвост: полосы растут снизу вверх от
+   FTC3D_TAIL_MIN строк примерно в 1,4 раза, пока не дорастут до lines.
+   Зачем хвост. Последняя полоса уходит в RAM_G, когда считать уже нечего: на плате (WALL-E 256×192,
+   полоса 16 КБ) это 1,9 мс простоя на кадр. Короткая последняя полоса уходит быстро; каждая полоса
+   хвоста меньше прошлой в 1,4 раза, потому что на плате строка уходит примерно за 0,7 времени своего
+   счёта, — полоса считается примерно столько же, сколько уходит предыдущая. */
+#define FTC3D_STRIPS_MAX 128u
+#define FTC3D_TAIL_MIN 4u
+#define FTC3D_TAIL_MAX 12u
+typedef struct strip_plan {
+    uint32_t y0;                   /* первая строка области полос */
+    uint32_t n;                    /* полос всего */
+    uint32_t top;                  /* строк в верхней неполной полосе; 0 — её нет */
+    uint32_t lines;                /* строк в обычной полосе */
+    uint32_t uni_end;              /* строк от y0 до хвоста */
+    uint32_t first_tail;           /* номер первой полосы хвоста */
+    uint32_t nt;                   /* полос в хвосте */
+    uint8_t t[FTC3D_TAIL_MAX];     /* высоты полос хвоста снизу вверх: t[0] — последняя полоса */
+} strip_plan_t;
+
+static void strip_plan(strip_plan_t *p, uint32_t y0, uint32_t h, uint32_t lines, int tail)
+{
+    uint32_t sum = 0;
+    p->y0 = y0;
+    p->nt = 0;
+    if (tail)
+        for (uint32_t r = FTC3D_TAIL_MIN; r < lines && sum + r <= h && p->nt < FTC3D_TAIL_MAX;
+             r += r * 2 / 5 ? r * 2 / 5 : 1u) {
+            p->t[p->nt++] = (uint8_t)r;           /* r < 255: за 12 шагов от 4 — до 113 */
+            sum += r;
+        }
+    const uint32_t rest = h - sum;
+    p->lines = lines;
+    p->top = rest % lines;
+    p->uni_end = rest;
+    p->first_tail = (p->top ? 1u : 0u) + rest / lines;
+    p->n = p->first_tail + p->nt;
+}
+
+/* Номер полосы, где строка y (y0 ≤ y < y0 + h) */
+static inline uint32_t strip_of(const strip_plan_t *p, uint32_t y)
+{
+    y -= p->y0;
+    if (y < p->uni_end)
+        return y < p->top ? 0u : (p->top ? 1u : 0u) + (y - p->top) / p->lines;
+    uint32_t k = p->first_tail, at = p->uni_end;
+    for (uint32_t i = p->nt; i-- > 0; k++) {
+        at += p->t[i];
+        if (y < at)
+            return k;
+    }
+    return p->n - 1;
+}
+
 /* Списки треугольников по полосам (прошивка 36): номера подряд в sort_tmp, в порядке рисования,
    начало полосы s — start[s]. Обход полосы больше не смотрит на все треугольники. Не вошло — 0: тогда
-   обход старым способом. */
-#define FTC3D_STRIPS_MAX 128u
-static FTC3D_HOT int strip_lists(ftc3d_t *g, int ordered, uint32_t h, uint32_t lines, uint16_t *start)
+   обход старым способом. Полосы — по плану p (прошивка 43: разной высоты; строки всех треугольников
+   — внутри его области). */
+static FTC3D_HOT int strip_lists(ftc3d_t *g, int ordered, uint32_t h, const strip_plan_t *p, uint16_t *start)
 {
-    const uint32_t nstrips = (h + lines - 1) / lines;
+    const uint32_t nstrips = p->n;
     if (nstrips > FTC3D_STRIPS_MAX)
         return 0;
     uint32_t count[FTC3D_STRIPS_MAX + 1];
@@ -2267,8 +2376,8 @@ static FTC3D_HOT int strip_lists(ftc3d_t *g, int ordered, uint32_t h, uint32_t l
         const ftc3d_tri_t *t = &g->tris[ordered ? g->order[i] : i];
         if (t->y1 < 0 || t->y0 >= (int)h)
             continue;
-        const uint32_t s0 = t->y0 < 0 ? 0u : (uint32_t)t->y0 / lines;
-        const uint32_t s1 = (t->y1 >= (int)h ? h - 1u : (uint32_t)t->y1) / lines;
+        const uint32_t s0 = strip_of(p, t->y0 < 0 ? 0u : (uint32_t)t->y0);
+        const uint32_t s1 = strip_of(p, t->y1 >= (int)h ? h - 1u : (uint32_t)t->y1);
         for (uint32_t s = s0; s <= s1; s++)
             count[s]++;
         total += s1 - s0 + 1;
@@ -2288,12 +2397,26 @@ static FTC3D_HOT int strip_lists(ftc3d_t *g, int ordered, uint32_t h, uint32_t l
         const ftc3d_tri_t *t = &g->tris[id];
         if (t->y1 < 0 || t->y0 >= (int)h)
             continue;
-        const uint32_t s0 = t->y0 < 0 ? 0u : (uint32_t)t->y0 / lines;
-        const uint32_t s1 = (t->y1 >= (int)h ? h - 1u : (uint32_t)t->y1) / lines;
+        const uint32_t s0 = strip_of(p, t->y0 < 0 ? 0u : (uint32_t)t->y0);
+        const uint32_t s1 = strip_of(p, t->y1 >= (int)h ? h - 1u : (uint32_t)t->y1);
         for (uint32_t s = s0; s <= s1; s++)
             g->sort_tmp[count[s]++] = (uint16_t)id;
     }
     return 1;
+}
+
+/* Строки фона [ya, yb) цели — в очередь посылок из буфера фона bgb (в нём bgrows строк цвета фона):
+   одна посылка с повтором и, если строк не кратно bgrows, ещё одна на остаток */
+static void bg_rows(ftc_t *c, const uint8_t *bgb, uint32_t addr, uint32_t row, uint32_t bgrows,
+                    uint32_t ya, uint32_t yb)
+{
+    if (ya >= yb)
+        return;
+    const uint32_t r = yb - ya, full = r / bgrows, rem = r % bgrows;
+    if (full)
+        c->bus.wr_queue(c->bus.ctx, addr + ya * row, (const uint32_t *)bgb, bgrows * row / 4, full);
+    if (rem)
+        c->bus.wr_queue(c->bus.ctx, addr + (ya + full * bgrows) * row, (const uint32_t *)bgb, rem * row / 4, 1);
 }
 
 static FTC3D_HOT int render(ftc_t *c)
@@ -2309,7 +2432,23 @@ static FTC3D_HOT int render(ftc_t *c)
     uint32_t u_clear = 0, u_raster = 0, u_wait = 0, u_tail = 0;
     const int ordered=order_textured(g);
     const uint32_t w = g->w, h = g->h, bytes = fmt_bytes(g->fmt), row = w * bytes;
-    uint32_t lines = (FTC3D_STRIP / 2) / (g->aa ? 4 * w : w);      /* у SSAA — по 4 отсчёта */
+    /* Полосы. Пока одна полоса уходит в RAM_G (DMA, запись без ожидания), следующая считается.
+       С очередью посылок шины (wr_queue, прошивка 43) — три буфера по FTC3D_BUFQ байтов, строки
+       фона отдельно и хвост мелких полос (см. ниже), если полоса выходит не меньше FTC3D_LINESQ
+       строк; иначе — как прежде: два буфера по FTC3D_STRIP байтов, полосы по lines строк. */
+    uint32_t lines = FTC3D_BUFQ / ((g->aa ? 8u : 2u) * w);   /* байтов буфера на точку: 2, у SSAA — 4 отсчёта по 2 */
+    int qmode = c->bus.wr_queue && c->bus.wr_until && c->bus.wr_wait && lines >= FTC3D_LINESQ;
+    int tail = 1, bgfirst = !g->aa;          /* у SSAA фон в цели — после свёртки отсчётов: полосой */
+#ifdef FTC3D_PROBE
+    if (ftc3d_strip_bufs == 2)
+        qmode = 0;
+    if (ftc3d_strip_notail)
+        tail = 0;
+    if (ftc3d_strip_nobg)
+        bgfirst = 0;
+#endif
+    if (!qmode)
+        lines = (FTC3D_STRIP / 2) / (g->aa ? 4 * w : w);
 #ifdef FTC3D_PROBE
     if (ftc3d_strip_lines > 0 && (uint32_t)ftc3d_strip_lines < lines)
         lines = (uint32_t)ftc3d_strip_lines;
@@ -2318,10 +2457,25 @@ static FTC3D_HOT int render(ftc_t *c)
         lines = h;
     uint32_t bg = pack_clear(g->fmt, g->clear);
     const uint16_t bg565 = rgb565((g->clear >> 16) & 0xFFu, (g->clear >> 8) & 0xFFu, g->clear & 0xFFu);
-    /* Полосы — в два буфера: пока одна уходит в RAM_G (запись без ожидания, DMA), следующая
-       считается; без wr_async — по очереди */
+    /* без очереди: два буфера — пока одна полоса уходит (wr_async), другая считается; без
+       wr_async — по очереди */
     const int async = c->bus.wr_async && c->bus.wr_wait;
-    int cur = 0, pending = 0;
+    int pending = 0;
+    /* Область полос — строки [ga, ge). С очередью — только строки, которые задевают треугольники
+       (rows_lo…rows_hi, их копит add_tri): строки выше и ниже — чистый фон, он уходит в RAM_G из
+       буфера фона первым, пока считаются полосы (WALL-E: 5 полос из 10 — только фон, а уходили они
+       последними, когда считать уже нечего). Внизу области полосы мельче (хвост). */
+    uint32_t ga = 0, ge = h;
+    if (qmode && bgfirst) {
+        if (g->rows_hi < g->rows_lo) {
+            ga = ge = h;                         /* треугольников нет — вся цель — фон */
+        } else {
+            ga = (uint32_t)g->rows_lo;
+            ge = (uint32_t)g->rows_hi + 1u;
+        }
+    }
+    strip_plan_t plan;
+    strip_plan(&plan, ga, ge - ga, lines, qmode && tail);
     /* Быстрый путь текстурированных треугольников, если кадр под него подходит (прошивка 25) */
     const int fast = fast_ok(g);
     if (fast)
@@ -2341,17 +2495,39 @@ static FTC3D_HOT int render(ftc_t *c)
        z-буфер и точки (прошивка 28). Ключи сортировки к этому времени уже не нужны. */
     uint32_t *const yr = g->sort_key;
     uint16_t strip_start[FTC3D_STRIPS_MAX + 1];
-    const int listed = strip_lists(g, ordered, h, lines, strip_start);
+    const int listed = strip_lists(g, ordered, h, &plan, strip_start);
     if (!listed)
         for (uint32_t i = 0; i < g->ntris; i++) {
             const ftc3d_tri_t *t = &g->tris[ordered ? g->order[i] : i];
             yr[i] = (uint32_t)(uint16_t)t->y0 | (uint32_t)(uint16_t)t->y1 << 16;
         }
     const uint32_t u_prep = us ? us(uctx) - u0 : 0;
-    for (uint32_t ys = 0; ys < h; ys += lines) {
-        uint32_t rows = h - ys < lines ? h - ys : lines;
-        uint8_t *pix = g->pix[cur];
+    uint32_t seq_buf[3] = {0, 0, 0};          /* очередь: номер посылки, которая последней брала буфер */
+    if (qmode && (ga > 0 || ge < h)) {
+        /* Буфер фона — в конце области pix: строк — сколько влезает в одну посылку ПЛИС (до 511
+           слов), но не меньше одной (строка 1024 точек по 2 байта — 2048 байтов, весь буфер). */
+        uint8_t *const bgb = g->pix[0] + 3u * FTC3D_BUFQ;
+        uint32_t bgrows = 2044u / row;
+        if (bgrows == 0)
+            bgrows = 1;
+        if (bytes == 2)
+            fill32((uint32_t *)bgb, (uint32_t)(uint16_t)bg * 0x10001u, bgrows * row / 4);
+        else
+            fill32((uint32_t *)bgb, (uint32_t)(uint8_t)bg * 0x01010101u, bgrows * row / 4);
+        bg_rows(c, bgb, g->addr, row, bgrows, 0, ga);
+        bg_rows(c, bgb, g->addr, row, bgrows, ge, h);
+        pending = 1;
+    }
+    uint32_t tail_i = plan.nt, rows = 0, kbuf = 0;
+    for (uint32_t k = 0, ys = ga; ys < ge; k++, ys += rows) {
+        const uint32_t yk = ys - ga;
+        rows = yk < plan.top ? plan.top : yk < plan.uni_end ? plan.lines : plan.t[--tail_i];
+        uint8_t *pix = g->pix[0] + kbuf * (qmode ? FTC3D_BUFQ : FTC3D_STRIP);
         uint32_t ua = us ? us(uctx) : 0;
+        if (qmode && seq_buf[kbuf]) {
+            c->bus.wr_until(c->bus.ctx, seq_buf[kbuf]);   /* буфер ещё уходит прошлой полосой */
+            if (us) { const uint32_t ub = us(uctx); u_wait += ub - ua; ua = ub; }
+        }
         /* Очистка словами (fill32): w кратно 4, так что точек всегда чётно, а байтов — кратно 4.
            owner не чистится (прошивка 28): он читается только при z, равном z-буферу, а в z
            каждой записи — поколение полосы (см. ниже), значит, равенство бывает только там, где
@@ -2380,8 +2556,8 @@ static FTC3D_HOT int render(ftc_t *c)
         if (c->bus.pump)
             c->bus.pump(c->bus.ctx);                 /* прошлая полоса, пока растеризатор не начал */
         if (us) { const uint32_t ub = us(uctx); u_clear += ub - ua; ua = ub; }
-        const uint32_t list_at = listed ? strip_start[ys / lines] : 0;
-        const uint32_t list_n = listed ? strip_start[ys / lines + 1] - list_at : g->ntris;
+        const uint32_t list_at = listed ? strip_start[k] : 0;
+        const uint32_t list_n = listed ? strip_start[k + 1] - list_at : g->ntris;
         for (uint32_t i = 0; i < list_n; i++) {
             const uint32_t r = listed ? 0 : yr[i];
             if (listed || ((int16_t)(r >> 16) >= (int)ys && (int16_t)r < (int)(ys + rows))) {
@@ -2407,16 +2583,20 @@ static FTC3D_HOT int render(ftc_t *c)
         if (g->aa)
             resolve_aa(g, pix, (int)ys, (int)rows);
         if (us) { const uint32_t ub = us(uctx); u_raster += ub - ua; ua = ub; }
-        if (async) {
+        if (qmode) {
+            seq_buf[kbuf] = c->bus.wr_queue(c->bus.ctx, g->addr + ys * row, (const uint32_t *)pix, rows * row / 4, 1);
+            if (us) { const uint32_t ub = us(uctx); u_wait += ub - ua; ua = ub; }
+            pending = 1;
+        } else if (async) {
             if (pending)
                 c->bus.wr_wait(c->bus.ctx);          /* другой буфер свободен */
             if (us) { const uint32_t ub = us(uctx); u_wait += ub - ua; ua = ub; }
             c->bus.wr_async(c->bus.ctx, g->addr + ys * row, (const uint32_t *)pix, rows * row / 4);
             pending = 1;
-            cur ^= 1;
         } else {
             c->bus.wr(c->bus.ctx, g->addr + ys * row, (const uint32_t *)pix, rows * row / 4);
         }
+        kbuf = kbuf + 1 == (qmode ? 3u : 2u) ? 0 : kbuf + 1;
     }
     {
         const uint32_t ua = us ? us(uctx) : 0;
@@ -2453,6 +2633,8 @@ FTC3D_HOT int ftc3d_exec(ftc_t *c)
         g->w = w;
         g->h = h;
         g->ntris = g->dropped = 0;
+        g->rows_lo = INT32_MAX;
+        g->rows_hi = -1;
         return 1;
     }
     case CMD_3D_PROJECT:
@@ -2497,6 +2679,8 @@ FTC3D_HOT int ftc3d_exec(ftc_t *c)
     case CMD_3D_CLEAR:
         g->clear = p[0];
         g->ntris = g->dropped = 0;
+        g->rows_lo = INT32_MAX;
+        g->rows_hi = -1;
         return 1;
     case CMD_3D_MESH:
         return mesh(c);
