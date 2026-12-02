@@ -695,7 +695,7 @@ net_open_failed_msg	db "HTTP(S) request failed",0,0
 net_recv_failed_msg	db "NET_RECV failed",0,0
 net_http_status_msg	db "HTTP status is not 2xx",0,0
 net_short_body_msg	db "HTTP body length mismatch",0,0
-net_too_large_msg	db "ZIP exceeds 640 KiB buffer",0,0
+net_too_large_msg	db "Too large: 640 KiB buffer",0,0
 net_bad_zip_msg		db "Rejected: .zip body is not ZIP",0,0
 net_empty_body_msg	db "NET EOF: empty HTTP body",0,0
 net_diag_no_reply_msg	db "GET_STEP: no reply",0,0
@@ -721,13 +721,19 @@ zifi_log
 ; только тело. Раньше здесь работал автомат поиска CR/LF/CR/LF на четыре
 ; состояния — почти сотня строк, каждая со своим поводом ошибиться.
 ; Регистры HL/DE/BC сохраняются, поэтому цикл вызова обходится без стека.
+;
+; Предел приёма — 640 КиБ (download_page..+#27) у любого действия: туда
+; ложится всё, что качается, и музыка тоже — в страницы плеера её потом
+; копирует win_music_copy, если модуль туда помещается (32 КиБ). Прежде предел
+; стоял только у save_file, а музыка шла прямо в music_page..+1 без предела:
+; тело длиннее 32 КиБ (01.12.2026 на плате) заходило в страницу списка #1F и
+; дальше, а сохранение отказывало проверкой диапазона адаптера — «FAT32 code
+; #F2». Счётчик принятого — 24 бита (readed_len_high — старший байт);
+; проверка — до записи байта: при #0A0000 следующий байт уже не помещается.
 store_body_byte
 		push af
-		ld a,(do_after_load+1)
-		cp save_file
-		jr nz,store_body_has_room
 		ld a,(readed_len_high+1)
-		cp #0a			; download_page..+#27 = 640 KiB
+		cp #0a			; download_page..+#27 = 640 KiB = #0A0000
 		jr nc,store_body_full
 store_body_has_room
 		pop af
@@ -909,6 +915,21 @@ init_view_image
 		ld (#beff),hl
 		xor a
 		ld bc,VSINTL
+		out (c),a
+		inc b
+		out (c),a
+		; Смещения графики — в ноль. Интерфейс делит экран растровыми
+		; прерываниями, и нижняя полоса ставит GYOFFS = 286; просмотр
+		; (int_gfx_view) смещений не пишет. Если последним до смены вектора
+		; было прерывание нижней полосы, ZX-экран (строки по модулю 256) уезжал
+		; на 30 строк: сверху срезано, снизу 30 строк памяти за экраном — на
+		; плате «картинка с мусором внизу». Вектор уже сменён — больше их никто
+		; не перепишет; SXG ставит свои смещения после этого вызова.
+		ld b,high GXOFFSL	; порты TS-Config — #xxAF, C тот же
+		out (c),a
+		inc b
+		out (c),a
+		inc b			; GYOFFSL
 		out (c),a
 		inc b
 		out (c),a
@@ -1564,12 +1585,12 @@ gfx_site_list	db "Graphics: zxart.ee",#0d,#0a, "http://zxart.ee/zxnet/?a=g",#0d,
 		db " - Pixel graphics",#0d,#0a, "http://zxart.ee/zxnet/?a=g&t=pixel",#0d,#0a, view_gfx,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
 
 		db #00
-music_site_list	db "Music database: zxart.ee",#0d,#0a, "http://zxart.ee/zxnet/?a=m",#0d,#0a, play_music,music_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
-		db " Most popular",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=p",#0d,#0a, play_music,music_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
-		db " Top-rated",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=r",#0d,#0a, play_music,music_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
-		db " First places",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=w",#0d,#0a, play_music,music_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
-		db " Top of last year published",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=y",#0d,#0a, play_music,music_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
-		db " --+ TurboSound Music +--",#0d,#0a, "http://zxart.ee/zxnet/?a=m&f=ts",#0d,#0a, play_music,music_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
+music_site_list	db "Music database: zxart.ee",#0d,#0a, "http://zxart.ee/zxnet/?a=m",#0d,#0a, play_music,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
+		db " Most popular",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=p",#0d,#0a, play_music,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
+		db " Top-rated",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=r",#0d,#0a, play_music,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
+		db " First places",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=w",#0d,#0a, play_music,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
+		db " Top of last year published",#0d,#0a, "http://zxart.ee/zxnet/?a=m&o=y",#0d,#0a, play_music,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
+		db " --+ TurboSound Music +--",#0d,#0a, "http://zxart.ee/zxnet/?a=m&f=ts",#0d,#0a, play_music,download_page,#0d,#0a, " ",#0d,#0a, " ",#0d,#0a
 		
 		
 		db #00
@@ -1736,21 +1757,9 @@ loadpage_after_link_list	ld a,0				; страница для загрузки п
 		ld (load_sw+1),a
 		ret
 
-find_0d0a	ld hl,get_buffer
-find_0d0a_hl
-ss_cm4		ld a,#0d
-ss_cm3		cpi
-		jr nz,ss_cm3
-		ld a,#0a
-		cpi
-		jr nz,ss_cm4
-		ld a,#0d
-		cpi
-		jr nz,ss_cm4
-		ld a,#0a
-		cpi
-		jr nz,ss_cm4
-		ret
+; Процедура find_0d0a (поиск CR/LF/CR/LF в буфере) убрана 02.12.2026: ссылок
+; на неё не было — заголовок HTTP отбрасывает ESP; её 28 байтов главной
+; страницы понадобились щелчку по ссылке (link_click_action).
 
 /*
 		ld hl,get_buffer
@@ -2743,7 +2752,7 @@ selected_url_parse
 		call scan_0d
 		ld a,(hl)			; проверка на клик по списку сайтов в разделе
 		cp #0d
-		jr nc,1f
+		jr nc,link_click_action	; ссылка скачанного списка
 		ld (do_after_link_list+1),a	; тип действия для данного сайта
 		inc hl
 		ld a,(hl)			; пага загрузки для данного сайта
@@ -2772,6 +2781,14 @@ main_list_url	ld hl,0
 		ld (hl),#0d
 		ld a,start_paging_page
 		ld (current_list_page+1),a
+		jr 1f
+; Ссылка скачанного списка: действие — то, что задал список (do_after_link_list).
+; Неудачная загрузка (обрыв, «Too large») кончается нулевой длиной, и
+; modem_load_file ставит do_after_load = 0. Прежде следующий щелчок в том же
+; списке поэтому качал файл впустую: ни музыки, ни записи на карту.
+link_click_action
+		ld a,(do_after_link_list+1)
+		ld (do_after_load+1),a
 1		ld a,1
 		ld (load_sw+1),a
 lmb_ex		
@@ -2861,7 +2878,10 @@ current_paging_page
 		jr paging_page_ex
 
 
-music_loaded	ld a,1
+music_loaded	ld hl,win_music_copy	; модуль — в страницы плеера (страница окон)
+		call win_call
+		ret c			; больше 32 КиБ: файл на карте, играть нечего (A=0)
+		ld a,1
 		ld (music_play+1),a
 		xor a
 		ld (is_music_play+1),a
@@ -5039,6 +5059,62 @@ win_unzip_ask	call win_ask_unpacker
 		ld l,a
 		ld h,0
 		ret
+
+; Музыка принимается, как всё, в страницы загрузки (download_page…) и уже
+; записана на карту. Плеер играет модуль из music_page..+1, включённых в окна
+; #0000-#7FFF, — это 32 КиБ. Две страницы тела копируются туда целиком: так
+; смещение модуля в странице не меняется (music_loaded берёт music_adr из
+; thread.adress без бита 6). Модуль, который не помещается, не играется —
+; окно говорит, что файл записан. Зовётся через win_call: окна #0000 и #4000
+; свободны, в окне #C000 — эта страница; прежние страницы окон 0 и 1
+; возвращаются.
+; Выход: CF=0 — скопировано; CF=1 и A=0 — не помещается.
+win_music_copy
+		ld a,(read_threads+thread.full_len_high)
+		or a
+		jr nz,.big		; 64 КиБ и больше
+		ld hl,(read_threads+thread.adress)
+		res 6,h			; смещение модуля в странице (адрес в окне #4000)
+		ld de,(read_threads+thread.full_len)
+		add hl,de		; конец модуля от начала первой страницы
+		jr c,.big
+		ld de,#8001
+		or a
+		sbc hl,de
+		jr nc,.big		; конец дальше #8000
+		ld a,(restore_page0+1)
+		push af
+		ld a,(restore_page1+1)
+		push af
+		ld a,(read_threads+thread.page)
+		push af
+		call set_page1		; первая страница тела — в окно #4000
+		ld a,music_page
+		call set_page0		; первая страница плеера — в окно #0000
+		call .page
+		pop af
+		inc a
+		call set_page1		; вторые страницы
+		ld a,music_page+1
+		call set_page0
+		call .page
+		pop af
+		call set_page1
+		pop af
+		call set_page0
+		or a			; CF=0
+		ret
+.page		ld hl,#4000
+		ld de,#0000
+		ld bc,#4000
+		ldir
+		ret
+.big		ld hl,win_music_big_msg
+		call win_error_call
+		xor a
+		scf
+		ret
+win_music_big_msg	db "Saved to SD; too big to play (32K)",0,0
 
 ; Дата каталога загрузок, когда NTP не ответил (sync_clock_failed): дата из
 ; RTC, если она правдоподобна, иначе 2026-01-01. Строкой в консоль — откуда
