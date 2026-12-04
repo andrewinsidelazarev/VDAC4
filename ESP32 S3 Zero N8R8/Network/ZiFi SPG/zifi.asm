@@ -33,6 +33,10 @@ cursor_page		equ #10
 
 music_players_page	equ 3
 music_page		equ #1d	; 2 pages for music
+; Страницы музыки (03.12.2026): модуль играет отсюда, плеер сам подключает
+; нужную страницу. По 4 страницы (64 КиБ — больше формат PT3/PT2 не
+; адресует) на каждый из двух модулей TurboSound: #48..#4B и #4C..#4F.
+MUSIC_AREA		equ #48
 list_ram_page		equ #1f
 download_page		equ #20	; allocate #28 pages for 640rb TRD
 
@@ -723,8 +727,8 @@ zifi_log
 ; Регистры HL/DE/BC сохраняются, поэтому цикл вызова обходится без стека.
 ;
 ; Предел приёма — 640 КиБ (download_page..+#27) у любого действия: туда
-; ложится всё, что качается, и музыка тоже — в страницы плеера её потом
-; копирует win_music_copy, если модуль туда помещается (32 КиБ). Прежде предел
+; ложится всё, что качается, и музыка тоже — в свои страницы MUSIC_AREA её
+; потом копирует win_music_prepare (до 64 КиБ на модуль). Прежде предел
 ; стоял только у save_file, а музыка шла прямо в music_page..+1 без предела:
 ; тело длиннее 32 КиБ (01.12.2026 на плате) заходило в страницу списка #1F и
 ; дальше, а сохранение отказывало проверкой диапазона адаптера — «FAT32 code
@@ -2169,8 +2173,8 @@ frame		ld a,0
 		; процессором (LDIR/LDDR, около 10 мс — дольше 84 строк растра). Пока
 		; строку 84 взводил конец int_main, такой кадр оставался без текстовой
 		; полосы и сквозь консоль мелькала заставка. Вложенные int_text_cor и
-		; int_text_on окно #0000 не трогают, а int_text_off со страницами музыки
-		; приходит только на строке 287.
+		; int_text_on окно #0000 не трогают, а плеер со страницами музыки
+		; работает ниже, до EI.
 		ld hl,56+4*8-4
 		ld bc,VSINTL
 		out (c),l
@@ -2178,6 +2182,20 @@ frame		ld a,0
 		out (c),h
 		ld hl,int_text_cor
 		ld (#beff),hl
+
+		; Музыка — здесь, до EI (04.12.2026). Прежде плеер звался из
+		; int_text_off на строке 287 при запрещённых прерываниях, и до строки 0
+		; следующего кадра ему оставалось 33 строки растра — около 29 тыс.
+		; тактов на 14 МГц вместе с анализатором. Долгий кадр плеера (смена
+		; паттернов, TurboSound) не успевал: запрос int_main на строке 0
+		; терялся, весь кадр шёл в режиме нижней полосы со смещением 286 (на
+		; плате — мусор во весь экран, шапка внизу), а музыка пропускала кадр и
+		; тормозила. Отсюда до строки 84 (int_text_cor) около 75 тыс. тактов.
+		; Цепочка уже взведена; прерывания включаются после плеера, чтобы
+		; вложенные обработчики не застали окна, подключённые плееру.
+music_sw	ld a,0
+		or a
+		call nz,pt_play
 		ei
 
 save_mode	ld a,1
@@ -2300,10 +2318,8 @@ int_text_off	push af,hl,de,bc
 		exa
 		push af
 		exa
-music_sw	ld a,0
-		or a
-		call nz,pt_play
-
+		; Плеер музыки — в int_main (строка 0): здесь до строки 0 следующего
+		; кадра только 33 строки растра. Анализатор читает громкость с AY.
 		ld a,(save_mode+1)
 		or a
 		jr z,int_ex3	
@@ -2878,17 +2894,12 @@ current_paging_page
 		jr paging_page_ex
 
 
-music_loaded	ld hl,win_music_copy	; модуль — в страницы плеера (страница окон)
+music_loaded	ld hl,win_music_prepare	; модуль — в страницы музыки (страница окон)
 		call win_call
-		ret c			; больше 32 КиБ: файл на карте, играть нечего (A=0)
 		ld a,1
 		ld (music_play+1),a
 		xor a
 		ld (is_music_play+1),a
-		ld hl,(ix+thread.adress)
-;		res 7,h
-		res 6,h
-		ld (music_adr+1),hl
 music_play	ld a,0		; music is loaded?
 		or a
 		jp z,lmb_ex
@@ -2905,8 +2916,15 @@ music_stop	ld a,(music_play+1)
 		ld (do_init_music+1),a
 		jp lmb_ex
 
-music_init	call set_music_pages
-music_adr	ld hl,0
+; INIT плеера сам переключает окна #0000 и #4000 (копирует заголовок модуля
+; из его страниц), а pt_play из прерывания по выходе возвращает окна по
+; restore_page0/1 — копия INIT дочитала бы не ту страницу. Поэтому на время
+; INIT плеер из прерывания не зовётся: music_sw = 0. Дальше music_init сам
+; ставит music_sw = 1 (старт), а остановка (do_init_music) — снова 0.
+music_init	xor a
+		ld (music_sw+1),a
+		call set_music_pages
+music_pg	ld de,0		; D, E — страницы модулей для плеера (win_music_prepare)
 		call music_player_init
 ;		call music_player_mute
 		call restore_music_pages
@@ -4628,7 +4646,7 @@ music_player		equ #c000
 music_player_init	equ @music_player+3
 music_player_play	equ @music_player+5
 music_player_mute	equ @music_player+8
-music_setup_vars	equ music_player+#55
+music_setup_vars	equ music_player+#64	; SETUP плеера (_pt: PTS.SETUP)
 
 ; Плеер модулей в сборке не участвует: он лежит готовым двоичным блоком
 ; _spg/ptplay.bin и подключается к странице 3 через spgbld.ini. Исходники
@@ -5061,60 +5079,226 @@ win_unzip_ask	call win_ask_unpacker
 		ret
 
 ; Музыка принимается, как всё, в страницы загрузки (download_page…) и уже
-; записана на карту. Плеер играет модуль из music_page..+1, включённых в окна
-; #0000-#7FFF, — это 32 КиБ. Две страницы тела копируются туда целиком: так
-; смещение модуля в странице не меняется (music_loaded берёт music_adr из
-; thread.adress без бита 6). Модуль, который не помещается, не играется —
-; окно говорит, что файл записан. Зовётся через win_call: окна #0000 и #4000
-; свободны, в окне #C000 — эта страница; прежние страницы окон 0 и 1
-; возвращаются.
-; Выход: CF=0 — скопировано; CF=1 и A=0 — не помещается.
-win_music_copy
-		ld a,(read_threads+thread.full_len_high)
-		or a
-		jr nz,.big		; 64 КиБ и больше
-		ld hl,(read_threads+thread.adress)
-		res 6,h			; смещение модуля в странице (адрес в окне #4000)
-		ld de,(read_threads+thread.full_len)
-		add hl,de		; конец модуля от начала первой страницы
-		jr c,.big
-		ld de,#8001
-		or a
-		sbc hl,de
-		jr nc,.big		; конец дальше #8000
+; записана на карту. Играет она из своих страниц MUSIC_AREA..+7: страницы
+; загрузки перезапишет следующее скачивание (картинка, список), а музыка
+; должна играть дальше. Плеер читает модуль прямо из этих страниц и сам
+; подключает нужную (_pt, PTSPlay.asm), поэтому предела окна больше нет —
+; только предел формата: PT3 и PT2 адресуют данные 16-битными смещениями,
+; модуль — до 64 КиБ (копируются его первые 65 535 байтов).
+; TurboSound — два модуля и в конце 16 байтов подвала: «PT3!», длина
+; первого, «PT3!», длина второго, «02TS». Тогда модуль 1 — с MUSIC_AREA,
+; модуль 2 — с MUSIC_AREA+4, каждый с начала страницы; иначе всё тело —
+; с MUSIC_AREA. Номера страниц — в music_pg (D — модуль 1, E — модуль 2
+; или 0). Зовётся через win_call: окна #0000 и #4000 свободны, в окне
+; #C000 — эта страница; прежние страницы окон 0 и 1 возвращаются.
+win_music_prepare
 		ld a,(restore_page0+1)
 		push af
 		ld a,(restore_page1+1)
 		push af
-		ld a,(read_threads+thread.page)
-		push af
-		call set_page1		; первая страница тела — в окно #4000
-		ld a,music_page
-		call set_page0		; первая страница плеера — в окно #0000
-		call .page
-		pop af
-		inc a
-		call set_page1		; вторые страницы
-		ld a,music_page+1
+		ld hl,(read_threads+thread.adress)
+		res 6,h			; смещение тела в его первой странице
+		ld (.base),hl
+		ld hl,(read_threads+thread.full_len)
+		ld (.len),hl
+		ld a,(read_threads+thread.full_len_high)
+		ld (.len+2),a
+		; По умолчанию — один модуль с начала тела, не длиннее #FFFF
+		ld hl,0
+		ld (.src1),hl
+		xor a
+		ld (.src1+2),a
+		ld (.ts),a
+		ld a,(.len+2)
+		or a
+		ld hl,#ffff
+		jr nz,.n1
+		ld hl,(.len)
+.n1		ld (.cnt1),hl
+		; Подвал TurboSound — последние 16 байтов тела
+		ld hl,(.len)
+		ld a,(.len+2)
+		ld de,16
+		or a
+		sbc hl,de
+		sbc a,0
+		jr c,.copy		; тело короче подвала
+		call .locate		; B — страница, HL — адрес в окне #0000
+		push hl
+		ld a,b
 		call set_page0
-		call .page
+		inc a
+		call set_page1		; подвал может перейти на следующую страницу
+		pop hl
+		ld de,.foot
+		ld bc,16
+		ldir
+		ld hl,.foot+12
+		ld de,.sign
+		ld b,4
+.cmp		ld a,(de)
+		cp (hl)
+		jr nz,.copy		; не TurboSound
+		inc hl
+		inc de
+		djnz .cmp
+		; Модуль 2 — перед подвалом, модуль 1 — перед модулем 2
+		ld hl,(.len)
+		ld a,(.len+2)
+		ld de,16
+		or a
+		sbc hl,de
+		sbc a,0
+		ld de,(.foot+10)	; длина модуля 2
+		or a
+		sbc hl,de
+		sbc a,0
+		jr c,.copy		; длины не сходятся — играем тело как есть
+		ld (.src2),hl
+		ld (.src2+2),a
+		ld (.cnt2),de
+		ld de,(.foot+4)		; длина модуля 1
+		or a
+		sbc hl,de
+		sbc a,0
+		jr c,.copy
+		ld (.src1),hl
+		ld (.src1+2),a
+		ld (.cnt1),de
+		ld a,1
+		ld (.ts),a
+.copy		ld hl,(.src1)
+		ld a,(.src1+2)
+		ld bc,(.cnt1)
+		ld e,MUSIC_AREA
+		call .span
+		ld a,(.ts)
+		or a
+		ld l,a			; 0 — второго модуля нет
+		jr z,.pages
+		ld hl,(.src2)
+		ld a,(.src2+2)
+		ld bc,(.cnt2)
+		ld e,MUSIC_AREA+4
+		call .span
+		ld l,MUSIC_AREA+4
+.pages		ld h,MUSIC_AREA
+		ld (music_pg+1),hl	; E — модуль 2, D — модуль 1
 		pop af
 		call set_page1
 		pop af
+		jp set_page0
+
+; A:HL — смещение в теле (24 бита). Выход: B — страница, HL — смещение в
+; ней (адрес в окне #0000). Портит A, DE.
+.locate		ld de,(.base)
+		add hl,de
+		adc a,0			; смещение от начала первой страницы тела
+		add a,a
+		add a,a			; по 4 страницы на каждые 64 КиБ
+		ld b,a
+		ld a,h
+		rlca
+		rlca
+		and 3
+		add a,b
+		ld b,a
+		ld a,(read_threads+thread.page)
+		add a,b
+		ld b,a
+		ld a,h
+		and #3f
+		ld h,a
+		ret
+
+; Скопировать BC байтов тела со смещения A:HL в страницы с E (с начала
+; страницы). Источник — окно #0000, приёмник — окно #4000; кусок не
+; переходит границу ни той, ни другой страницы.
+.span		ld (.cnt),bc
+		ld d,e
+		push de
+		call .locate
+		pop de
+		ld a,b
+		ld (.sp),a
+		ld (.so),hl
+		ld a,d
+		ld (.dp),a
+		ld hl,0
+		ld (.do),hl
+.loop		ld hl,(.cnt)
+		ld a,h
+		or l
+		ret z
+		ld a,(.sp)
 		call set_page0
-		or a			; CF=0
-		ret
-.page		ld hl,#4000
-		ld de,#0000
-		ld bc,#4000
+		ld a,(.dp)
+		call set_page1
+		ld de,(.so)		; кусок = min(осталось, #4000-so, #4000-do)
+		ld hl,#4000
+		or a
+		sbc hl,de
+		ld b,h
+		ld c,l
+		ld de,(.do)
+		ld hl,#4000
+		or a
+		sbc hl,de
+		call .min
+		ld hl,(.cnt)
+		call .min
+		push bc
+		ld hl,(.so)
+		ld de,(.do)
+		set 6,d			; приёмник — в окне #4000
 		ldir
+		pop bc
+		ld hl,(.cnt)
+		or a
+		sbc hl,bc
+		ld (.cnt),hl
+		ld hl,(.so)
+		add hl,bc
+		bit 6,h
+		jr z,.so_ok
+		ld hl,.sp
+		inc (hl)		; страница источника кончилась — следующая
+		ld hl,0
+.so_ok		ld (.so),hl
+		ld hl,(.do)
+		add hl,bc
+		bit 6,h
+		jr z,.do_ok
+		ld hl,.dp
+		inc (hl)
+		ld hl,0
+.do_ok		ld (.do),hl
+		jr .loop
+
+; BC = меньшее из BC и HL
+.min		push hl
+		or a
+		sbc hl,bc
+		pop hl
+		ret nc
+		ld b,h
+		ld c,l
 		ret
-.big		ld hl,win_music_big_msg
-		call win_error_call
-		xor a
-		scf
-		ret
-win_music_big_msg	db "Saved to SD; too big to play (32K)",0,0
+
+.sign		db "02TS"
+.base		dw 0
+.len		ds 3
+.src1		ds 3
+.cnt1		dw 0
+.src2		ds 3
+.cnt2		dw 0
+.ts		db 0
+.foot		ds 16
+.cnt		dw 0
+.sp		db 0
+.so		dw 0
+.dp		db 0
+.do		dw 0
 
 ; Дата каталога загрузок, когда NTP не ответил (sync_clock_failed): дата из
 ; RTC, если она правдоподобна, иначе 2026-01-01. Строкой в консоль — откуда

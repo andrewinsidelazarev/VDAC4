@@ -38,6 +38,11 @@ if errorlevel 1 exit /b 1
 copy /y "%FAT32_DIR%\build\fat32-work.bin" "%SPG_DIR%\build\fat32-work.bin" >nul
 if errorlevel 1 exit /b 1
 
+rem Плеер музыки (PT2, PT3, TurboSound С. В. Булбы; модуль — в страницах ОЗУ):
+rem _pt\ptplay.asm собирает _spg\ptplay.bin для блока страницы 3.
+"%SJASM%" --nologo --sym="build\ptplay.sym" _pt\ptplay.asm
+if errorlevel 1 exit /b 1
+
 rem Канал до ESP — SPI платы VDAC4: ключ ZIFI_SPI задан в zifi.asm.
 "%SJASM%" --nologo --inc="%SHARED_Z80%" --inc="%FAT32_DIR%\include" --sym="build\zifi.sym" zifi.asm
 if errorlevel 1 exit /b 1
