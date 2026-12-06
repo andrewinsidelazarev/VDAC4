@@ -13,8 +13,10 @@ import unittest
 from test_weather_parse import ROOT, build_exe
 
 BUILD = ROOT / '.test-build' / 'elf_image_host'
-# Собранные модули — в части Sound (Sound/modules/out).
-MODULES = sorted((ROOT.parent / 'Sound' / 'modules' / 'out').glob('*.ELF'))
+# Собранные модули — в части Sound (Sound/modules/out) и у плагинов WC (WC/<плагин>/esp*/*.ELF,
+# с 06.12.2026: UNZIP4.ELF, UNRAR4.ELF).
+MODULES = (sorted((ROOT.parent / 'Sound' / 'modules' / 'out').glob('*.ELF'))
+           + sorted((ROOT.parent / 'WC').glob('*/esp*/*.ELF')))
 
 
 class ElfImageHostTest(unittest.TestCase):

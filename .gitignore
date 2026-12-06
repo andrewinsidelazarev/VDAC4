@@ -68,6 +68,13 @@ MEMORY.md
 !/ESP32 S3 Zero N8R8/Network/ESP App SPG/build/*.SPG
 !/ESP32 S3 Zero N8R8/Network/ESP App SPG/build/*.ELF
 
+# Плагины WC (папка WC/<плагин>): выход сборки, деревья ESP-IDF и стенды тестов. Хранится готовое:
+# build/vdac4/*.WMF и модули ESP esp*/*.ELF — их берёт онлайн-обновление.
+/ESP32 S3 Zero N8R8/WC/*/build/*
+!/ESP32 S3 Zero N8R8/WC/*/build/vdac4/
+/ESP32 S3 Zero N8R8/WC/*/esp*/sdkconfig.old
+/ESP32 S3 Zero N8R8/WC/*/esp*/managed_components/
+
 # Чужие материалы — музыка, банки звуков, ПЗУ, картинки для проверок — в
 # репозиторий не выкладываются: проверки берут их снаружи (E:\zx\Music и т. п.).
 # Публикуются только плейлисты радио (*.M3U): это не авторский материал.

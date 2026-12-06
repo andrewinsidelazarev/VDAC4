@@ -46,10 +46,15 @@ struct FileRule {
   const char* dir;                             // каталог на карте от корня, без '/'
 };
 // DESIGN.md, раздел 2. Дискета Amiga (Cores/SD/AMIGA) — данные пользователя: правил на неё нет.
+// Папка плагинов WC (06.12.2026, первым — UNZIP4): у каждого плагина своя папка WC/<плагин>, готовый
+// WMF — в её build/vdac4 (→ /WC), модули ESP — рядом с их исходниками: esp/, esp_rar/ (→ /WC/ESP).
+// Внутри массива комментариев нет: test_vdac4_update_host читает его по строкам.
 constexpr FileRule kFileRules[] = {
     {"Tang Nano 20k/Cores/SD/CORES/*", VupKind::kTangFile, "CORES"},
     {"ESP32 S3 Zero N8R8/Network/*/build/vdac4/*.WMF", VupKind::kEvoFile, "WC"},
     {"ESP32 S3 Zero N8R8/Network/VDAC4 VFS/build/*.WMF", VupKind::kEvoFile, "WC"},
+    {"ESP32 S3 Zero N8R8/WC/*/build/vdac4/*.WMF", VupKind::kEvoFile, "WC"},
+    {"ESP32 S3 Zero N8R8/WC/*/esp*/*.ELF", VupKind::kEvoFile, "WC/ESP"},
     {"ESP32 S3 Zero N8R8/Sound/MP3 Player/build/VDAC4MP3.WMF", VupKind::kEvoFile, "WC"},
     {"Tang Nano 20k/FTVIEW4/build/FTVIEW4.WMF", VupKind::kEvoFile, "WC"},
     {"ESP32 S3 Zero N8R8/Sound/modules/out/*.ELF", VupKind::kEvoFile, "WC/ESP"},
@@ -121,6 +126,7 @@ constexpr const char* kTreeDirs[] = {
     "Tang Nano 20k/Firmware/firmware",
     "Tang Nano 20k/Cores/SD/CORES",
     "ESP32 S3 Zero N8R8/Network",
+    "ESP32 S3 Zero N8R8/WC",
     "ESP32 S3 Zero N8R8/Sound/MP3 Player/build",
     "ESP32 S3 Zero N8R8/Sound/modules/out",
     "Tang Nano 20k/FTVIEW4/build",

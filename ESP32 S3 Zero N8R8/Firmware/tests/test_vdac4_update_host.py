@@ -43,6 +43,7 @@ SLOTS = {0: 'Tang Nano 20k/Firmware/firmware/ts_fb_hdmi_top.bin',
 CORES = 'Tang Nano 20k/Cores/SD/CORES/'
 NET = 'ESP32 S3 Zero N8R8/Network/'
 MODULES = 'ESP32 S3 Zero N8R8/Sound/modules/out/'
+WC = 'ESP32 S3 Zero N8R8/WC/'
 
 
 def git_sha(data: bytes) -> str:
@@ -331,10 +332,10 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         phase, can, total, percent, text = run.last_state()
         self.assertEqual((phase, total, percent), (4, 14, 100))
         self.assertEqual(text, '10 to update - mark and press Enter')
-        # запросы API: ссылка на ветку и девять деревьев папок правил (0.1.161; прежде — одно дерево
-        # всего репозитория); файлы описей — с того же коммита
+        # запросы API: ссылка на ветку и десять деревьев папок правил (0.1.161 — девять, 0.1.189 — и
+        # папка плагинов WC; прежде — одно дерево всего репозитория); файлы описей — с того же коммита
         api = [line for line in run.lines if line.startswith('HTTP api.github.com')]
-        self.assertEqual(len(api), 10)
+        self.assertEqual(len(api), 11)
         self.assertTrue(all(f'/git/trees/{COMMIT}:' in line for line in api[1:]), api)
         self.assertIn(f'/andrewinsidelazarev/VDAC4/{COMMIT}/ESP32%20S3%20Zero%20N8R8/Firmware/'
                       'firmware/vdac4/firmware.sha256', run.output)
@@ -519,11 +520,39 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         trees = [line for line in run.lines if line.startswith('HTTP api.github.com') and '/git/trees/' in line]
         self.assertTrue(trees)
         self.assertTrue(all(':' in line.split('/git/trees/', 1)[1] for line in trees), trees)
-        self.assertLessEqual(len(trees), 9, trees)
+        self.assertLessEqual(len(trees), 10, trees)
         self.assertFalse([line for line in trees if 'AMIGA' in line or '%3A' in line], trees)
         self.assertNotEqual(run.last_state()[0], 255, run.last_state())
         self.assertEqual(run.row('WC/COREMENU.WMF')['status'], DIFFERENT)      # плагин из папки Network
         self.assertEqual(run.row('Tang SD: CORES/NES.BIN')['status'], SAME)
+
+    def test_wc_plugin_folder(self) -> None:
+        """0.1.189: папка плагинов WC. Готовый плагин WC/<плагин>/build/vdac4/*.WMF ставится в /WC, модуль
+        ESP WC/<плагин>/esp*/*.ELF — в /WC/ESP; прочее в папке плагина (исходники, промежуточная сборка,
+        файлы глубже) — мимо."""
+        self.scenario()
+        s = self.stand
+        s.remote(WC + 'UNZIP4/build/vdac4/UNZIP4.WMF', payload(50, 19456))            # новый
+        s.evo_file('WC/ESP/UNZIP4.ELF', s.remote(WC + 'UNZIP4/esp/UNZIP4.ELF', payload(51, 10000)))
+        s.remote(WC + 'UNZIP4/esp_rar/UNRAR4.ELF', payload(52, 51828))
+        s.evo_file('WC/ESP/UNRAR4.ELF', payload(53, 51828))                              # та же длина, другой SHA
+        s.remote(WC + 'UNZIP4/build/UNZIP4.WMF', payload(54, 100))                       # не build/vdac4 — мимо
+        s.remote(WC + 'UNZIP4/esp_rar/third_party/X.ELF', payload(55, 100))              # глубже — мимо
+        s.remote(WC + 'UNZIP4/src/unzip4.asm', b'; source')                              # исходник — мимо
+        s.publish()
+        run = s.run('check')
+        self.assertEqual(run.code, 0, run.output)
+        self.assert_no_long_events(run)
+        self.assertEqual(run.row('WC/UNZIP4.WMF')['status'], NEW)
+        self.assertEqual(run.row('WC/ESP/UNZIP4.ELF')['status'], SAME)
+        self.assertEqual(run.row('WC/ESP/UNRAR4.ELF')['status'], DIFFERENT)
+        self.assertEqual([name for name in run.order if 'UNZIP4.WMF' in name], ['WC/UNZIP4.WMF'])
+        self.assertFalse([name for name in run.order if 'X.ELF' in name or 'unzip4' in name], run.order)
+        run = s.run('auto')
+        self.assertEqual(run.code, 0, run.output)
+        self.assert_evo_same('WC/UNZIP4.WMF', WC + 'UNZIP4/build/vdac4/UNZIP4.WMF')
+        self.assert_evo_same('WC/ESP/UNRAR4.ELF', WC + 'UNZIP4/esp_rar/UNRAR4.ELF')
+        self.assert_evo_same('WC/ESP/UNZIP4.ELF', WC + 'UNZIP4/esp/UNZIP4.ELF')
 
     def test_api_drop_is_retried(self) -> None:
         """Обрыв связи посреди ответа API — повтор (до 3 раз), проверка доходит до конца."""

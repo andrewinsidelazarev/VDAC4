@@ -14,7 +14,7 @@
 
 1. `GET api.github.com/repos/andrewinsidelazarev/VDAC4/git/ref/heads/main` → коммит.
 2. `GET api.github.com/repos/andrewinsidelazarev/VDAC4/git/trees/{commit}:{папка}?recursive=1` — по
-   одному запросу на папку правил раздела 2 (`kTreeDirs` в `vdac4_updater.cpp`, девять папок, вместе
+   одному запросу на папку правил раздела 2 (`kTreeDirs` в `vdac4_updater.cpp`, десять папок, вместе
    ~95 КБ JSON; почти всё — `ESP32 S3 Zero N8R8/Network`, 89 КБ). Пути ответа — от папки; ESP
    дописывает её спереди. Папки нет (`404`) — нет и её файлов. До 0.1.161 бралось дерево всего
    репозитория (`trees/{commit}?recursive=1`): 22.11.2026 это было уже 981 КБ (3626 записей) и росло с
@@ -39,8 +39,8 @@
 | 2 BL616 | `Tang Nano 20k/BL616/firmware/vdac4_copro_bl616.bin` | flash BL616 с 0x40000 (`bl616::push`) | номер прошивки из `CP_INFO` (регистр LINK 0x30, биты 23:16) против последнего `#define FW_VERSION` в `Tang Nano 20k/BL616/app/main.c` | номера |
 | 3 Слот ПЛИС | `Tang Nano 20k/Firmware/firmware/ts_fb_hdmi_top.bin` → слот 0; `ts_fb_slot1.bin` → слот 1; `ts_fb_video.bin` → слот 3 | flash Tang `slot × 0x100000` | git-SHA-1 первых `size` байтов слота (`tang_flash::read`) против SHA из дерева | доступная — колонка версии таблицы слотов `Tang Nano 20k/Firmware/README.md` (как `Flasher/src/Manifest.cs`); текущая — у слота 0 из `VERSION` (LINK 0x04, работает TS-Config), у прочих — доступная, если совпало, иначе `?` |
 | 4 Карта Tang | каждый файл прямо в `Tang Nano 20k/Cores/SD/CORES/` | `/CORES/<имя>` на microSD Tang | git-SHA-1 файла на карте | размер, КБ |
-| 5 Карта Evo | `ESP32 S3 Zero N8R8/Network/*/build/vdac4/*.WMF`, `ESP32 S3 Zero N8R8/Network/VDAC4 VFS/build/*.WMF`, `ESP32 S3 Zero N8R8/Sound/MP3 Player/build/VDAC4MP3.WMF`, `Tang Nano 20k/FTVIEW4/build/FTVIEW4.WMF` | `/WC/<имя>` | git-SHA-1 файла на карте (VFS через Z80, как WC Update) | размер, КБ |
-| 5 Карта Evo | `ESP32 S3 Zero N8R8/Sound/modules/out/*.ELF`, `ESP32 S3 Zero N8R8/Sound/modules/out/SIDLEN.BIN`, `Tang Nano 20k/Cores/VIDEO/esp/dist/VIDEO.ELF` | `/WC/ESP/<имя>` | то же | размер, КБ |
+| 5 Карта Evo | `ESP32 S3 Zero N8R8/Network/*/build/vdac4/*.WMF`, `ESP32 S3 Zero N8R8/Network/VDAC4 VFS/build/*.WMF`, `ESP32 S3 Zero N8R8/Sound/MP3 Player/build/VDAC4MP3.WMF`, `Tang Nano 20k/FTVIEW4/build/FTVIEW4.WMF`, `ESP32 S3 Zero N8R8/WC/*/build/vdac4/*.WMF` (0.1.189) | `/WC/<имя>` | git-SHA-1 файла на карте (VFS через Z80, как WC Update) | размер, КБ |
+| 5 Карта Evo | `ESP32 S3 Zero N8R8/Sound/modules/out/*.ELF`, `ESP32 S3 Zero N8R8/Sound/modules/out/SIDLEN.BIN`, `Tang Nano 20k/Cores/VIDEO/esp/dist/VIDEO.ELF`, `ESP32 S3 Zero N8R8/WC/*/esp*/*.ELF` (0.1.189) | `/WC/ESP/<имя>` | то же | размер, КБ |
 
 Не трогаются: `Tang Nano 20k/Cores/SD/AMIGA/*` (дискета пользователя), всё прочее на картах, шрифты
 FT812 (слот 2), раздел настроек Tang (0x7F0000), ROM Kickstart. Пути карты Evo — от корня тома, где
