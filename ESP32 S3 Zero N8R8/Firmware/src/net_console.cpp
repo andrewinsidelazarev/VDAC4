@@ -9,6 +9,7 @@
 #include <esp_timer.h>
 #include <errno.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <dirent.h>
@@ -38,6 +39,9 @@ constexpr size_t kLineBytes = 256;
 constexpr uint32_t kTaskStack = 6144;   // 4096 переполнялся (0.1.85: tang sd/core, FatFs, LittleFS)
 constexpr UBaseType_t kTaskPriority = 2;      // ниже звука и обмена с Z80
 constexpr BaseType_t kTaskCore = 0;
+// Внутренняя память, из которой Wi-Fi берёт место под отправляемые кадры (см. netConsoleBegin): с признаком
+// DMA. Память RTC (8 КБ по адресу 0x600FE000) тоже внутренняя, но этого признака у неё нет.
+constexpr uint32_t kWifiFrameCaps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 // Сколько ждать, пока клиент не примет ни байта, прежде чем считать его потерянным. Таймаут сокета
 // (2 с) — только шаг ожидания: потерянный пакет lwIP повторяет не раньше чем через 1,5–3 с, и
 // раньше одна такая потеря закрывала соединение с непрочитанными данными клиента — у него RST.
@@ -557,11 +561,16 @@ bool runTang(int client, const char* arguments) {
 
 bool runCommand(int client, const char* command) {
   if (strcmp(command, "mem") == 0) {
+    // «DMA» (0.1.190) — та часть внутренней памяти, из которой Wi-Fi берёт место под отправляемые кадры;
+    // «internal» считает ещё и память RTC, которая кадрам не годится.
     return sendText(client,
-                    "internal %u free, %u min, %u largest; PSRAM %u free, %u min, %u largest\n",
+                    "internal %u free, %u min, %u largest; DMA %u free, %u largest; "
+                    "PSRAM %u free, %u min, %u largest\n",
                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                     static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                    static_cast<unsigned>(heap_caps_get_free_size(kWifiFrameCaps)),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(kWifiFrameCaps)),
                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                     static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM)),
                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
@@ -781,10 +790,16 @@ void netDiagnosticPoll(uint32_t now) {
   }
   lastLog = now;
   const int16_t tenths = crashRecordTemperatureTenths();
-  diagnosticLogEvent("NET diag chip %d.%d C, RSSI %d, sleep %u, wifi %d, drops %u (last %u), clients %d", tenths / 10,
+  // «DMA RAM» (0.1.190): сколько свободно памяти под отправляемые кадры Wi-Fi и самый большой её кусок.
+  // Число ram в начале каждой строки журнала этого не показывает: в нём ещё и память RTC.
+  diagnosticLogEvent("NET diag chip %d.%d C, RSSI %d, sleep %u, wifi %d, drops %u (last %u), clients %d, "
+                     "DMA RAM %u free %u largest",
+                     tenths / 10,
                      tenths % 10, static_cast<int>(WiFi.RSSI()), WiFi.getSleep() ? 1U : 0U,
                      static_cast<int>(WiFi.status()), static_cast<unsigned>(g_wifiDrops.load()),
-                     static_cast<unsigned>(g_wifiLastReason.load()), g_serviceClients.load());
+                     static_cast<unsigned>(g_wifiLastReason.load()), g_serviceClients.load(),
+                     static_cast<unsigned>(heap_caps_get_free_size(kWifiFrameCaps)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(kWifiFrameCaps)));
   diagnosticLogEvent("NET cpu %s", text);
 }
 
@@ -800,8 +815,41 @@ void netConsoleBegin(const char* firmware) {
     return;
   }
   previousVprintf = esp_log_set_vprintf(consoleVprintf);
-  xTaskCreatePinnedToCore(consoleTask, "zifi-console", kTaskStack, nullptr, kTaskPriority,
-                          nullptr, kTaskCore);
+  // Стек задачи консоли — в памяти RTC (0.1.190, 06.12.2026).
+  //
+  // Что такое память RTC. У ESP32-S3 кроме обычной внутренней памяти есть ещё 8 КБ по адресу 0x600FE000.
+  // Она тоже внутренняя: работает при выключенном кэше flash, стеку задачи годится. Но признака DMA у неё
+  // нет, и куча раздаёт её последней — когда обычная внутренняя память кончилась.
+  //
+  // Кому нужна именно обычная. Wi-Fi берёт место под КАЖДЫЙ отправляемый кадр в момент отправки, и только
+  // из внутренней памяти с признаком DMA: размер кадра + 100 байтов. Так включает его слой Arduino
+  // (WiFiGeneric.cpp: tx_buf_type = 1, «динамические буферы передачи» — поверх настроек sdkconfig), а
+  // библиотека Wi-Fi просит память вызовом heap_caps_malloc(8BIT | DMA | INTERNAL) (libpp.a,
+  // esf_buf_alloc_dynamic, типы буферов 1–4). Не нашлось куска — кадр в эфир не уходит, без единой
+  // строки в журнале; принятые кадры при этом ложатся в PSRAM и приходят исправно.
+  //
+  // Что было на плате. После включения Evo, с флешкой в ESP (хост USB держит ~10 КБ внутренней), PLAYER
+  // 1.51 при радио оставлял «8 КБ свободной внутренней». Из них 7,7 КБ — нетронутая память RTC, обычной
+  // — около 0,5 КБ кусками. Короткие кадры (SYN и ACK, им нужно по ~160 байтов) уходили, соединение со
+  // станцией открывалось; запрос GET (~300 байтов) не уходил — «no answer» каждые 11 с, минутами. С
+  // PLAYER 1.50 обычной памяти было ещё меньше, и не уходил даже SYN («no connection»).
+  //
+  // Правка. Задача консоли — служебная, скорость её стека не важна. Её стек (6 КБ) занимает память RTC,
+  // пока та свободна (при запуске — всегда), и 6 КБ обычной внутренней памяти остаются сети. Памяти RTC
+  // не нашлось — стек берётся как прежде. Куда он лёг — строкой в журнале: по ней видно, что правка
+  // на плате сработала.
+  const bool stackInRtc =
+      xTaskCreatePinnedToCoreWithCaps(consoleTask, "zifi-console", kTaskStack, nullptr, kTaskPriority,
+                                      nullptr, kTaskCore, MALLOC_CAP_RTCRAM) == pdPASS;
+  if (!stackInRtc) {
+    xTaskCreatePinnedToCore(consoleTask, "zifi-console", kTaskStack, nullptr, kTaskPriority,
+                            nullptr, kTaskCore);
+  }
+  diagnosticLogEvent("NET console stack in %s; RTC RAM %u free, DMA RAM %u free %u largest",
+                     stackInRtc ? "RTC RAM" : "ordinary RAM (no room in RTC RAM)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_RTCRAM)),
+                     static_cast<unsigned>(heap_caps_get_free_size(kWifiFrameCaps)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(kWifiFrameCaps)));
 }
 
 }  // namespace zifi

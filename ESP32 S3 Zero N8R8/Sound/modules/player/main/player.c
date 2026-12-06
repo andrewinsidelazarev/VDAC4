@@ -1117,7 +1117,13 @@ static int radio_read_exact(void* stream, uint8_t* out, uint32_t count, uint32_t
 
 static void radio_task(void* arg) {
   (void)arg;
-  uint8_t* chunk = (uint8_t*)core->alloc(RADIO_CHUNK, ZM_MEM_INTERNAL);
+  /* Порция из сети — в PSRAM (1.51): net_read копирует в неё байты из сокета, а внутренняя память
+   * при радио нужна Wi-Fi под отправляемые кадры (см. radio_begin). Нет PSRAM — как прежде, во
+   * внутренней. */
+  uint8_t* chunk = (uint8_t*)core->alloc(RADIO_CHUNK, ZM_MEM_PSRAM);
+  if (chunk == NULL) {
+    chunk = (uint8_t*)core->alloc(RADIO_CHUNK, ZM_MEM_INTERNAL);
+  }
   char* meta = (char*)core->alloc(16 * 255 + 1, ZM_MEM_PSRAM);
   if (chunk == NULL || meta == NULL) {
     core->log("player: radio: no memory");
@@ -1375,11 +1381,27 @@ static int radio_begin(void) {
     return 0;
   }
   if (!P->radio_task_started) {
-    /* Задача радио спит, пока radio = 0. */
+    /* Задача радио спит, пока radio = 0.
+     * Стек — в PSRAM (1.51, 06.12.2026). Сразу после включения, с флешкой в ESP, внутренней памяти
+     * после запуска плеера оставалось 2–3 КБ (журнал ESP 0.1.189: ram 3023, ram_min 1839), и каждое
+     * соединение со станцией кончалось «no connection» / «no answer» / «closed before the header».
+     * Причина: Wi-Fi берёт место под каждый отправляемый кадр из внутренней памяти в момент отправки
+     * (размер кадра + 100 байтов); куска нет — кадр в эфир не уходит. 6 КБ стека задачи радио эту
+     * память занимали. Одного переноса стека не хватило: он освободил память RTC, которая кадрам
+     * Wi-Fi не годится, и запрос GET по-прежнему не уходил («no answer»). Вторая половина правки —
+     * в прошивке 0.1.190 (net_console.cpp, netConsoleBegin): нужны обе.
+     * Задача радио flash ESP не трогает (сеть, кольцо в PSRAM, замок, журнал — очередью), поэтому
+     * стек в PSRAM ей годится. Только с прошивкой 0.1.153+ (ABI minor 18): кончившуюся задачу со
+     * стеком в PSRAM ядро 1 снимает само (до 0.1.152 — задачей очистки во внутренней памяти; её
+     * нехватка — вероятная причина сбоя PLAYER 1.34). На старой прошивке — как прежде. */
+    uint32_t stack = RADIO_TASK_STACK;
+    if (core->abi_minor >= 18) {
+      stack |= ZM_TASK_STACK_PSRAM | ZM_TASK_STACK_PSRAM_FIRST;
+    }
     P->radio_lock = core->mutex_create();
     P->radio_wake = core->signal_create();
     if (P->radio_lock == NULL || P->radio_wake == NULL ||
-        core->task_start(radio_task, NULL, RADIO_TASK_STACK, RADIO_PRIORITY, 1) != ZM_OK) {
+        core->task_start(radio_task, NULL, stack, RADIO_PRIORITY, 1) != ZM_OK) {
       core->log("player: radio: no task");
       return 0;
     }
@@ -3346,7 +3368,7 @@ int main(int argc, char* argv[]) {
   app.abi_major = ZM_APP_ABI_MAJOR;
   app.abi_minor = ZM_APP_ABI_MINOR;
   app.name = "player";
-  app.version = "1.50";
+  app.version = "1.51";
   app.command_first = AUDIO_VIEW;
   app.command_last = AUDIO_TAGS;
   app.start = start;
