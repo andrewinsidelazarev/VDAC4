@@ -623,6 +623,35 @@ class Files(unittest.TestCase):
                 m=Machine(out.getvalue());m.call('_show_jpg_png',b'\1')
                 self.assertEqual(m.get('_view_failed'),2)   # FT812: 1,5 МБ > 1 МиБ
 
+    def test_image_vdac4_probe_survives_late_ramg_read(self):
+        # 08.12.2026: PgDn с картинки 800×600 на 1024×768 — «Image too large». Проверка VDAC4 читала
+        # слово RAM_G один раз, а на экране ещё была прежняя картинка: растеризатор занимал SDRAM, и
+        # первый байт чтения опаздывал — приходил прежний (ft_core.sv, ramg_late). Плагин шёл путём
+        # FT812, и 1024×768 (1,5 МБ) не проходила его предел 1 МиБ. Модель: первые чтения слова
+        # 0x1FFFFC отдают прежнее содержимое; плагин обязан всё равно выбрать путь VDAC4. Пока лист не
+        # сменился (REG_DLSWAP ≠ 0), проверка ждёт.
+        class Late(Machine):
+            stale=2; dlswap=3
+            def stub(self,name):
+                m=self.cpu
+                if name=='_ft_read' and self.arg(2,4)==0x1FFFFC and self.stale:
+                    self.stale-=1
+                    m.set_memory_block(self.arg(0,2),b'\x00\x00\x00\x00');self.ret();return
+                if name=='_ft_rreg8' and self.arg(0,2)==0x2054 and self.dlswap:
+                    self.dlswap-=1;m.hl=1;self.ret();return
+                super().stub(name)
+        shot=Image.new('RGB',(1024,768),(30,120,60))
+        out=io.BytesIO();shot.save(out,'PNG');data=out.getvalue()
+        m=Late(data);m.vdac4=True;m.call('_show_jpg_png',b'\0')
+        self.assertEqual(m.get('_view_failed'),0)
+        self.assertEqual((m.stale,m.dlswap),(0,0))
+        w=struct.unpack('<3I',self.fifo(m)[8:20])
+        self.assertEqual(w,(0xFFFFFF24,0,(len(data)|0xFF)+9))
+        # настоящий FT812: ПЗУ образца не держит ни с одной попытки — путь FT812, его предел
+        m=Machine(data);m.call('_show_jpg_png',b'\0')
+        self.assertEqual(m.get('_view_failed'),2)
+        self.assertEqual(sum(1 for a,d in m.writes if a==0x1FFFFC),4)
+
     def test_image_vdac4_takes_what_ft812_refuses(self):
         # 07.12.2026: прогрессивный JPEG (снимок 753×924 из мессенджера) не открывался на VDAC4 —
         # «Cannot display file. Unsupported, damaged or too large». image_header пропускал только
