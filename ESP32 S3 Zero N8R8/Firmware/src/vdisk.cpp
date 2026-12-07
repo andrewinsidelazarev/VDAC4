@@ -91,11 +91,22 @@ void Volume::reset() {
   if (writable_ && built_) flush();
   built_ = false;
   ++generation_;
-  for (Window& w : windows_) w.node = UINT32_MAX;
+  // Том забыт — и память его таблиц назад куче (0.1.191): дерево, окна файлов (2 x 32 КБ), накладка,
+  // таблицы владельцев. Прежде clear() оставлял куски памяти за векторами, и том держал их и после
+  // выхода из режима. Следующий запрос WC построит том заново (build).
+  for (Window& w : windows_) {
+    w.node = UINT32_MAX;
+    releaseTable(w.data);
+  }
+  releaseTable(nodes_);
+  releaseTable(extents_);
+  releaseTable(names_);
   overlay_.clear();
   owners_.clear();
   firsts_.clear();
   dirty_ = UINT32_MAX;
+  // Том с записью: писать больше нечего — источник отдаёт задачу записи и её память
+  if (writable_ && !sources_.empty()) sources_[0]->rest();
 }
 
 uint8_t Volume::flags() const {
@@ -266,10 +277,12 @@ bool Volume::path(uint32_t index, std::vector<char>& out) const {
 }
 
 namespace {
+// Список каталога, пока он читается, — в PSRAM (0.1.191): каталог в сотню файлов занимал бы
+// несколько КБ внутренней памяти на время чтения.
 struct Collect {
-  std::vector<Entry> entries;
-  std::vector<char> pool;
-  std::vector<size_t> offsets;
+  PsramTable<Entry> entries;
+  PsramTable<char> pool;
+  PsramTable<size_t> offsets;
   uint32_t records = 0;
   bool full = false;
 };

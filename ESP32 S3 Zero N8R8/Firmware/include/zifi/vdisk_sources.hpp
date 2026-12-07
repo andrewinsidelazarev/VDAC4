@@ -70,12 +70,16 @@ class UsbSource : public PosixSource {
   bool rename(const char* from, const char* to) override;
   bool setTime(const char* path, uint16_t date, uint16_t time) override;
   void flush() override;
+  // 0.1.191: запись кончилась — задача usb-write, её кольцо (128 КБ PSRAM), очередь и семафор
+  // отдаются; следующая запись заведёт их снова.
+  void rest() override;
 
  private:
   bool closeOpen();          // накопленное — на флешку, файл закрыт; false — запись не легла
   bool writeNow(uint64_t offset, const uint8_t* data, size_t n);
   bool queue(uint64_t offset, const uint8_t* data, size_t n);   // кусок — в кольцо задаче usb-write
   bool startWriter();
+  void stopWriter();          // снять задачу usb-write, отдать кольцо, очередь и семафор (0.1.191)
   void sync();                // ждать, пока задача допишет всё кольцо
   static void writerTask(void* self);
   static bool sink(void* user, uint64_t offset, const uint8_t* data, size_t n);
@@ -87,6 +91,7 @@ class UsbSource : public PosixSource {
   void* lock_ = nullptr;      // SemaphoreHandle_t, рекурсивный: запись и чтение — из разных задач
   void* free_ = nullptr;      // SemaphoreHandle_t: свободные куски кольца
   void* ready_ = nullptr;     // QueueHandle_t: номера кусков к записи
+  void* writer_ = nullptr;    // TaskHandle_t задачи usb-write: по нему её снимает stopWriter (0.1.191)
   uint8_t* ring_ = nullptr;
   Slot* slots_ = nullptr;     // в PSRAM за кольцом: внутренняя память ESP на счету
   size_t nextSlot_ = 0;

@@ -80,7 +80,8 @@ uint32_t cp866(uint8_t c) {
   return '_';
 }
 
-uint8_t* sectorOf(std::vector<std::vector<uint8_t>>& pages, uint32_t index) {
+template <class Pages>
+uint8_t* sectorOf(Pages& pages, uint32_t index) {
   return pages[index / kPageSectors].data() + (index % kPageSectors) * kSectorSize;
 }
 
@@ -113,7 +114,8 @@ bool Volume::SectorStore::put(uint32_t lba, const uint8_t* data) {
   }
   if (live_ >= kMaxSectors) return false;
   if ((used_ + 1) * 2 > keys_.size()) {   // заполнено наполовину (с удалёнными) — перестроить вдвое шире
-    std::vector<uint32_t> keys = std::move(keys_), index = std::move(index_);
+    auto keys = std::move(keys_);
+    auto index = std::move(index_);
     const size_t size = std::max<size_t>(64, keys.size() * 2);
     keys_.assign(size, 0);
     index_.assign(size, 0);
@@ -154,11 +156,12 @@ void Volume::SectorStore::erase(uint32_t lba) {
   --live_;
 }
 
+// Накладку забыть и память её таблиц вернуть куче (0.1.191; прежде clear() память оставлял за собой)
 void Volume::SectorStore::clear() {
-  keys_.clear();
-  index_.clear();
-  pages_.clear();
-  freeList_.clear();
+  releaseTable(keys_);
+  releaseTable(index_);
+  releaseTable(pages_);
+  releaseTable(freeList_);
   used_ = live_ = 0;
 }
 
@@ -190,7 +193,7 @@ void Volume::OwnerMap::put(uint32_t cluster, uint32_t node, uint32_t index) {
     return;
   }
   if ((used_ + 1) * 2 > slots_.size()) {
-    std::vector<Slot> old = std::move(slots_);
+    auto old = std::move(slots_);
     const size_t size = std::max<size_t>(256, old.size() * 2);
     slots_.assign(size, Slot{0, 0, 0});
     used_ = 0;
@@ -217,7 +220,7 @@ void Volume::OwnerMap::erase(uint32_t cluster) {
 }
 
 void Volume::OwnerMap::clear() {
-  slots_.clear();
+  releaseTable(slots_);                     // и память таблицы — назад куче (0.1.191)
   used_ = live_ = 0;
 }
 
@@ -632,7 +635,13 @@ void Volume::finishDirty() {
 
 void Volume::flush() {
   finishDirty();
-  if (writable_ && !sources_.empty()) sources_[0]->flush();
+  if (writable_ && !sources_.empty()) {
+    sources_[0]->flush();
+    // 0.1.191: flush зовут, когда WC кончил писать (секунда тишины, смена режима, сброс тома) —
+    // источник отдаёт задачу записи и её память. Между файлами одной копии сюда не заходят
+    // (там finishDirty), так что задача не заводится заново на каждый файл.
+    sources_[0]->rest();
+  }
 }
 
 bool Volume::write(uint32_t lba, const uint8_t* data) {

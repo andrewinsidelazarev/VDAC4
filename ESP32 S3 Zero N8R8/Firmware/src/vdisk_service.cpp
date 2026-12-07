@@ -2,6 +2,8 @@
 #include "zifi/vdisk_service.hpp"
 
 #include <atomic>
+#include <new>
+#include <stdlib.h>
 #include <string.h>
 
 #include "zifi/board.hpp"
@@ -116,8 +118,19 @@ struct State {
   }
 };
 
+// Состояние службы — в PSRAM, явно (0.1.191). Прежде здесь стояло «new State()» с пометкой «в
+// PSRAM-куче». Но State короче 4 КБ, а такие куски malloc (и new) отдаёт из ВНУТРЕННЕЙ памяти
+// (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096): состояние службы с запуска ESP лежало во внутренней
+// памяти у всех — и у тех, кто VDAC4 VFS не включал. Трогают его цикл обмена и задачи приложений
+// как обычные данные (не из прерываний), PSRAM для этого годится. Нет PSRAM — обычная память.
+State* makeState() {
+  void* memory = psramAlloc(sizeof(State));
+  if (memory == nullptr) abort();
+  return new (memory) State();
+}
+
 State& state() {
-  static State* s = new State();   // в PSRAM-куче: том держит дерево узлов и окна файлов
+  static State* s = makeState();
   return *s;
 }
 

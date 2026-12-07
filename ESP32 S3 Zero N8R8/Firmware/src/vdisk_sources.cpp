@@ -13,6 +13,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"   // очередь, семафор и задача с памятью в PSRAM (…WithCaps)
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -141,6 +142,8 @@ class Hold {
 };
 // Сколько ждать место в кольце (и всё кольцо при sync): флешка встала — WRITE получает отказ.
 constexpr uint32_t kSlotWaitMs = 20000;
+// Сколько ждать, пока задача usb-write встанет по просьбе stopWriter (ей для этого нужен один тик)
+constexpr uint32_t kStopWaitMs = 2000;
 }  // namespace
 
 UsbSource::UsbSource() : PosixSource("USB", "/usb") { lock_ = xSemaphoreCreateRecursiveMutex(); }
@@ -210,27 +213,36 @@ bool UsbSource::sink(void* user, uint64_t offset, const uint8_t* data, size_t n)
   return static_cast<UsbSource*>(user)->queue(offset, data, n);
 }
 
-// Задача usb-write и её кольцо — при первой записи. Не вышло (нет памяти) — куски пишутся на
-// флешку сразу, как в 0.1.149.
+// Задача usb-write и её кольцо — при первой записи после простоя. Не вышло (нет памяти) — куски
+// пишутся на флешку сразу, как в 0.1.149.
+//
+// 0.1.191 (07.12.2026): семафор и очередь задачи — тоже в PSRAM (…WithCaps). Прежде их заводили
+// xSemaphoreCreateCounting и xQueueCreate — во внутренней памяти, посреди копирования и навсегда.
+// Вместе с таблицами тома (psram_table.hpp) они дробили внутреннюю память, и после копирования
+// файла на флешку плееру не находилось цельных 12 КБ под стек декодера: «ESP failed on
+// PLAYER.ELF» до перезапуска ESP. Во внутренней памяти остаётся только запись FreeRTOS о задаче
+// (TCB, около 350 байтов): её читает прерывание тика, и в PSRAM FreeRTOS её не кладёт. Когда
+// запись кончилась, всё это снимает stopWriter().
 bool UsbSource::startWriter() {
   if (ready_ != nullptr) return true;
   if (writerTried_) return false;
   writerTried_ = true;
-  ring_ = static_cast<uint8_t*>(heap_caps_malloc(kSlots * (UsbDrive::kTransferBytes + sizeof(Slot)),
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  constexpr UBaseType_t kPsram = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+  ring_ = static_cast<uint8_t*>(heap_caps_malloc(kSlots * (UsbDrive::kTransferBytes + sizeof(Slot)), kPsram));
   slots_ = ring_ != nullptr ? reinterpret_cast<Slot*>(ring_ + kSlots * UsbDrive::kTransferBytes) : nullptr;
-  SemaphoreHandle_t free = xSemaphoreCreateCounting(kSlots, kSlots);
-  QueueHandle_t ready = xQueueCreate(kSlots, sizeof(size_t));
+  SemaphoreHandle_t free = xSemaphoreCreateCountingWithCaps(kSlots, kSlots, kPsram);
+  QueueHandle_t ready = xQueueCreateWithCaps(kSlots, sizeof(size_t), kPsram);
+  TaskHandle_t writer = nullptr;
   free_ = free;
   ready_ = ready;
+  nextSlot_ = 0;                               // кольцо новое: куски — с начала
   // ядро 1, как задачи хоста USB; приоритет — как у цикла обмена с Z80 (задача почти всё время ждёт
   // флешку); стек в PSRAM: flash ESP задача не трогает (журнал — очередью)
   if (ring_ == nullptr || free == nullptr || ready == nullptr ||
-      xTaskCreatePinnedToCoreWithCaps(writerTask, "usb-write", 6144, this, 1, nullptr, 1,
-                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+      xTaskCreatePinnedToCoreWithCaps(writerTask, "usb-write", 6144, this, 1, &writer, 1, kPsram) != pdPASS) {
     bringupLog("vdisk", "USB write task not started: writes go to the drive directly");
-    if (ready != nullptr) vQueueDelete(ready);
-    if (free != nullptr) vSemaphoreDelete(free);
+    if (ready != nullptr) vQueueDeleteWithCaps(ready);
+    if (free != nullptr) vSemaphoreDeleteWithCaps(free);
     heap_caps_free(ring_);
     ring_ = nullptr;
     slots_ = nullptr;
@@ -238,7 +250,56 @@ bool UsbSource::startWriter() {
     ready_ = nullptr;
     return false;
   }
+  writer_ = writer;
   return true;
+}
+
+// Запись кончилась: задачу usb-write снять, кольцо (128 КБ PSRAM), очередь, семафор, стек и запись
+// о задаче вернуть куче (0.1.191). Прежде всё это жило от первой записи до перезапуска ESP.
+// Зовётся под замком lock_, после closeOpen(): кольцо пусто, задача ждёт очередь.
+void UsbSource::stopWriter() {
+  if (ready_ == nullptr) {
+    writerTried_ = false;                      // задача в прошлый раз не завелась: новая запись попробует снова
+    return;
+  }
+  SemaphoreHandle_t free = static_cast<SemaphoreHandle_t>(free_);
+  QueueHandle_t ready = static_cast<QueueHandle_t>(ready_);
+  TaskHandle_t writer = static_cast<TaskHandle_t>(writer_);
+  if (uxSemaphoreGetCount(free) != kSlots) {
+    // Флешка встала, и куски ещё у задачи (sync их не дождался): у работающей задачи память не
+    // отнять. Остаётся как есть — следующая запись пойдёт через неё же.
+    bringupLog("vdisk", "USB write task is busy: its memory stays");
+    return;
+  }
+  // Слово «кончай» — номер куска, которого в кольце нет. Задача на него встаёт (vTaskSuspend) и ждёт.
+  const size_t stop = kSlots;
+  xQueueSend(ready, &stop, portMAX_DELAY);     // очередь пуста: место есть
+  bool parked = false;
+  for (uint32_t waited = 0; waited < kStopWaitMs; ++waited) {
+    if (eTaskGetState(writer) == eSuspended) {
+      parked = true;
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  if (parked) {
+    vTaskDeleteWithCaps(writer);               // стек (PSRAM) и запись о задаче (внутренняя память)
+    vQueueDeleteWithCaps(ready);
+    vSemaphoreDeleteWithCaps(free);
+    heap_caps_free(ring_);
+  } else {
+    // Не встала за kStopWaitMs — такого быть не должно. Её память остаётся за ней (отнять нельзя:
+    // она ещё может её тронуть), а новая запись заведёт себе новую задачу.
+    bringupLog("vdisk", "USB write task did not stop in %u ms: its memory is left to it",
+               static_cast<unsigned>(kStopWaitMs));
+  }
+  ring_ = nullptr;
+  slots_ = nullptr;
+  free_ = nullptr;
+  ready_ = nullptr;
+  writer_ = nullptr;
+  nextSlot_ = 0;
+  writerTried_ = false;
 }
 
 void UsbSource::writerTask(void* arg) {
@@ -246,6 +307,13 @@ void UsbSource::writerTask(void* arg) {
   for (;;) {
     size_t slot = 0;
     if (xQueueReceive(static_cast<QueueHandle_t>(self->ready_), &slot, portMAX_DELAY) != pdTRUE) continue;
+    if (slot >= kSlots) {
+      // Просьба кончить (stopWriter, 0.1.191). Задача со стеком в PSRAM сама себя не удаляет: для
+      // уборки за ней FreeRTOS завёл бы ещё одну задачу, со стеком во внутренней памяти. Она встаёт
+      // и ждёт — снимет её тот, кто просил (vTaskDeleteWithCaps).
+      vTaskSuspend(nullptr);
+      for (;;) vTaskDelay(portMAX_DELAY);      // сюда не возвращаются
+    }
     // файл (fd_) до конца кольца не меняется: закрытие и смена файла сначала ждут sync()
     const Slot& s = self->slots_[slot];
     if (!self->writeNow(s.offset, self->ring_ + slot * UsbDrive::kTransferBytes, s.length)) {
@@ -324,6 +392,13 @@ bool UsbSource::closeOpen() {
 }
 
 void UsbSource::flush() { closeOpen(); }
+
+// Запись кончилась (0.1.191): открытый файл дописан и закрыт, задача записи и её память — назад.
+void UsbSource::rest() {
+  Hold hold(lock_);
+  closeOpen();
+  stopWriter();
+}
 
 bool UsbSource::create(const char* path, uint64_t size) {
   char file[600];

@@ -15,6 +15,8 @@
 
 #include <vector>
 
+#include "zifi/psram_table.hpp"
+
 namespace zifi {
 namespace vdisk {
 
@@ -62,6 +64,10 @@ class Source {
   virtual bool setTime(const char* path, uint16_t date, uint16_t time) { (void)path; (void)date; (void)time; return false; }
   // Дописать открытое (источник может держать файл открытым между записями секторов)
   virtual void flush() {}
+  // Запись кончилась (0.1.191): отдать всё, что источник завёл ради записи (задачу, буферы). Том
+  // зовёт после flush, когда WC секунду ничего не пишет, и при сбросе тома. Следующая запись заведёт
+  // всё заново.
+  virtual void rest() {}
 };
 
 enum Flags : uint8_t {
@@ -125,7 +131,9 @@ class Volume {
 
   // ---- том с записью (vdisk_rw.cpp) ----
   // Секторы, записанные WC: FAT, каталоги, данные кластеров без владельца. Открытая адресация в
-  // больших векторах (PSRAM): мелкие узлы map легли бы во внутреннюю память ESP.
+  // векторах, а не std::map: мелкие узлы map легли бы во внутреннюю память ESP. Сами векторы —
+  // PsramTable (0.1.191): обычный std::vector короче 4 КБ тоже ложился во внутреннюю память, и
+  // после копирования файла на флешку плееру не хватало её под стек декодера (psram_table.hpp).
   class SectorStore {
    public:
     const uint8_t* find(uint32_t lba) const;
@@ -136,10 +144,10 @@ class Volume {
     static constexpr size_t kMaxSectors = 8192;    // 4 МиБ
    private:
     int slotOf(uint32_t lba) const;
-    std::vector<uint32_t> keys_;                    // lba + 1; 0 — пусто, 1 — удалено
-    std::vector<uint32_t> index_;                   // номер сектора в pages_
-    std::vector<std::vector<uint8_t>> pages_;       // по 64 сектора
-    std::vector<uint32_t> freeList_;
+    PsramTable<uint32_t> keys_;                     // lba + 1; 0 — пусто, 1 — удалено
+    PsramTable<uint32_t> index_;                    // номер сектора в pages_
+    PsramTable<PsramTable<uint8_t>> pages_;         // по 64 сектора
+    PsramTable<uint32_t> freeList_;
     size_t used_ = 0, live_ = 0;
   };
   // Кластер -> (узел, номер кластера в цепочке узла) для цепочек, известных по FAT, а не по раскладке
@@ -152,7 +160,7 @@ class Volume {
    private:
     int slotOf(uint32_t cluster) const;
     struct Slot { uint32_t key, node, index; };     // key: cluster + 1; 0 — пусто, 1 — удалено
-    std::vector<Slot> slots_;
+    PsramTable<Slot> slots_;                        // с первой записи — 3 КБ: в PSRAM (0.1.191)
     size_t used_ = 0, live_ = 0;
   };
   bool owner(uint32_t cluster, uint32_t* node, uint32_t* index) const;   // по таблице, потом по раскладке
@@ -202,17 +210,18 @@ class Volume {
   uint32_t dataStart() const { return kReservedSectors + kFatCount * fatSectors_; }
   uint32_t clusterCount() const { return clusterCount_; }
 
-  std::vector<Source*> sources_;
-  std::vector<Node> nodes_;
-  std::vector<Extent> extents_;
-  std::vector<char> names_;
+  std::vector<Source*> sources_;    // два-три указателя; заводится один раз, при запуске ESP
+  // Дерево тома — в PSRAM (0.1.191): пока узлов мало, std::vector держал его во внутренней памяти
+  PsramTable<Node> nodes_;
+  PsramTable<Extent> extents_;
+  PsramTable<char> names_;
   uint32_t nextCluster_ = kRootCluster;
   uint32_t fatSectors_ = 0, clusterCount_ = 0;
   uint32_t generation_ = 0;
   bool built_ = false, truncated_ = false;
 
   // Окно файла: последние прочитанные байты (чтение WC идёт по порядку)
-  struct Window { uint32_t node = UINT32_MAX; uint64_t offset = 0; size_t length = 0; std::vector<uint8_t> data; };
+  struct Window { uint32_t node = UINT32_MAX; uint64_t offset = 0; size_t length = 0; PsramTable<uint8_t> data; };
   Window windows_[2];
   unsigned nextWindow_ = 0;
 };
