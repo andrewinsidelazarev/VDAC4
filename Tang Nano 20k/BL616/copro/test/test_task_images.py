@@ -11,6 +11,11 @@ data/task против Pillow. Нужны clang (E:\\zx\\llvm) и Python с Pill
 - WebP (прошивка 40): CMD_LOADIMAGE — байт в байт с Pillow (режим RGBA — ARGB4, RGB — RGB565), рамка —
   как у PNG RGBA/RGB; у анимации — первый кадр на прозрачном холсте; велика для памяти BL616 — ошибка.
 - Причины ошибок: чужой формат, обрыв, пустая рамка, CMD_LOADIMAGE с источником ≥ 2048.
+- Вписывание прогрессивных JPEG (прошивка 44, CMD_LOADIMAGE с OPT_FULLSCREEN): холст 1024×768 байт в
+  байт с эталоном make_image_data.jpeg_fit (Pillow: draft + resize BILINEAR). Два пути: «fithint» —
+  длина файла от хоста в разрядах 8–30 параметра, «fitram» — без длины, копия файла в RAM_G за
+  холстом. До 44 такие картинки выводились «только DC» (в 8 раз мельче, размыто): 07.12.2026
+  просмотрщик так показал бы снимок 753×924 4:4:4 в 126 КБ.
 
     python test_task_images.py [--out КАТАЛОГ] [--only имя]
 """
@@ -27,11 +32,17 @@ HERE = pathlib.Path(__file__).resolve().parent
 DATA = HERE / "data" / "task"
 CLANG = r"E:\zx\llvm\bin\clang.exe"
 ROOM = 0x200000 - 0x114000          # TSafari: RAM_G 0x114000…0x1FFFFF под картинки
+RAM_G = 0x200000                    # вписывание у просмотрщика: ptr = 0, RAM_G до конца — 2 МБ
+# Вписывание прогрессивных (прошивка 44): (файл, с длиной от хоста, без длины). Без длины место под
+# копию берётся по оценке 12 байтов на блок: у 1600×1200 она больше 512 КБ за холстом — «только DC».
+FIT_PROG = [("prog_444.jpg", True, True), ("prog_640x480.jpg", True, True),
+            ("prog_1024x768.jpg", True, True), ("big_prog_1600x1200.jpg", True, False),
+            ("prog_444_753x924.jpg", True, True)]
 # Прогрессивные: в памяти BL616 целиком (до ~150 КБ коэффициентов), иначе полосами (копия файла —
 # в RAM_G у рамки, в пуле у CMD_LOADIMAGE), а слишком большие — только DC (ft_image.c prog_plan)
 PROG_FULL_MAX = 150 * 1024
 PROG_COPY_EST = 12
-LOAD_TOO_BIG = {"big_prog_1600x1200.jpg"}
+LOAD_TOO_BIG = {"big_prog_1600x1200.jpg", "prog_444_753x924.jpg"}   # копия файла не влезает в память BL616
 PROG_DC = set()
 # WebP, которым не хватает памяти BL616: (файл, у рамки). CMD_LOADIMAGE держит файл в пуле целиком,
 # VP8L — ещё 4 байта на точку; у рамки файл больше WEBP_NEAR_MAX — в RAM_G в конце room
@@ -241,6 +252,12 @@ def cases(only):
     for n, sizes in box.items():
         for bw, bh in sizes:
             out.append((n, f"box{bw}x{bh}", 0, bw, bh, ROOM))
+    for n, with_hint, without in FIT_PROG:
+        hint = ((DATA / n).stat().st_size + 255) & ~255                   # длина файла, вверх до 256
+        if with_hint:
+            out.append((n, "fithint", 8 | hint, 0, 0, RAM_G))
+        if without:
+            out.append((n, "fitram", 8, 0, 0, RAM_G))
     out.append(("discord-logo.png", "room100k", 0, 473, 473, 100000))     # меньше рамки: не влезает в room
     out.append(("telegram-logo.png", "room8k", 0, 1000, 1000, 8192))
     return [c for c in out if not only or c[0] in only]
@@ -251,6 +268,10 @@ def expect(c):
     name, tag, opts, bw, bh, room = c
     path = DATA / name
     boxed = bw != 0
+    if tag.startswith("fit"):                    # вписывание: холст — как у Pillow
+        import make_image_data
+        raw, (fmt, w, h, stride, pal) = make_image_data.jpeg_fit(path.read_bytes())
+        return ("exact", raw, fmt, w, h, stride, pal)
     if name == "webp_err_chunk.webp":            # длина VP8 больше файла
         return ("err", E_CORRUPT)
     if name == "webp_err_riff.webp":             # RIFF, но AVI

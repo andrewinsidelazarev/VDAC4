@@ -59,6 +59,13 @@
                                      (задание — не меньше 8192), предел — память строк */
 #define FIT_W     1024u           /* OPT_FULLSCREEN: холст */
 #define FIT_H     768u
+#define FIT_BYTES (2u * FIT_W * FIT_H)   /* холст RGB565 в RAM_G: 1,5 МБ с ptr */
+/* Прошивка 44: у CMD_LOADIMAGE с OPT_FULLSCREEN разряды 8–30 параметра — длина файла в байтах,
+   округлённая вверх до 256 (0 — хост её не сообщил). Зачем: файл приходит потоком, и длины его
+   разбор не знает; прогрессивному JPEG, который выводится полосами, нужна копия всего файла, и без
+   длины место под неё приходилось брать по оценке с запасом — картинка, которой оценки не хватало,
+   выводилась «только DC» (в 8 раз мельче, размыто), хотя сам файл в память влезал. */
+#define OPT_SIZE_HINT 0x7FFFFF00u
 #define FIT_KMAX  9               /* отсчётов фильтра на точку (уменьшение до 4 раз) */
 
 enum { FMT_ARGB4 = 6, FMT_RGB565 = 7, FMT_L8 = 3, FMT_PAL565 = 14, FMT_PAL4444 = 15 };
@@ -309,6 +316,7 @@ typedef struct {
     uint32_t opts;
     int      boxed;
     uint32_t box_w, box_h, room;
+    uint32_t size_hint;          /* длина файла от хоста (OPT_SIZE_HINT), 0 — не известна */
     void   (*draft_wr)(void *u, uint32_t off, const uint8_t *p, size_t n);
     void   (*draft_rd)(void *u, uint32_t off, uint8_t *p, size_t n);
     /* выход нынешнего вызова ftc_img_run */
@@ -2437,10 +2445,26 @@ static int prog_plan(img_t *im, jpeg_t *j, void (*emit)(void *, const uint8_t *,
                 srows = smin;
             if ((uint64_t)srows * rowbytes + nzb + tabs < avail)
                 fcap = avail - nzb - tabs - srows * rowbytes;
-            /* рамка и вписывание: копия по оценке не влезет — лучше «только DC», чем ошибка
-               посреди файла (у CMD_LOADIMAGE — ошибка «велика») */
-            if (j->omode != OUT_RAW && fcap < blocks * PROG_COPY_POOL)
+            /* рамка и вписывание: копия не влезет — лучше «только DC», чем ошибка посреди файла
+               (у CMD_LOADIMAGE — ошибка «велика»). Сколько займёт копия: длина файла от хоста
+               (вписывание, прошивка 44) или оценка PROG_COPY_POOL байтов на блок */
+            if (j->omode != OUT_RAW && fcap < (im->size_hint ? im->size_hint : blocks * PROG_COPY_POOL))
                 fcap = 0;
+        }
+        /* Вписывание (прошивка 44): копия файла — в RAM_G за холстом. Холст занимает FIT_BYTES с
+           ptr, дальше до конца RAM_G (room) место свободно: у просмотрщика ptr = 0, и это 512 КБ.
+           Берётся, когда копия не влезает в память BL616 (или длина файла не известна: в RAM_G
+           места больше, и ошибка посреди файла реже). Нужная длина — от хоста или оценка
+           PROG_COPY_EST байтов на блок. Память BL616 тогда вся идёт коэффициентам полосы — полос
+           меньше. Прежде такая картинка выводилась «только DC»: 753×924 4:4:4 (126 КБ) — размыто. */
+        if (j->omode == OUT_FIT && !im->boxed && im->draft_rd && (fcap < 4096u || !im->size_hint) &&
+            im->room >= FIT_BYTES + 8192u && nzb + tabs + PROG_REPLAY_BYTES + 16u + rowbytes < avail) {
+            const uint32_t tail = (im->room - FIT_BYTES - 8u) & ~3u;
+            if ((im->size_hint ? im->size_hint : est) <= tail) {
+                ram = 1;
+                fcap = tail;
+                srows = (avail - nzb - tabs - PROG_REPLAY_BYTES - 16u) / rowbytes;
+            }
         }
         if (srows > j->mcuy)
             srows = j->mcuy;
@@ -2549,6 +2573,7 @@ static int jpeg_open_out(img_t *im, jpeg_t *j, void (*emit)(void *, const uint8_
         im->info.w = FIT_W;
         im->info.h = FIT_H;
         im->info.stride = 2 * FIT_W;
+        im->out_bytes = FIT_BYTES;               /* за холстом — копия прогрессивного файла (44) */
         return 1;
     }
     if (j->omode == OUT_AREA) {
@@ -4124,8 +4149,13 @@ void ftc_img_begin_req(void *st, const ftc_img_req_t *rq, void *inflate_state)
     im->room = rq->room;
     im->draft_wr = rq->draft_wr;
     im->draft_rd = rq->draft_rd;
+    im->size_hint = 0;
     if (im->boxed)                               /* у рамки холста нет */
         im->opts &= ~(uint32_t)OPT_FULLSCREEN;
+    else if (im->opts & OPT_FULLSCREEN) {        /* вписывание: длина файла от хоста (44) */
+        im->size_hint = im->opts & OPT_SIZE_HINT;
+        im->opts &= ~OPT_SIZE_HINT;
+    }
     im->u.j.opts = im->opts;
     im->u.p.opts = im->opts;
     im->u.p.infl = (uint8_t *)inflate_state;

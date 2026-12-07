@@ -612,11 +612,36 @@ class Files(unittest.TestCase):
             m=Machine(out.getvalue());m.vdac4=True;m.call('_show_jpg_png',b'\1')
             self.assertEqual(m.get('_view_failed'),0,size)
             w=struct.unpack('<%dI'%(len(self.fifo(m))//4),self.fifo(m))
-            self.assertEqual(w[2:5],(0xFFFFFF24,0,8),size)
+            # параметр: флаг 8 и длина файла, округлённая вверх до 256, в разрядах 8–31 (07.12.2026,
+            # прошивка BL616 44: по ней BL616 решает, куда ляжет копия прогрессивного JPEG)
+            n=len(out.getvalue())
+            self.assertEqual(w[2:5],(0xFFFFFF24,0,(n|0xFF)+9),size)
+            self.assertEqual(((n|0xFF)+9)&0xFF,8)
+            self.assertGreaterEqual(((n|0xFF)+9)&~0xFF,n)
             self.assertEqual(w[-4:],(0x1F000001,0x80000000,0,0xFFFFFF01),size)
             if size==(1024,768):
                 m=Machine(out.getvalue());m.call('_show_jpg_png',b'\1')
                 self.assertEqual(m.get('_view_failed'),2)   # FT812: 1,5 МБ > 1 МиБ
+
+    def test_image_vdac4_takes_what_ft812_refuses(self):
+        # 07.12.2026: прогрессивный JPEG (снимок 753×924 из мессенджера) не открывался на VDAC4 —
+        # «Cannot display file. Unsupported, damaged or too large». image_header пропускал только
+        # то, что умеет настоящий FT812 (baseline JPEG, PNG 8 бит). На VDAC4 файл разбирает BL616,
+        # и плагин его заголовок не проверяет: прогрессивный JPEG уходит в BL616 целиком. На FT812
+        # тот же файл по-прежнему отклоняется до передачи.
+        shot=Image.new('RGB',(753,924),(240,240,240))
+        out=io.BytesIO();shot.save(out,'JPEG',quality=85,progressive=True,subsampling=0)
+        data=out.getvalue()
+        self.assertIn(b'\xFF\xC2',data[:1024])              # SOF2 — прогрессивный
+        m=Machine(data);m.vdac4=True;m.call('_show_jpg_png',b'\1')
+        self.assertEqual(m.get('_view_failed'),0)
+        fifo=self.fifo(m)
+        w=struct.unpack('<3I',fifo[8:20])
+        self.assertEqual(w,(0xFFFFFF24,0,(len(data)|0xFF)+9))
+        self.assertEqual(fifo[20:20+len(data)],data)          # весь файл, без пропусков
+        m=Machine(data);m.call('_show_jpg_png',b'\1')         # настоящий FT812
+        self.assertEqual(m.get('_view_failed'),1)
+        self.assertNotIn(0xFFFFFF24,struct.unpack('<%dI'%(len(self.fifo(m))//4),self.fifo(m)))
 
     def test_image_vdac4_chain(self):
         # Вся цепочка на ПК: поток плагина (модель Z80) → сопроцессор BL616 (код
@@ -656,6 +681,10 @@ class Files(unittest.TestCase):
         for name,data,jpg in (('jpeg 160x120 (растяжение)',photo((160,120),'JPEG',quality=85),1),
                               ('jpeg 1900x1000 (уменьшение)',photo((1900,1000),'JPEG',quality=60),1),
                               ('jpeg 2600x1950 (ДКП в 2 раза)',photo((2600,1950),'JPEG',quality=50),1),
+                              # 07.12.2026: прогрессивный, цветность без прореживания, выше экрана — как
+                              # снимок из мессенджера. До прошивки BL616 44 выходил «только DC» (размыто).
+                              ('jpeg прогрессивный 4:4:4 753x924',
+                               photo((753,924),'JPEG',quality=40,progressive=True,subsampling=0),1),
                               ('png rgba 300x500',photo((300,500),'PNG'),0)):
             with self.subTest(name):
                 m=Machine(data);m.vdac4=True;m.call('_show_jpg_png',bytes([jpg]))

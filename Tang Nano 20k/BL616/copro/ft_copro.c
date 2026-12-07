@@ -14,7 +14,9 @@
  * LOADIMAGE с OPT_MEDIAFIFO — тоже (данные только из кольца).
  * Свои команды VDAC4 — 3D (0xFFFFFFA0…0xFFFFFFAC): ft_3d.c; картинки (прошивка 39) —
  * CMD_LOADIMAGE_BOX (0xFFFFFFB0) и CMD_IMAGEINFO (0xFFFFFFB1), ft_image.c. Свой флаг LOADIMAGE —
- * OPT_FULLSCREEN (8): картинка вписана в холст RGB565 1024×768 (ft_image.c, «Вписывание»).
+ * OPT_FULLSCREEN (8): картинка вписана в холст RGB565 1024×768 (ft_image.c, «Вписывание»). С
+ * прошивки 44 при этом флаге разряды 8–30 параметра — длина файла (округлённая вверх до 256, 0 — не
+ * известна), а RAM_G за холстом до своего конца — рабочее место разбора (копия прогрессивного JPEG).
  *
  * Матрицы — по eve-emu (eve-copro-matrix.cpp, MIT, Copyright alfishe): порядок, шаги угла и
  * округления там сверены с BT8XX. CMD_GRADIENT — замер bt8xxemu (fpga/vdac2/scripts/
@@ -1176,7 +1178,10 @@ static int begin(ftc_t *c)
             fault(c, FTC_FAULT_UNKNOWN);
             return 1;
         }
-        image_begin(c, p[1], 0, 0, 0);
+        /* Прошивка 44: у вписывания (OPT_FULLSCREEN) RAM_G от ptr до своего конца — выход (холст)
+           и за ним рабочее место разбора; без флага — как прежде, только выход. */
+        image_begin(c, p[1], 0, 0,
+                    (p[1] & 8u) && (p[0] & 0x3FFFFCu) < FTC_RAM_G_BYTES ? FTC_RAM_G_BYTES - (p[0] & 0x3FFFFCu) : 0);
         return 0;
     case CMD_LOADIMAGE_BOX: {            /* ptr, options, max_w | max_h << 16, room */
         image_begin(c, p[1], 1, p[2], p[3]);

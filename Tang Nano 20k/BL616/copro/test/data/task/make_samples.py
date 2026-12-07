@@ -169,6 +169,9 @@ def make_jpeg() -> None:
     big.save(OUT / "big_base_1920x1080.jpg", quality=85, subsampling=2)
     big.resize((1600, 1200)).save(OUT / "big_prog_1600x1200.jpg", quality=85, progressive=True, subsampling=2)
     big.resize((4000, 3000)).save(OUT / "huge_base_4000x3000.jpg", quality=80, subsampling=2)
+    # Как снимок экрана из мессенджера (07.12.2026: такой не открылся в просмотрщике): прогрессивный,
+    # цветность без прореживания (4:4:4), выше экрана — вписывание его уменьшает
+    photo(753, 924).save(OUT / "prog_444_753x924.jpg", quality=70, progressive=True, subsampling=0)
 
 
 def riff_chunks(data: bytes) -> list:

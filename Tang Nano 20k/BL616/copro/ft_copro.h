@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 /* Адреса FT812 */
+#define FTC_RAM_G_BYTES 0x200000u     /* RAM_G ядра FT812 на VDAC4 — 2 МБ с адреса 0 (у FT812 — 1 МБ) */
 #define FTC_RAM_DL      0x300000u
 #define FTC_RAM_CMD     0x308000u
 #define FTC_REG         0x302000u
@@ -343,7 +344,9 @@ typedef struct ftc_img_info {
    вписать в box_w × box_h (не увеличивать), выход и черновик — в room байтов с ptr. Черновик в
    RAM_G — через draft_wr/draft_rd: off — от ptr, off и n кратны 4 (u — тот же, что у emit). */
 typedef struct ftc_img_req {
-    uint32_t opts;                 /* OPT_MONO 1, OPT_NODL 2, OPT_FULLSCREEN 8 (VDAC4: холст 1024×768) */
+    uint32_t opts;                 /* OPT_MONO 1, OPT_NODL 2, OPT_FULLSCREEN 8 (VDAC4: холст 1024×768;
+                                      с ним разряды 8–30 — длина файла, округлённая вверх до 256, и
+                                      room — байтов RAM_G с ptr: за холстом — место разбора, прошивка 44) */
     int      boxed;                /* CMD_LOADIMAGE_BOX */
     uint32_t box_w, box_h, room;
     void (*draft_wr)(void *u, uint32_t off, const uint8_t *p, size_t n);
