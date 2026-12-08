@@ -1028,14 +1028,45 @@ class Vfs(unittest.TestCase):
         wc3.vdisk.no_service = True
         self.assertEqual(wc3.toggle('vfs')[0], 'The ESP firmware has no VDAC4 VFS.')
         self.assertEqual(wc3.core_bytes(0x501C, 3), bytes([0x21, 0x5D, 0x53]))
+        # область #02 кто-то занял (08.12.2026): прежде — окно «SD2 has changed» и панели не трогались;
+        # теперь её байты на время перелёта сохраняются и потом возвращаются, панели перемонтированы
         wc4 = Wc()
         wc4.install_resident()
         wc4.poke(WINDO2 + 0x1D, 6)
         wc4.map(2, 0x02)
-        wc4.mem[0xAB60] ^= 0x55                       # область #02 кто-то занял
+        wc4.mem[0xAB60] ^= 0x55
+        wc4.flush()
+        before = bytes(wc4.page(0x02)[0x2B4F:0x3000])
         msg = self.installed(wc4)
-        self.assertEqual(msg[0], 'SD2 has changed. Choose the drive')
-        self.assertNotIn('DRACT', [c[0] for c in wc4.calls])
+        self.assertEqual(msg[0], '')
+        self.assertIn(('DRACT', WINDO2), wc4.calls)
+        self.assertEqual(wc4.peek(WINDO2 + 0x1D), DEV_SD2)
+        self.assertEqual(bytes(wc4.page(0x02)[0x2B4F:0x3000]), before, 'чужие байты области — на месте')
+
+    def test_usb_back_to_sd2_moves_panels_even_if_area_busy(self):
+        """08.12.2026, пользователь: при возврате USB Flash -> SD-Card 2 панели, где был USB как диск 6:,
+        должны уйти на загрузочный диск (1:), как с картой Tang. Обе панели на 6:, между включением и
+        возвратом область перелёта в странице #02 занята чужими байтами (прежде — отказ: окно
+        «SD2 has changed», панели оставались на 6:)."""
+        wc = Wc()
+        wc.install_resident()
+        wc.poke(WINDOW + 0x1D, 6)
+        wc.poke(WINDO2 + 0x1D, 6)
+        self.assertEqual(wc.toggle('usb')[0], '')
+        self.assertEqual((wc.peek(WINDOW + 0x1D), wc.peek(WINDO2 + 0x1D)), (DEV_SD2, DEV_SD2))
+        wc.flush()
+        area = wc.page(0x02)
+        for i in range(0x2B4F, 0x3000):              # пока стоял USB, область кто-то занял
+            area[i] = (i * 7 + 3) & 255
+        if wc.window[2] == 0x02:
+            wc.mem[0x8000:0xC000] = area
+        before = bytes(area[0x2B4F:0x3000])
+        wc.calls.clear()
+        self.assertEqual(wc.toggle('sd')[0], '')
+        self.assertEqual(wc.vdisk.modes[-1], 0, 'флешка — снова ESP')
+        self.assertEqual((wc.peek(WINDOW + 0x1D), wc.peek(WINDO2 + 0x1D)), (DEV_SD1, DEV_SD1))
+        self.assertEqual([c for c in wc.calls if c[0] == 'ORIGA'], [('ORIGA', WINDOW), ('ORIGA', WINDO2)])
+        self.assertEqual(bytes(wc.page(0x02)[0x2B4F:0x3000]), before, 'чужие байты области — на месте')
 
     # --- SD2 = карта Tang с записью (0.1.100) ----------------------------------------------------
     def tang_driver(self):
