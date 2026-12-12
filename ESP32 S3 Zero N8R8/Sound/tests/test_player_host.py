@@ -60,6 +60,7 @@ tracker — настоящие. Сборка 32-битная: Helix на MSVC у
 import array
 import gzip
 import hashlib
+import math
 import pathlib
 import random
 import re
@@ -1534,6 +1535,40 @@ class PlayerHostTest(unittest.TestCase):
             run = run + 1 if abs(value) >= ceiling - 1 else 0
             runs += run == 3
         self.assertEqual(runs, 0, 'серий из трёх отсчётов на потолке быть не должно (срезанные вершины)')
+
+    def test_midi_level_does_not_pump(self) -> None:
+        # MIDI.ELF 1.11: страж запаса перед ограничителем. Тихое вступление (орган, CC7 40) выравнивание
+        # поднимает, и когда с 25-й секунды становится громко (CC7 127, бочка и малый каждые 0,5 с),
+        # в 1.10 ограничитель срезал на каждом ударе по нескольку дБ и между ударами отпускал: ровный
+        # орган поднимался от 0,2 до 0,45 с после удара на 2,4 дБ — уровень «плавал» в такт
+        # (пользователь, 12.12.2026). Страж медленно убирает лишнее усиление сам, ограничителю остаётся
+        # до 1 дБ: подъём органа меньше 0,8 дБ (на стенде 0,15).
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        keys = (60, 64, 67, 72, 76, 79, 84, 88)
+        song = [(0, b'\xB0\x5B\x00'), (0, b'\xB9\x5B\x00'), (0, b'\xC0\x13'), (0, b'\xB0\x07\x28'),
+                (0, b'\xB9\x07\x7F'), (24000, b'\xB0\x07\x7F')]
+        song += [(0, bytes([0x90, k, 0x7F])) for k in keys] + [(38400, bytes([0x80, k, 0])) for k in keys]
+        for beat in range(50, 80):
+            song += [(beat * 480, b'\x99\x24\x7F'), (beat * 480, b'\x99\x26\x7F'),
+                     (beat * 480 + 100, b'\x89\x24\x00'), (beat * 480 + 100, b'\x89\x26\x00')]
+        left, right = self.midi_pcm(song)
+        # Орган — выше ~400 Гц (бочка и малый к 0,2 с после удара уже отзвучали): сглаженное — прочь.
+        start = int(30 * RATE)
+        pole = math.exp(-2 * math.pi * 400 / RATE)
+        low, high = 0.0, []
+        for value in left[start:int(39.5 * RATE)]:
+            low = pole * low + (1 - pole) * value
+            high.append(value - low)
+
+        def level(a: float, b: float) -> float:
+            part = high[int(a * RATE) - start:int(b * RATE) - start]
+            return 10 * math.log10(sum(v * v for v in part) / len(part) + 1e-9)
+
+        rises = sorted(level(beat * 0.5 + 0.43, beat * 0.5 + 0.48) - level(beat * 0.5 + 0.20, beat * 0.5 + 0.25)
+                       for beat in range(62, 78))
+        self.assertLess(rises[len(rises) // 2], 0.8, f'подъём органа между ударами, дБ: {rises}')
+        self.assertRegex(self.log, r'midi: headroom guard up to [1-9]')
 
     def test_midi_song_loudness_is_levelled(self) -> None:
         # MIDI.ELF 1.9: громкость песни меряется по ходу (zm_level.h), и после 5 с звука усиление

@@ -96,6 +96,21 @@
  * PSRAM (~3 КБ); нет её — ограничитель 1.9.
  * Хорус: позиция отводки чуть меньше нуля (−0,0001) после «+ CHORUS_LENGTH» округлялась во float
  * ровно до CHORUS_LENGTH, и читался отсчёт за линией (первый отсчёт линии эха) — редкий щелчок.
+ *
+ * 1.11 — страж запаса перед ограничителем. Пользователь на плате с 1.10: «Хрипов нет, но слышно как
+ * плавает уровень». Ограничитель 1.10 сам по себе плавный, но работы ему оставалось много:
+ * выравнивание поднимает тихое вступление (у Children на +5 дБ) и опускает усиление не быстрее
+ * 0,5 дБ/с, поэтому на громком месте ограничитель срезал по 5–8 дБ на каждом ударе и между ударами
+ * отпускал на 10 дБ/с — громкость качалась в такт: размах усиления в окнах 0,5 с — 1,2–2,4 дБ
+ * (медиана по песням), 2,1–4,2 дБ (90 %); у Hotel California ограничитель резал больше 1 дБ 46 %
+ * времени. Теперь (guard_feed, guard_next) между выравниванием и ограничителем стоит медленное
+ * усиление — «страж»: он помнит пики за последние 3 с (кусками по 100 мс) и, если они выше потолка
+ * больше чем на GUARD_ALLOW_DB, опускает усиление на 3 дБ/с ровно настолько, чтобы ограничителю
+ * осталось не больше этого 1 дБ; пики ушли — возвращает на 0,3 дБ/с (медленнее, чем выравнивание).
+ * Ограничитель ловит только первые удары громкого места и редкие пики. Замер на ПК (Children,
+ * Hotel California, Personal Jesus): размах в окнах 0,5 с — 0,1–0,15 дБ (медиана), 0,85–1,0 дБ
+ * (90 %); ограничитель режет больше 1 дБ 2,7–3,1 % времени. Цена — громкие места в среднем тише
+ * на 1–3 дБ (с ограничителем они были громче, но качались). Страж — в памяти ограничителя (PSRAM).
  */
 #include <stddef.h>
 #include <string.h>
@@ -126,6 +141,11 @@
 #define LIMIT_BLOCKS (LIMIT_AHEAD / LIMIT_BLOCK)
 #define LIMIT_HOLD (RATE / 10)   /* удержание усиления после пика: 100 мс */
 #define LIMIT_RELEASE_DB 10.0f   /* отпускание: усиление растёт на 10 дБ в секунду */
+#define GUARD_BLOCK (RATE / 10)  /* 1.11: страж запаса — пик по кускам 100 мс */
+#define GUARD_BLOCKS 30          /* окно стража — 30 кусков, 3 с */
+#define GUARD_ALLOW_DB 1.0f      /* столько дБ сверх потолка страж оставляет ограничителю */
+#define GUARD_UP_DB 3.0f         /* страж опускает усиление не быстрее 3 дБ/с */
+#define GUARD_DOWN_DB 0.3f       /* и возвращает не быстрее 0,3 дБ/с */
 #define DC_POLE 0.99929f         /* фильтр постоянной составляющей: 5 Гц */
 #define LEVEL_MIN_DB (-18.0f)    /* выравнивание (1.9): громкие песни можно и ослабить */
 #define BLOCK 64                 /* кадров в куске (TSF_RENDER_EFFECTSAMPLEBLOCK) */
@@ -218,10 +238,16 @@ typedef struct {
   uint32_t pos;                   /* место в delay и steps */
   uint32_t block_fill;            /* кадров в текущем куске */
   uint32_t block_pos;             /* место в block_peak */
+  /* Страж запаса (1.11): пики кусков по 100 мс за 3 с, нужное ослабление, само ослабление (дБ) и
+   * его множитель на конце прошлого вызова output_stage, наибольшее за песню (в журнал). */
+  float guard_peak[GUARD_BLOCKS];
+  float guard_block_max;
+  uint32_t guard_fill, guard_pos;
+  float guard_target_db, guard_db, guard_gain, guard_max_db;
 } limiter_t;
 _Static_assert((LIMIT_AHEAD & (LIMIT_AHEAD - 1)) == 0 && LIMIT_AHEAD % LIMIT_BLOCK == 0,
                "кольца ограничителя: степень двойки из целых кусков");
-static void limiter_reset(limiter_t* l);   /* open_source стоит в файле раньше самой функции */
+static void limiter_reset(limiter_t* l, int keep_guard);   /* open_source стоит в файле раньше самой функции */
 
 typedef struct {
   tsf* synth;
@@ -1142,7 +1168,8 @@ static void* open_source(uint32_t file_size, const uint8_t* file) {
   }
   m->limiter = (limiter_t*)host->alloc(sizeof(limiter_t), ZM_MEM_PSRAM);
   if (m->limiter != NULL) {
-    limiter_reset(m->limiter);
+    memset(m->limiter, 0, sizeof(*m->limiter));
+    limiter_reset(m->limiter, 0);
   } else {
     host->log("midi: no memory for the look-ahead limiter: instant limiter as in 1.9");
   }
@@ -1173,9 +1200,15 @@ static uint64_t event_frame(const tml_message* message) {
 }
 
 /* Ограничитель — в начальное состояние: задержка пуста (тишина), усиление 1. Перемотка тоже
- * сюда: иначе 5,8 мс прежнего места прозвучали бы после нового. */
-static void limiter_reset(limiter_t* l) {
+ * сюда: иначе 5,8 мс прежнего места прозвучали бы после нового. keep_guard (перемотка): ослабление
+ * стража остаётся — песня та же, — а пики прежнего места забываются, и он отпускает медленно. */
+static void limiter_reset(limiter_t* l, int keep_guard) {
+  const float guard_db = l->guard_db, guard_gain = l->guard_gain, guard_max_db = l->guard_max_db;
   memset(l, 0, sizeof(*l));
+  l->guard_gain = 1.0f;
+  if (keep_guard) {
+    l->guard_db = guard_db, l->guard_gain = guard_gain, l->guard_max_db = guard_max_db;
+  }
   for (uint32_t i = 0; i < LIMIT_AHEAD; ++i) {
     l->steps[i] = 1.0f;
   }
@@ -1252,10 +1285,53 @@ static float limiter_step(limiter_t* l, float* yl, float* yr) {
   return gain;
 }
 
+/* Страж запаса (1.11): пик кадра до стража — в кусок 100 мс; кусок кончился — пик окна 3 с и нужное
+ * ослабление: на сколько дБ пики выше потолка, минус GUARD_ALLOW_DB (это остаётся ограничителю). */
+static void guard_feed(limiter_t* l, float peak) {
+  if (peak > l->guard_block_max) {
+    l->guard_block_max = peak;
+  }
+  if (++l->guard_fill < GUARD_BLOCK) {
+    return;
+  }
+  l->guard_peak[l->guard_pos] = l->guard_block_max;
+  l->guard_pos = (l->guard_pos + 1) % GUARD_BLOCKS;
+  l->guard_block_max = 0.0f;
+  l->guard_fill = 0;
+  float window = 0.0f;
+  for (uint32_t i = 0; i < GUARD_BLOCKS; ++i) {
+    window = l->guard_peak[i] > window ? l->guard_peak[i] : window;
+  }
+  /* Пример: пик окна 1,6 при потолке 0,89 — выше на 20·lg(1,6 / 0,89) = 5,1 дБ; стражу — 4,1 дБ. */
+  const float over = window > LIMIT_LEVEL ? 20.0f * log10f(window / LIMIT_LEVEL) - GUARD_ALLOW_DB : 0.0f;
+  l->guard_target_db = over > 0.0f ? over : 0.0f;
+}
+
+/* Куда стражу прийти к концу этого вызова output_stage (frames кадров): к нужному ослаблению, но не
+ * быстрее GUARD_UP_DB вниз по громкости и GUARD_DOWN_DB вверх. Возвращает множитель на конце; внутри
+ * вызова множитель идёт линейно (как усиление выравнивания). */
+static float guard_next(limiter_t* l, uint32_t frames) {
+  const float seconds = (float)frames / (float)RATE;
+  float db = l->guard_db;
+  if (l->guard_target_db > db) {
+    db += GUARD_UP_DB * seconds;
+    db = db < l->guard_target_db ? db : l->guard_target_db;
+  } else if (l->guard_target_db < db) {
+    db -= GUARD_DOWN_DB * seconds;
+    db = db > l->guard_target_db ? db : l->guard_target_db;
+  }
+  if (db != l->guard_db) {
+    l->guard_db = db;
+    l->guard_gain = powf(10.0f, -db / 20.0f);
+    l->guard_max_db = db > l->guard_max_db ? db : l->guard_max_db;
+  }
+  return l->guard_gain;
+}
+
 /* Выход: постоянная составляющая прочь, общая громкость (к цели линейно за кусок), замер и
- * выравнивание громкости (1.9), затухание в конце песни, связанный стереоограничитель
- * (1.10 — с упреждением и удержанием, limiter_step; без его памяти — как в 1.9: огибающая — пик
- * большего канала, отпускание LIMIT_RELEASE). |отсчёт| не выше LIMIT_LEVEL.
+ * выравнивание громкости (1.9), затухание в конце песни, страж запаса (1.11, guard_feed и guard_next),
+ * связанный стереоограничитель (1.10 — с упреждением и удержанием, limiter_step; без его памяти —
+ * как в 1.9: огибающая — пик большего канала, отпускание LIMIT_RELEASE). |отсчёт| не выше LIMIT_LEVEL.
  * Усиление выравнивания идёт за кусок линейно от прежнего к найденному замером к началу куска:
  * оно меняется не быстрее 0,5 дБ/с, и отставание на кусок не слышно. */
 static void output_stage(midi_t* m, float* out, uint32_t frames) {
@@ -1265,6 +1341,11 @@ static void output_stage(midi_t* m, float* out, uint32_t frames) {
   zm_level_t* const level = m->level;
   limiter_t* const limiter = m->limiter;
   float gain = 1.0f, gain_step = 0.0f;
+  float guard = 1.0f, guard_step = 0.0f;
+  if (limiter != NULL) {
+    guard = limiter->guard_gain;
+    guard_step = (guard_next(limiter, frames) - guard) / (float)frames;
+  }
   if (level != NULL) {
     const float to = zm_level_gain_to(level);
     gain = level->gain;
@@ -1293,6 +1374,11 @@ static void output_stage(midi_t* m, float* out, uint32_t frames) {
       yl = yr = 0.0f;
     }
     if (limiter != NULL) {
+      /* Страж: пик — до него (он решает, сколько снять), потом его множитель, потом ограничитель. */
+      const float gl = yl < 0.0f ? -yl : yl, gr = yr < 0.0f ? -yr : yr;
+      guard_feed(limiter, gl > gr ? gl : gr);
+      guard += guard_step;
+      yl *= guard, yr *= guard;
       if (limiter_step(limiter, &yl, &yr) < 1.0f) {
         ++m->limited_frames;
       }
@@ -1459,7 +1545,7 @@ static int seek(void* instance, int32_t delta, uint32_t* file_offset) {
     zm_level_discontinuity(m->level);          /* усиление остаётся, замер — без старого места */
   }
   if (m->limiter != NULL) {
-    limiter_reset(m->limiter);                 /* задержка 5,8 мс — без старого места */
+    limiter_reset(m->limiter, 1);              /* задержка 5,8 мс и пики стража — без старого места */
   }
   m->master = m->master_target = 1.0f;
   reset_channels(m, MODE_GM);                  /* каналы — как в начале песни */
@@ -1617,6 +1703,13 @@ static void close_source(void* instance) {
     }
     host->log("midi: limiter %u ms, output stage %u cycles per frame",
               (unsigned)(m->limited_frames * 1000 / RATE), (unsigned)(m->cycles_output / m->frames));
+    if (m->limiter != NULL) {
+      /* 1.11: на сколько страж запаса опускал усиление (наибольшее за песню). */
+      const char* sign;
+      unsigned whole, tenth;
+      log_tenths(m->limiter->guard_max_db, &sign, &whole, &tenth);
+      host->log("midi: headroom guard up to %u.%u dB", whole, tenth);
+    }
   }
   if (m->synth != NULL) {
     tsf_close(m->synth);
@@ -1649,7 +1742,7 @@ int main(int argc, char* argv[]) {
   table.abi_major = ZM_SOURCE_ABI_MAJOR;
   table.abi_minor = ZM_SOURCE_ABI_MINOR;
   table.name = "midi";
-  table.version = "1.10";
+  table.version = "1.11";
   table.extensions = "MID RMI";
   table.input = ZM_INPUT_WHOLE;
   table.keeps_file = 0;
