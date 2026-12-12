@@ -45,9 +45,9 @@
  * — в синтезаторе (components/tsf).
  *
  * Выход (с 1.7): постоянная составляющая прочь (фильтр 5 Гц), общая громкость SysEx,
- * связанный стереоограничитель — оба канала одним усилением по большему из них, атака
- * мгновенная, отпускание ~150 мс, потолок LIMIT_LEVEL. Прежде каждый отсчёт выше 0,75
- * сжимался сам по себе: гармоники на плотных аккордах и сдвиг стереобаланса.
+ * связанный стереоограничитель — оба канала одним усилением по большему из них, потолок
+ * LIMIT_LEVEL. Прежде каждый отсчёт выше 0,75 сжимался сам по себе: гармоники на плотных
+ * аккордах и сдвиг стереобаланса. Как ограничитель ведёт усиление — см. 1.10 ниже.
  *
  * Память TSF и TinyMidiLoader — у плеера (host->alloc: в счёт PSRAM стенда), долгий
  * разбор песни и банка уступает ядро (host->rest, ABI источников 7).
@@ -71,6 +71,31 @@
  * (PSRAM, ~1,4 КБ) — звук как в 1.8. В журнале при закрытии — громкость песни, усиление,
  * сколько звука прошло под ограничителем и такты выхода на кадр. На ПК (TimGM6mb, 42 песни)
  * до выравнивания −27,3…−7,7 LUFS, после −14,3…−10,4.
+ *
+ * 1.10 — ограничитель с упреждением и удержанием. Пользователь 12.12.2026: «звук ревербератора
+ * хрипит». Песня с платы (Robert Miles, Children, банк Creative 4M) на ПК: сам Freeverb чист —
+ * без реверберации ограничитель занят столько же. Хрипел ограничитель 1.9: атака мгновенная
+ * (новый пик выше прежнего — усиление падает в тот же отсчёт), отпускание ~150 мс. Выравнивание
+ * 1.9 подняло тихое вступление на +5 дБ, и с 32-й секунды, когда вступает фортепиано, пики
+ * перед ограничителем доходили до +4,8 дБ: на каждом ударе усиление проваливалось на 1–3 дБ и
+ * за 5–40 мс возвращалось. Усиление «дрожало» с частотой нот: в окнах по 50 мс — на 1,4 дБ
+ * (медиана), до 4,8 дБ; быстрее 20 дБ/с оно менялось 13 % времени. На ровном звуке (хвосты
+ * реверберации, пэд) такая дрожь громкости и слышна как хрип.
+ * Теперь (limiter_step):
+ *   1) звук задержан на LIMIT_AHEAD − 1 кадр (5,8 мс): ограничитель «видит» пик заранее;
+ *   2) нужное усиление — потолок / самый большой пик окна упреждения;
+ *   3) удержание: достигнутое усиление стоит LIMIT_HOLD (100 мс) — между ударами оно не
+ *      успевает подняться и снова упасть;
+ *   4) отпускание — ровно LIMIT_RELEASE_DB (10 дБ/с), без рывков;
+ *   5) к звуку идёт среднее усиления за LIMIT_AHEAD кадров: спуск — плавной рампой 5,8 мс.
+ * Почему звук не выше потолка: все слагаемые среднего считались по окнам, в которые попал и
+ * выходящий кадр, — каждое не больше «потолок / его пик», значит и среднее тоже.
+ * Замер на тех же 32–57 с (сигнал до ограничителя с ПК): дрожь в окнах 50 мс 1,4 → 0,5 дБ
+ * (медиана), 2,4 → 0,9 дБ (90 %), быстрее 20 дБ/с — 13,5 → 1,4 % времени, быстрая часть
+ * изменения усиления −40 → −67 дБ к сигналу; ослабление в среднем 1,5 → 1,9 дБ. Память — в
+ * PSRAM (~3 КБ); нет её — ограничитель 1.9.
+ * Хорус: позиция отводки чуть меньше нуля (−0,0001) после «+ CHORUS_LENGTH» округлялась во float
+ * ровно до CHORUS_LENGTH, и читался отсчёт за линией (первый отсчёт линии эха) — редкий щелчок.
  */
 #include <stddef.h>
 #include <string.h>
@@ -95,7 +120,12 @@
                                     −4 вместо −6: затухание зон SF2 по шкале EMU10K1 (tsf.h)
                                     сделало песни тише на 1,2–2,8 дБ (в среднем 1,9) */
 #define LIMIT_LEVEL 0.89f        /* потолок ограничителя (−1 дБ) */
-#define LIMIT_RELEASE 0.99985f   /* отпускание ограничителя за отсчёт: ~150 мс */
+#define LIMIT_RELEASE 0.99985f   /* отпускание ограничителя 1.9 за отсчёт: ~150 мс (без памяти под 1.10) */
+#define LIMIT_AHEAD 256          /* 1.10: упреждение ограничителя, кадров (5,8 мс); степень двойки */
+#define LIMIT_BLOCK 16           /* пик окна упреждения ищется по кускам по 16 кадров */
+#define LIMIT_BLOCKS (LIMIT_AHEAD / LIMIT_BLOCK)
+#define LIMIT_HOLD (RATE / 10)   /* удержание усиления после пика: 100 мс */
+#define LIMIT_RELEASE_DB 10.0f   /* отпускание: усиление растёт на 10 дБ в секунду */
 #define DC_POLE 0.99929f         /* фильтр постоянной составляющей: 5 Гц */
 #define LEVEL_MIN_DB (-18.0f)    /* выравнивание (1.9): громкие песни можно и ослабить */
 #define BLOCK 64                 /* кадров в куске (TSF_RENDER_EFFECTSAMPLEBLOCK) */
@@ -170,6 +200,29 @@ typedef struct {
   uint64_t frames_reverb, frames_chorus, frames_echo;
 } effects_t;
 
+/* Ограничитель с упреждением (1.10, limiter_step). Пример: пик 1,2 при потолке 0,89 — нужно
+ * усиление 0,89 / 1,2 = 0,74 (−2,6 дБ). Пик ещё в задержке, а усиление уже идёт к 0,74 рампой
+ * за 5,8 мс; к выходу пика оно ровно 0,74 или ниже. Потом 100 мс держится, затем поднимается
+ * на 10 дБ/с (до 1,0 — за 0,26 с), если новых пиков нет. */
+typedef struct {
+  float delay[2 * LIMIT_AHEAD];   /* задержанный звук, стерео, кольцо */
+  float steps[LIMIT_AHEAD];       /* усиление после удержания и отпускания по кадрам окна, кольцо */
+  float block_peak[LIMIT_BLOCKS]; /* пики прошлых кусков по 16 кадров, кольцо */
+  float steps_sum;                /* сумма steps[]: среднее без цикла */
+  float past_peak;                /* наибольший из block_peak[] */
+  float block_max;                /* пик текущего куска */
+  float window_seen, need_seen;   /* пик окна и его «потолок / пик»: делить — только при смене */
+  float held;                     /* усиление после удержания и отпускания */
+  float recover;                  /* рост усиления за кадр при отпускании (10 дБ/с) */
+  uint32_t hold_left;             /* кадров удержания осталось */
+  uint32_t pos;                   /* место в delay и steps */
+  uint32_t block_fill;            /* кадров в текущем куске */
+  uint32_t block_pos;             /* место в block_peak */
+} limiter_t;
+_Static_assert((LIMIT_AHEAD & (LIMIT_AHEAD - 1)) == 0 && LIMIT_AHEAD % LIMIT_BLOCK == 0,
+               "кольца ограничителя: степень двойки из целых кусков");
+static void limiter_reset(limiter_t* l);   /* open_source стоит в файле раньше самой функции */
+
 typedef struct {
   tsf* synth;
   tml_message* song;           /* первое событие (и память всего списка) */
@@ -235,6 +288,7 @@ typedef struct {
   /* 1.9: выравнивание громкости (PSRAM: в нём гистограмма ~1,3 КБ, а внутренняя память
    * дорога; нет памяти — без выравнивания), кадров под ограничителем, такты выхода. */
   zm_level_t* level;
+  limiter_t* limiter;          /* 1.10: PSRAM; NULL — ограничитель 1.9 (атака мгновенная) */
   uint64_t limited_frames;
   uint64_t cycles_output;
 } midi_t;
@@ -590,8 +644,10 @@ static inline float chorus_tap(const float* line, uint32_t index, float delay) {
   if (position < 0.0f) {
     position += (float)CHORUS_LENGTH;
   }
-  const uint32_t a = (uint32_t)position;
-  const float t = position - (float)a;
+  /* 1.10: position чуть меньше нуля (−0,0001) после «+ CHORUS_LENGTH» во float округляется ровно до
+   * CHORUS_LENGTH — это то же место, что 0 (линия — кольцо): без «& » читался отсчёт за линией. */
+  const uint32_t a = (uint32_t)position & (CHORUS_LENGTH - 1);
+  const float t = position - (float)(uint32_t)position;
   const uint32_t b = (a + 1) & (CHORUS_LENGTH - 1);
   return line[a] + (line[b] - line[a]) * t;
 }
@@ -1084,6 +1140,12 @@ static void* open_source(uint32_t file_size, const uint8_t* file) {
   if (m->level != NULL) {
     zm_level_init(m->level, RATE, 0.0f, LEVEL_MIN_DB);   /* сначала — громкость 1.8 */
   }
+  m->limiter = (limiter_t*)host->alloc(sizeof(limiter_t), ZM_MEM_PSRAM);
+  if (m->limiter != NULL) {
+    limiter_reset(m->limiter);
+  } else {
+    host->log("midi: no memory for the look-ahead limiter: instant limiter as in 1.9");
+  }
   m->pipelined = host->size >= offsetof(zm_host_t, worker_wait) + sizeof(host->worker_wait) &&
                  host->worker_start != NULL && host->worker_wait != NULL;
   m->voice_cap = m->voice_cap_min = MAX_VOICES;
@@ -1110,9 +1172,90 @@ static uint64_t event_frame(const tml_message* message) {
   return ((uint64_t)message->time * RATE / 1000) & ~(uint64_t)(EVENT_QUANTUM - 1);
 }
 
+/* Ограничитель — в начальное состояние: задержка пуста (тишина), усиление 1. Перемотка тоже
+ * сюда: иначе 5,8 мс прежнего места прозвучали бы после нового. */
+static void limiter_reset(limiter_t* l) {
+  memset(l, 0, sizeof(*l));
+  for (uint32_t i = 0; i < LIMIT_AHEAD; ++i) {
+    l->steps[i] = 1.0f;
+  }
+  l->steps_sum = (float)LIMIT_AHEAD;
+  l->need_seen = 1.0f;
+  l->held = 1.0f;
+  /* 10 дБ/с: за кадр усиление растёт в 10^(10 / 20 / 44100) = 1,0000261 раза. */
+  l->recover = powf(10.0f, LIMIT_RELEASE_DB / 20.0f / (float)RATE);
+}
+
+/* Кадр (yl, yr) — в ограничитель; на его место — кадр, пришедший LIMIT_AHEAD − 1 кадров назад, уже с
+ * усилением. Возвращает это усиление (меньше 1 — ограничитель работает). */
+static float limiter_step(limiter_t* l, float* yl, float* yr) {
+  /* 1. Пик кадра и пик окна упреждения: текущий кусок и LIMIT_BLOCKS прошлых (окно чуть длиннее
+   *    LIMIT_AHEAD — лишние старые кадры делают усиление только осторожнее). */
+  const float al = *yl < 0.0f ? -*yl : *yl, ar = *yr < 0.0f ? -*yr : *yr;
+  const float peak = al > ar ? al : ar;
+  if (peak > l->block_max) {
+    l->block_max = peak;
+  }
+  const float window = l->block_max > l->past_peak ? l->block_max : l->past_peak;
+  /* 2. Нужное усиление — потолок / пик окна (деление — только когда пик окна сменился). */
+  if (window != l->window_seen) {
+    l->window_seen = window;
+    l->need_seen = window > LIMIT_LEVEL ? LIMIT_LEVEL / window : 1.0f;
+  }
+  /* 3. Удержание и отпускание: ниже нужного — сразу (рампу даст среднее, шаг 5), иначе 100 мс
+   *    держится, потом растёт на 10 дБ/с, но не выше нужного. */
+  float held = l->held;
+  if (l->need_seen < held) {
+    held = l->need_seen;
+    l->hold_left = LIMIT_HOLD;
+  } else if (l->hold_left != 0) {
+    --l->hold_left;
+  } else {
+    held *= l->recover;
+    if (held > l->need_seen) {
+      held = l->need_seen;
+    }
+  }
+  l->held = held;
+  /* 4. Среднее за LIMIT_AHEAD кадров: сумма кольца — прибавить новое, вычесть ушедшее. */
+  const uint32_t pos = l->pos;
+  l->steps_sum += held - l->steps[pos];
+  l->steps[pos] = held;
+  const float gain = l->steps_sum * (1.0f / (float)LIMIT_AHEAD);
+  /* 5. Кадр — в задержку, наружу — кадр LIMIT_AHEAD − 1 назад с этим усилением. */
+  float* const in = l->delay + 2 * pos;
+  in[0] = *yl, in[1] = *yr;
+  const uint32_t next = (pos + 1) & (LIMIT_AHEAD - 1);
+  const float* const out = l->delay + 2 * next;
+  *yl = out[0] * gain, *yr = out[1] * gain;
+  l->pos = next;
+  if (next == 0) {
+    /* Раз за круг сумма — заново: иначе ошибки округления копились бы часами. */
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < LIMIT_AHEAD; ++i) {
+      sum += l->steps[i];
+    }
+    l->steps_sum = sum;
+  }
+  if (++l->block_fill == LIMIT_BLOCK) {
+    /* Кусок кончился: его пик — в кольцо (самый старый уходит), пик прошлых кусков — заново. */
+    l->block_peak[l->block_pos] = l->block_max;
+    l->block_pos = (l->block_pos + 1) % LIMIT_BLOCKS;
+    float past = 0.0f;
+    for (uint32_t i = 0; i < LIMIT_BLOCKS; ++i) {
+      past = l->block_peak[i] > past ? l->block_peak[i] : past;
+    }
+    l->past_peak = past;
+    l->block_max = 0.0f;
+    l->block_fill = 0;
+  }
+  return gain;
+}
+
 /* Выход: постоянная составляющая прочь, общая громкость (к цели линейно за кусок), замер и
  * выравнивание громкости (1.9), затухание в конце песни, связанный стереоограничитель
- * (огибающая — пик большего канала, отпускание LIMIT_RELEASE; |отсчёт| не выше LIMIT_LEVEL).
+ * (1.10 — с упреждением и удержанием, limiter_step; без его памяти — как в 1.9: огибающая — пик
+ * большего канала, отпускание LIMIT_RELEASE). |отсчёт| не выше LIMIT_LEVEL.
  * Усиление выравнивания идёт за кусок линейно от прежнего к найденному замером к началу куска:
  * оно меняется не быстрее 0,5 дБ/с, и отставание на кусок не слышно. */
 static void output_stage(midi_t* m, float* out, uint32_t frames) {
@@ -1120,6 +1263,7 @@ static void output_stage(midi_t* m, float* out, uint32_t frames) {
   float master = m->master;
   const float step = (m->master_target - master) / (float)frames;
   zm_level_t* const level = m->level;
+  limiter_t* const limiter = m->limiter;
   float gain = 1.0f, gain_step = 0.0f;
   if (level != NULL) {
     const float to = zm_level_gain_to(level);
@@ -1148,14 +1292,20 @@ static void output_stage(midi_t* m, float* out, uint32_t frames) {
     } else if (m->faded) {
       yl = yr = 0.0f;
     }
-    const float al = yl < 0.0f ? -yl : yl, ar = yr < 0.0f ? -yr : yr;
-    const float peak = al > ar ? al : ar;
-    const float decayed = m->limit_env * LIMIT_RELEASE;
-    m->limit_env = peak > decayed ? peak : decayed;
-    if (m->limit_env > LIMIT_LEVEL) {
-      const float limit = LIMIT_LEVEL / m->limit_env;
-      yl *= limit, yr *= limit;
-      ++m->limited_frames;
+    if (limiter != NULL) {
+      if (limiter_step(limiter, &yl, &yr) < 1.0f) {
+        ++m->limited_frames;
+      }
+    } else {
+      const float al = yl < 0.0f ? -yl : yl, ar = yr < 0.0f ? -yr : yr;
+      const float peak = al > ar ? al : ar;
+      const float decayed = m->limit_env * LIMIT_RELEASE;
+      m->limit_env = peak > decayed ? peak : decayed;
+      if (m->limit_env > LIMIT_LEVEL) {
+        const float limit = LIMIT_LEVEL / m->limit_env;
+        yl *= limit, yr *= limit;
+        ++m->limited_frames;
+      }
     }
     out[2 * i] = yl, out[2 * i + 1] = yr;
   }
@@ -1307,6 +1457,9 @@ static int seek(void* instance, int32_t delta, uint32_t* file_offset) {
   effects_clear(&m->effects);
   if (m->level != NULL) {
     zm_level_discontinuity(m->level);          /* усиление остаётся, замер — без старого места */
+  }
+  if (m->limiter != NULL) {
+    limiter_reset(m->limiter);                 /* задержка 5,8 мс — без старого места */
   }
   m->master = m->master_target = 1.0f;
   reset_channels(m, MODE_GM);                  /* каналы — как в начале песни */
@@ -1481,6 +1634,9 @@ static void close_source(void* instance) {
   if (m->level != NULL) {
     host->free(m->level);
   }
+  if (m->limiter != NULL) {
+    host->free(m->limiter);
+  }
   host->free(m);
 }
 
@@ -1493,7 +1649,7 @@ int main(int argc, char* argv[]) {
   table.abi_major = ZM_SOURCE_ABI_MAJOR;
   table.abi_minor = ZM_SOURCE_ABI_MINOR;
   table.name = "midi";
-  table.version = "1.9";
+  table.version = "1.10";
   table.extensions = "MID RMI";
   table.input = ZM_INPUT_WHOLE;
   table.keeps_file = 0;

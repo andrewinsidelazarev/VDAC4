@@ -1512,6 +1512,29 @@ class PlayerHostTest(unittest.TestCase):
         ratio = energy(right_both, 0.5, 1.5) / energy(right_alone, 0.5, 1.5)
         self.assertLess(ratio, 0.8, f'справа убавлено тем же усилением: {ratio}')
 
+    def test_midi_limiter_does_not_clip_tops(self) -> None:
+        # MIDI.ELF 1.10: ограничитель с упреждением (5,8 мс) и удержанием (100 мс). В 1.9 атака была
+        # мгновенной: каждый отсчёт выше прежнего пика вставал ровно на потолок, и вершины волны
+        # срезались — по нескольку отсчётов подряд на потолке (у этой песни до 7, серий — сотни), а
+        # усиление дрожало с частотой нот: на ровных хвостах реверберации это слышно как хрип
+        # (12.12.2026, Robert Miles — Children). Теперь усиление опускается заранее и плавно: на
+        # потолок выходит только сама вершина, серий из трёх отсчётов нет, и звук не выше потолка.
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        loud = [(0, b'\xB0\x5B\x7F'), (0, b'\xC0\x44'), (0, b'\xB0\x07\x7F')]
+        for beat in range(12):                                       # аккорд гобоя из 16 нот каждые 0,5 с
+            loud += [(beat * 480, bytes([0x90, 48 + k, 0x7F])) for k in range(16)]
+            loud += [(beat * 480 + 400, bytes([0x80, 48 + k, 0x00])) for k in range(16)]
+        left, right = self.midi_pcm(loud)
+        ceiling = int(0.89 * 32767)                                  # LIMIT_LEVEL в 16 битах: 29162
+        self.assertLessEqual(max(max(abs(v) for v in left), max(abs(v) for v in right)), ceiling + 1)
+        self.assertGreater(max(abs(v) for v in left), ceiling - 300, 'ограничитель работает')
+        runs = run = 0
+        for value in left:
+            run = run + 1 if abs(value) >= ceiling - 1 else 0
+            runs += run == 3
+        self.assertEqual(runs, 0, 'серий из трёх отсчётов на потолке быть не должно (срезанные вершины)')
+
     def test_midi_song_loudness_is_levelled(self) -> None:
         # MIDI.ELF 1.9: громкость песни меряется по ходу (zm_level.h), и после 5 с звука усиление
         # плавно, по 0,5 дБ/с, подводит её к −12 LUFS. Тихий орган (громкость канала 20 из 127) к
