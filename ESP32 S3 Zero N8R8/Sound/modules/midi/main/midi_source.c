@@ -111,6 +111,20 @@
  * Hotel California, Personal Jesus): размах в окнах 0,5 с — 0,1–0,15 дБ (медиана), 0,85–1,0 дБ
  * (90 %); ограничитель режет больше 1 дБ 2,7–3,1 % времени. Цена — громкие места в среднем тише
  * на 1–3 дБ (с ограничителем они были громче, но качались). Страж — в памяти ограничителя (PSRAM).
+ *
+ * 1.12 — аудит MIDI (12.12.2026), всё замерено на архиве MIDI (каждый третий из 152 тыс. файлов):
+ *   1) CC94 по режиму. В XG посыл CC94 идёт в эффект Variation, а не в задержку GS: в 2721 XG-файле с
+ *      CC94 задержкой Variation была только у 653, у 1350 — другой эффект (зал, усилитель, фейзер…),
+ *      у 718 — вставка (CC94 не действует), а эхо 300/200 мс звучало у всех. У Robert Miles — Children
+ *      задержка в такт — 448/452 мс. Теперь (variation_route) в XG — по SysEx Variation: задержки
+ *      (Delay L,C,R, Delay L,R, Echo, Cross Delay) — эхо со временем и обратной связью из параметров,
+ *      ревербераторы (Hall, Room…) — посыл в реверберацию, хорусы (Chorus, Celeste…) — в хорус, прочее
+ *      и вставка — ничего. После сброса GM/GM2 CC94 не действует (в GM он не задан); в GS и без сброса —
+ *      эхо, как прежде. Линия эха — по самой долгой задержке песни (до 1,5 с), прежде 0,3 с.
+ *   2) XG Part Mode (SysEx 08 pp 07): партия ударных без банка 127 (110 из 50 тыс. файлов) звучала
+ *      мелодическим инструментом.
+ *   3) В синтезаторе (components/tsf): огибающая — до −96 дБ за время стадии (было −80), голоса с
+ *      огибающей ниже −94 дБ, которая уже не поднимется, освобождают место.
  */
 #include <stddef.h>
 #include <string.h>
@@ -178,12 +192,17 @@ static const uint16_t allpass_lengths[ALLPASSES] = {556, 441, 341, 225};
 #define CHORUS_RATE (0.5f / RATE)
 #define CHORUS_LEVEL 0.8f
 
-/* Эхо: слева 300 мс, справа 200 мс, обратная связь 0,35 с затуханием высоких. */
+/* Эхо: слева 300 мс, справа 200 мс, обратная связь 0,35 с затуханием высоких (GS и без сброса). XG
+ * (1.12) — по SysEx Variation: времена и обратная связь из параметров, линия — до ECHO_MAX. */
 #define ECHO_LENGTH 13312
 #define ECHO_LEFT 13230
 #define ECHO_RIGHT 8820
 #define ECHO_FEEDBACK 0.35f
 #define ECHO_LEVEL 0.7f
+#define ECHO_MAX (RATE * 3 / 2 + 64)   /* 1.12: самая длинная линия эха — 1,5 с (XG: до 1486 мс) */
+
+/* Куда идёт посыл CC94 (1.12, variation_route). */
+enum { ROUTE_ECHO, ROUTE_NONE, ROUTE_REVERB, ROUTE_CHORUS };
 
 /* Эффект без посылов дольше своего хвоста (ниже -60 дБ) — не считать; его задержки
  * один раз обнуляются. Реверберация: обратная связь 0,84 на ~30 мс — 1,3 с; хорус —
@@ -212,6 +231,11 @@ typedef struct {
   float* echo;                 /* моно-задержка эха */
   uint32_t echo_index;
   float echo_low;              /* затухание высоких в обратной связи */
+  /* 1.12: длина линии эха (по песне), отводки слева, справа и обратной связи (кадров), обратная связь
+   * (знак — фаза, XG), куда идёт посыл CC94 (ROUTE_*). */
+  uint32_t echo_length, echo_left, echo_right, echo_back;
+  float echo_feedback;
+  uint8_t route;
   float* memory;               /* всё одним блоком в PSRAM */
   /* Кадров без посылов подряд: дольше *_IDLE — эффект молчит и не считается. */
   uint32_t reverb_idle, chorus_idle, echo_idle;
@@ -300,6 +324,12 @@ typedef struct {
    * сдвиг тональности GS, общая настройка (полутоны), общая громкость (сейчас и цель). */
   uint8_t mode;
   uint8_t msb[CHANNELS], program[CHANNELS], gs_drum[CHANNELS];
+  /* 1.12: был сброс GM/GM2 (CC94 не действует); режим партий XG (ударные — не 0); Variation XG — тип
+   * (MSB), подключение (1 — системное), параметры 1..10. */
+  uint8_t gm_reset;
+  uint8_t xg_drum[CHANNELS];
+  uint8_t xg_var_type, xg_var_connect;
+  uint16_t xg_var_param[10];
   int8_t key_shift;
   float master_coarse, master_fine;
   float master, master_target;
@@ -516,8 +546,32 @@ static void song_title(const uint8_t* smf, uint32_t size, char* out, size_t out_
 
 /* --- эффекты ------------------------------------------------------------- */
 
-static int effects_open(effects_t* e) {
-  size_t total = CHORUS_LENGTH + ECHO_LENGTH;
+/* Сколько отсчётов на линию эха: ECHO_LENGTH, а если песня задаёт XG-задержки длиннее — по самой
+ * длинной, до ECHO_MAX. Времена задержек — параметры 1..4 Variation, пока тип — задержка (5..8; XG по
+ * умолчанию — 5, Delay L,C,R): у ревербераторов и прочих эффектов эти параметры — не времена. */
+static uint32_t echo_length_for(const tml_message* song) {
+  uint32_t longest = 0;
+  uint8_t type = 5;
+  for (const tml_message* e = song; e != NULL; e = e->next) {
+    if (e->type == TML_SYSTEM_EXCLUSIVE && e->channel == TML_SYSEX_XG_VARIATION_TYPE) {
+      type = (uint8_t)(e->key & 0x7F);
+    } else if (e->type == TML_SYSTEM_EXCLUSIVE && type >= 5 && type <= 8 &&
+               e->channel >= TML_SYSEX_XG_VARIATION_P1 && e->channel <= TML_SYSEX_XG_VARIATION_P1 + 3) {
+      const uint32_t tenths = ((uint32_t)(e->key & 0x7F) << 7) | (uint32_t)(e->velocity & 0x7F);
+      longest = tenths > longest ? tenths : longest;
+    }
+  }
+  uint32_t frames = longest * (RATE / 10) / 1000 + 64;          /* 0,1 мс → кадры, с запасом */
+  frames = frames > ECHO_LENGTH ? frames : ECHO_LENGTH;
+  return frames < ECHO_MAX ? frames : ECHO_MAX;
+}
+
+static int effects_open(effects_t* e, uint32_t echo_length) {
+  e->echo_length = echo_length;
+  e->echo_left = ECHO_LEFT, e->echo_right = ECHO_RIGHT, e->echo_back = ECHO_LEFT;
+  e->echo_feedback = ECHO_FEEDBACK;
+  e->route = ROUTE_ECHO;
+  size_t total = CHORUS_LENGTH + echo_length;
   for (int i = 0; i < COMBS; ++i) {
     total += 2u * comb_lengths[i] + SPREAD;
   }
@@ -710,10 +764,21 @@ static int effect_needed(uint32_t* idle, const float* bus, uint32_t frames, uint
 
 /* Шины посылов куска — через эффекты, прибавить к out (стерео). Шины лежат
  * подряд с шагом frames: так их кладёт tsf_render_float_sends. */
-static void effects_process(effects_t* e, const float* sends, float* out, uint32_t frames) {
-  const float* reverb = sends;
-  const float* chorus = sends + frames;
-  const float* echo = sends + 2 * frames;
+static void effects_process(effects_t* e, float* sends, float* out, uint32_t frames) {
+  float* const reverb = sends;
+  float* const chorus = sends + frames;
+  float* const echo = sends + 2 * frames;
+  /* 1.12: посыл CC94 — не в эхо (XG Variation — реверберация или хорус, вставка, сброс GM): шина эха
+   * прибавляется к их шине или пропадает и сама молчит. */
+  if (e->route != ROUTE_ECHO) {
+    float* const into = e->route == ROUTE_REVERB ? reverb : (e->route == ROUTE_CHORUS ? chorus : NULL);
+    for (uint32_t i = 0; i < frames; ++i) {
+      if (into != NULL) {
+        into[i] += echo[i];
+      }
+      echo[i] = 0.0f;
+    }
+  }
   if (effect_needed(&e->reverb_idle, reverb, frames, REVERB_IDLE, e->memory,
                     (size_t)(e->chorus - e->memory))) {
     /* Реверберация: вход куска, 8 гребёнок на сторону — сумма, 4 фазовращателя — на месте.
@@ -771,28 +836,33 @@ static void effects_process(effects_t* e, const float* sends, float* out, uint32
     e->cycles_chorus += cycle_count() - start;
     e->frames_chorus += frames;
   }
-  if (effect_needed(&e->echo_idle, echo, frames, ECHO_IDLE, e->echo, ECHO_LENGTH)) {
-    /* Эхо: три указателя в линии (запись, отводки слева и справа) идут вместе, каждый
-     * перескакивает в начало на своём конце; затухание высоких — в регистре. */
+  if (effect_needed(&e->echo_idle, echo, frames, ECHO_IDLE, e->echo, e->echo_length)) {
+    /* Эхо: четыре указателя в линии (запись, отводки слева, справа и обратной связи) идут вместе,
+     * каждый перескакивает в начало на своём конце; затухание высоких — в регистре. Времена и
+     * обратная связь — e->echo_* (1.12: у XG — из SysEx Variation). */
     const uint32_t start = cycle_count();
+    const uint32_t length = e->echo_length, at = e->echo_index;
     float* const base = e->echo;
-    float* const end = base + ECHO_LENGTH;
-    float* w = base + e->echo_index;
-    const float* tl = e->echo_index >= ECHO_LEFT ? w - ECHO_LEFT : w + (ECHO_LENGTH - ECHO_LEFT);
-    const float* tr = e->echo_index >= ECHO_RIGHT ? w - ECHO_RIGHT : w + (ECHO_LENGTH - ECHO_RIGHT);
+    float* const end = base + length;
+    float* w = base + at;
+    const float* tl = at >= e->echo_left ? w - e->echo_left : w + (length - e->echo_left);
+    const float* tr = at >= e->echo_right ? w - e->echo_right : w + (length - e->echo_right);
+    const float* tb = at >= e->echo_back ? w - e->echo_back : w + (length - e->echo_back);
+    const float feedback = e->echo_feedback;
     float low = e->echo_low;
     float* o = out;
     for (uint32_t i = 0; i < frames; ++i) {
       const float tap_left = *tl;
       const float tap_right = *tr;
-      low += 0.4f * (tap_left - low);
-      *w = echo[i] + low * ECHO_FEEDBACK;
+      low += 0.4f * (*tb - low);
+      *w = echo[i] + low * feedback;
       o[0] += tap_left * ECHO_LEVEL;
       o[1] += tap_right * ECHO_LEVEL;
       o += 2;
       if (++w == end) w = base;
       if (++tl == end) tl = base;
       if (++tr == end) tr = base;
+      if (++tb == end) tb = base;
     }
     e->echo_index = (uint32_t)(w - base);
     e->echo_low = low;
@@ -880,7 +950,7 @@ static void split_block(midi_t* m, float* out, uint32_t frames) {
 
 /* Хвосты эффектов — в тишину (перемотка): иначе прежнее место звучит дальше. */
 static void effects_clear(effects_t* e) {
-  size_t total = CHORUS_LENGTH + ECHO_LENGTH;
+  size_t total = CHORUS_LENGTH + e->echo_length;
   for (int i = 0; i < COMBS; ++i) {
     total += 2u * comb_lengths[i] + SPREAD;
     e->comb[0][i].store = e->comb[1][i].store = 0.0f;
@@ -896,15 +966,16 @@ static void effects_clear(effects_t* e) {
 }
 
 /* Ударный ли канал: GS — назначение партии (SysEx Use for Rhythm Part, по умолчанию канал
- * 9); XG — банк 127 или 126 (наборы ударных и эффектов), канал 9 без банка; GM2 — банк 120
- * (121 — мелодический), иначе канал 9; GM — канал 9. */
+ * 9); XG — банк 127 или 126 (наборы ударных и эффектов), без банка — режим партии (SysEx Part Mode,
+ * 1.12; по умолчанию ударная — только партия канала 9); GM2 — банк 120 (121 — мелодический), иначе
+ * канал 9; GM — канал 9. */
 static int is_drum(const midi_t* m, int channel) {
   const uint8_t msb = m->msb[channel];
   switch (m->mode) {
     case MODE_GS:
       return m->gs_drum[channel] != 0;
     case MODE_XG:
-      return msb == 127 || msb == 126 || (channel == DRUMS && msb == 0);
+      return msb == 127 || msb == 126 || (msb == 0 && m->xg_drum[channel] != 0);
     case MODE_GM2:
       return msb == 120 || (channel == DRUMS && msb != 121);
     default:
@@ -941,9 +1012,15 @@ static void set_program(midi_t* m, int channel) {
 /* Каналы — как после сброса (начало песни, SysEx GM/GM2/GS/XG): программа 0, контроллеры
  * по умолчанию, ударный — канал 9; общие громкость и настройка — исходные. Голоса гаснут
  * быстро. */
+static void variation_route(midi_t* m);
+
 static void reset_channels(midi_t* m, int mode) {
   tsf_reset(m->synth);
   m->mode = (uint8_t)mode;
+  m->gm_reset = 0;
+  m->xg_var_type = 5;                             /* XG по умолчанию: Delay L,C,R вставкой — CC94 молчит */
+  m->xg_var_connect = 0;
+  memset(m->xg_var_param, 0, sizeof(m->xg_var_param));
   m->key_shift = 0;
   m->master_coarse = m->master_fine = 0.0f;
   m->master_target = 1.0f;
@@ -951,7 +1028,57 @@ static void reset_channels(midi_t* m, int mode) {
     m->msb[channel] = 0;
     m->program[channel] = 0;
     m->gs_drum[channel] = (uint8_t)(channel == DRUMS);
+    m->xg_drum[channel] = (uint8_t)(channel == DRUMS);
     set_program(m, channel);
+  }
+  variation_route(m);
+}
+
+/* Куда идёт посыл CC94 и с какими временами эхо (1.12). GS и без сброса — эхо 300/200 мс, как прежде;
+ * после сброса GM/GM2 — никуда; XG — по Variation: вставка — никуда; системная задержка — эхо, времена
+ * и обратная связь из параметров (0 — не задан: как у GS); ревербератор — в реверберацию, хорус — в
+ * хорус; прочие эффекты (усилитель, фейзер, эквалайзер…) MIDI.ELF не умеет — никуда. Параметры по
+ * типам (XG): Delay L,C,R — 1 левая, 2 правая, 4 обратной связи, 5 её уровень; Delay L,R — 1, 2, 3, 5;
+ * Echo — 1 левая, 3 правая, обратная связь от левой с уровнем 2; Cross Delay — 1, 2, уровень 3. Уровень
+ * обратной связи 1..127 — от −63 до +63 (64 — ноль), из 64. */
+static void variation_route(midi_t* m) {
+  effects_t* const e = &m->effects;
+  e->echo_left = ECHO_LEFT, e->echo_right = ECHO_RIGHT, e->echo_back = ECHO_LEFT;
+  e->echo_feedback = ECHO_FEEDBACK;
+  if (m->gm_reset) {
+    e->route = ROUTE_NONE;
+    return;
+  }
+  if (m->mode != MODE_XG) {
+    e->route = ROUTE_ECHO;
+    return;
+  }
+  const uint8_t type = m->xg_var_type;
+  if (!m->xg_var_connect) {
+    e->route = ROUTE_NONE;
+  } else if (type >= 5 && type <= 8) {
+    static const uint8_t left[4] = {1, 1, 1, 1}, right[4] = {2, 2, 3, 2}, back[4] = {4, 3, 1, 1}, level[4] = {5, 5, 2, 3};
+    const uint16_t* p = m->xg_var_param;
+    const int k = type - 5;
+    const uint32_t limit = e->echo_length > 1 ? e->echo_length - 1 : 1;
+    #define ECHO_TAP(n, fallback) (p[(n) - 1] != 0 ? (uint32_t)p[(n) - 1] * (RATE / 10) / 1000 : (fallback))
+    uint32_t l = ECHO_TAP(left[k], ECHO_LEFT), r = ECHO_TAP(right[k], ECHO_RIGHT), b = ECHO_TAP(back[k], l);
+    #undef ECHO_TAP
+    e->echo_left = l == 0 ? 1 : (l < limit ? l : limit);
+    e->echo_right = r == 0 ? 1 : (r < limit ? r : limit);
+    e->echo_back = b == 0 ? 1 : (b < limit ? b : limit);
+    const uint16_t fb = p[level[k] - 1];
+    if (fb != 0) {
+      const float f = ((float)(fb & 0x7F) - 64.0f) / 64.0f;
+      e->echo_feedback = f > 0.9f ? 0.9f : (f < -0.9f ? -0.9f : f);
+    }
+    e->route = ROUTE_ECHO;
+  } else if ((type >= 1 && type <= 4) || (type >= 9 && type <= 0x13)) {
+    e->route = ROUTE_REVERB;                        /* Hall, Room, Stage, Plate, ER, Gate, White Room… */
+  } else if (type >= 0x41 && type <= 0x44) {
+    e->route = ROUTE_CHORUS;                        /* Chorus, Celeste, Flanger, Symphonic */
+  } else {
+    e->route = ROUTE_NONE;
   }
 }
 
@@ -984,9 +1111,13 @@ static void sysex(midi_t* m, const tml_message* message, int notes) {
   switch (message->channel) {
     case TML_SYSEX_GM_ON:
       reset_channels(m, MODE_GM);
+      m->gm_reset = 1;                              /* 1.12: в GM CC94 не задан — эха нет */
+      variation_route(m);
       break;
     case TML_SYSEX_GM2_ON:
       reset_channels(m, MODE_GM2);
+      m->gm_reset = 1;
+      variation_route(m);
       break;
     case TML_SYSEX_GS_RESET:
       reset_channels(m, MODE_GS);
@@ -1021,9 +1152,30 @@ static void sysex(midi_t* m, const tml_message* message, int notes) {
       m->mode = MODE_GS;                          /* назначение партии — признак GS */
       m->gs_drum[channel] = (uint8_t)(message->velocity != 0);
       set_program(m, channel);
+      variation_route(m);                         /* 1.12: режим сменился — и посыл CC94 */
       break;
     }
+    case TML_SYSEX_XG_PART_MODE: {                  /* 1.12: партия XG — ударная или обычная */
+      const int channel = message->key & 15;
+      m->xg_drum[channel] = (uint8_t)(message->velocity != 0);
+      set_program(m, channel);
+      break;
+    }
+    case TML_SYSEX_XG_VARIATION_TYPE:
+      m->xg_var_type = (uint8_t)(message->key & 0x7F);
+      memset(m->xg_var_param, 0, sizeof(m->xg_var_param));   /* смена типа — параметры по умолчанию */
+      variation_route(m);
+      break;
+    case TML_SYSEX_XG_VARIATION_CONNECT:
+      m->xg_var_connect = (uint8_t)(message->key != 0);
+      variation_route(m);
+      break;
     default:
+      if (message->channel >= TML_SYSEX_XG_VARIATION_P1 && message->channel <= TML_SYSEX_XG_VARIATION_P10) {
+        m->xg_var_param[message->channel - TML_SYSEX_XG_VARIATION_P1] =
+            (uint16_t)(((message->key & 0x7F) << 7) | (message->velocity & 0x7F));
+        variation_route(m);
+      }
       break;
   }
 }
@@ -1152,7 +1304,8 @@ static void* open_source(uint32_t file_size, const uint8_t* file) {
     return NULL;
   }
   tsf_set_output(m->synth, TSF_STEREO_INTERLEAVED, RATE, GAIN_DB);
-  if (!tsf_set_max_voices(m->synth, MAX_VOICES + RESERVE_VOICES) || !effects_open(&m->effects)) {
+  if (!tsf_set_max_voices(m->synth, MAX_VOICES + RESERVE_VOICES) ||
+      !effects_open(&m->effects, echo_length_for(m->song))) {
     close_source(m);
     return NULL;
   }
@@ -1742,7 +1895,7 @@ int main(int argc, char* argv[]) {
   table.abi_major = ZM_SOURCE_ABI_MAJOR;
   table.abi_minor = ZM_SOURCE_ABI_MINOR;
   table.name = "midi";
-  table.version = "1.11";
+  table.version = "1.12";
   table.extensions = "MID RMI";
   table.input = ZM_INPUT_WHOLE;
   table.keeps_file = 0;

@@ -70,7 +70,13 @@ enum TMLSysexKind
 	TML_SYSEX_MASTER_FINE,     // общая точная настройка: pitch_bend, 8192 — 0, ±1 полутон
 	TML_SYSEX_MASTER_COARSE,   // общая грубая настройка: key — полутоны + 64
 	TML_SYSEX_KEY_SHIFT,       // GS Master Key Shift: key — полутоны + 64 (мелодические партии)
-	TML_SYSEX_GS_RHYTHM        // GS Use for Rhythm Part: key — канал, velocity — 0 (нет), 1, 2 (набор)
+	TML_SYSEX_GS_RHYTHM,       // GS Use for Rhythm Part: key — канал, velocity — 0 (нет), 1, 2 (набор)
+	// VDAC4 (MIDI.ELF 1.12): эффект Variation XG — его посыл CC94 (у MIDI.ELF — эхо).
+	TML_SYSEX_XG_VARIATION_TYPE,    // тип: key — MSB (5 Delay L,C,R, 6 Delay L,R, 7 Echo, 8 Cross Delay…), velocity — LSB
+	TML_SYSEX_XG_VARIATION_CONNECT, // подключение: key — 0 (вставка: CC94 не действует), 1 (системный)
+	TML_SYSEX_XG_PART_MODE,         // режим партии XG: key — партия (канал) 0..15, velocity — 0 обычная, 1..5 ударные
+	TML_SYSEX_XG_VARIATION_P1,      // параметры 1..10 Variation: key — MSB, velocity — LSB (значение MSB·128 + LSB);
+	TML_SYSEX_XG_VARIATION_P10 = TML_SYSEX_XG_VARIATION_P1 + 9 // у задержек — время в 0,1 мс
 };
 
 // Midi controller numbers
@@ -332,6 +338,19 @@ static int tml_sysex_kind(const unsigned char* d, int n, int* a, int* b)
 	{
 		if (d[5] == 0x7E && d[6] == 0x00) return TML_SYSEX_XG_ON;
 		if (d[5] == 0x04) { *a = d[6] * 16383 / 127; return TML_SYSEX_MASTER_VOLUME; }
+	}
+	// VDAC4 (MIDI.ELF 1.12): Variation XG (адреса 02 01 40.., 02 01 5A) и режим партии (08 pp 07).
+	// Параметр Variation — два байта данных (MSB, LSB) с адреса 42 + 2·(n − 1), n = 1..10.
+	if (n >= 7 && d[0] == 0x43 && (d[1] & 0xF0) == 0x10 && d[2] == 0x4C)
+	{
+		if (n == 8 && d[3] == 0x02 && d[4] == 0x01 && d[5] == 0x40) { *a = d[6]; *b = d[7]; return TML_SYSEX_XG_VARIATION_TYPE; }
+		if (n == 8 && d[3] == 0x02 && d[4] == 0x01 && d[5] >= 0x42 && d[5] <= 0x54 && !(d[5] & 1))
+		{
+			*a = d[6]; *b = d[7];
+			return TML_SYSEX_XG_VARIATION_P1 + (d[5] - 0x42) / 2;
+		}
+		if (n == 7 && d[3] == 0x02 && d[4] == 0x01 && d[5] == 0x5A) { *a = d[6]; return TML_SYSEX_XG_VARIATION_CONNECT; }
+		if (n == 7 && d[3] == 0x08 && d[4] < 16 && d[5] == 0x07) { *a = d[4]; *b = d[6]; return TML_SYSEX_XG_PART_MODE; }
 	}
 	return 0;
 }

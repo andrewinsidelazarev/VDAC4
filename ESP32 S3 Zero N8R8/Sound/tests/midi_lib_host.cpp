@@ -1127,6 +1127,46 @@ bool tml_messages_in_one_block() {
 
 }  // namespace
 
+// --- MIDI.ELF 1.12 ------------------------------------------------------------------------
+
+enum { G_DECAY_VOL = 36, G_SUSTAIN_VOL = 37, G_RELEASE_VOL = 38 };
+
+// Отпускание 1 с: за половину его огибающая — минус 48 дБ (за всё время — минус 96, как у FluidSynth).
+// До 1.12 — минус 40 (80 дБ за время стадии): все спады и отпускания тянулись на 20 % дольше.
+bool envelope_release_96db() {
+  tsf* f = simple_bank(looped_zone({{G_RELEASE_VOL, 0}}));
+  if (!check(f != nullptr, "банк не загрузился")) return false;
+  float out[2 * 64], sends[3 * 64];
+  tsf_channel_note_on(f, 0, 60, 1.0f);
+  tsf_voice* v = voice_of(f, 60);
+  tsf_render_float_sends(f, out, sends, 64);
+  tsf_channel_note_off(f, 0, 60);
+  for (int i = 0; i < 344; ++i) tsf_render_float_sends(f, out, sends, 64);   // 22016 кадров, ~0,5 с
+  const float db = v != nullptr ? 20.0f * std::log10(std::max(v->ampenv.level, 1e-12f)) : 0.0f;
+  tsf_close(f);
+  return check(v != nullptr && close_to(db, -47.9f, 0.6f), "через 0,5 с отпускания " + std::to_string(db) + " дБ");
+}
+
+// Спад 0,1 с к удержанию 144 дБ (громкость «в ноль», как у фортепиано и щипковых банка): через 0,25 с
+// голос свободен (1.12; прежде он занимал место до отпускания клавиши). Через 0,05 с он ещё звучит, а
+// с удержанием 60 дБ (огибающая 0,001) — живёт.
+bool silent_voice_freed() {
+  tsf* f = simple_bank(looped_zone({{G_DECAY_VOL, uint16_t(-3986)}, {G_SUSTAIN_VOL, 1440}}));
+  tsf* g = simple_bank(looped_zone({{G_DECAY_VOL, uint16_t(-3986)}, {G_SUSTAIN_VOL, 600}}));
+  if (!check(f != nullptr && g != nullptr, "банк не загрузился")) return false;
+  float out[2 * 64], sends[3 * 64];
+  tsf_channel_note_on(f, 0, 60, 1.0f);
+  tsf_channel_note_on(g, 0, 60, 1.0f);
+  for (int i = 0; i < 35; ++i) tsf_render_float_sends(f, out, sends, 64), tsf_render_float_sends(g, out, sends, 64);
+  const int early = tsf_active_voice_count(f);
+  for (int i = 0; i < 137; ++i) tsf_render_float_sends(f, out, sends, 64), tsf_render_float_sends(g, out, sends, 64);
+  const int late_f = tsf_active_voice_count(f), late_g = tsf_active_voice_count(g);
+  tsf_close(f);
+  tsf_close(g);
+  return check(early == 1, "через 0,05 с голоса нет") && check(late_f == 0, "затихший голос не освобождён") &&
+         check(late_g == 1, "голос с удержанием 60 дБ снят");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);   // при падении вывод до него не теряется
   report("tml_format1_merge_keeps_every_track", tml_format1_merge_keeps_every_track());
@@ -1173,5 +1213,7 @@ int main() {
   report("tml_sysex_events", tml_sysex_events());
   report("tml_many_tracks_fast", tml_many_tracks_fast());
   report("sf2_out_of_memory_is_clean", sf2_out_of_memory_is_clean());
+  report("envelope_release_96db", envelope_release_96db());
+  report("silent_voice_freed", silent_voice_freed());
   return g_failures ? 1 : 0;
 }

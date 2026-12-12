@@ -1112,6 +1112,9 @@ struct Status {
 // --ui-open 1: каждый AUDIO_STATUS — с телом плагина «окно открыто»: экран Tang (--ui 1) показан
 // и держит свою память, пока её не попросит декодер (PLAYER 1.31)
 bool uiOpen = false;
+// --ui-open-at МС (module): окно плагина открывается только после стольких мс звука — экран просит
+// память посреди песни (PLAYER 1.52: ресурс играющего файла он не освобождает).
+int uiOpenAt = 0;
 
 Status status() {
   static const std::vector<uint8_t> openBody = {1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0,
@@ -1404,6 +1407,7 @@ int main(int argc, char** argv) {
       else if (key == "--no-net") noNet = atoi(value);
       else if (key == "--ui") uiOn = atoi(value);
       else if (key == "--ui-open") uiOpen = atoi(value) != 0;
+      else if (key == "--ui-open-at") uiOpenAt = atoi(value);
       else if (key == "--ui-block") uiFirst = readFile(value);
       else if (key == "--exit-ctrl-fails") exitCtrlFails = atoi(value);
       else if (key == "--cover-json") {
@@ -2227,6 +2231,10 @@ int main(int argc, char** argv) {
         s = status();
         if (s.state == 0 && (s.flags & 1)) {
           break;
+        }
+        if (uiOpenAt > 0 && !uiOpen && sinkFrames() >= static_cast<uint64_t>(uiOpenAt) * 44100 / 1000) {
+          uiOpen = true;
+          print("ui_opened_at_frames", static_cast<long long>(sinkFrames()));
         }
         if (pauseAt > 0 && !pausedOnce && sinkFrames() >= static_cast<uint64_t>(pauseAt) * 44100 / 1000) {
           pausedOnce = true;

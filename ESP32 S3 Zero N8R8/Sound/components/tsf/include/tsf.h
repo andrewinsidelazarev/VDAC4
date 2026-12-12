@@ -318,6 +318,16 @@ TSFDEF float tsf_channel_get_tuning(tsf* f, int channel);
 // Grace release time for quick voice off (avoid clicking noise)
 #define TSF_FASTRELEASETIME 0.01f
 
+// VDAC4 (MIDI.ELF 1.12): спад и отпускание огибающей громкости — экспонента, за время стадии она
+// опускается на 96 дБ (ln 10^(−96/20) = −11,0524), как у FluidSynth (FLUID_PEAK_ATTENUATION 960 сБ):
+// банки сведены под эту шкалу. Прежде было −9,226 (LinuxSampler) — 80 дБ за время стадии, и все
+// спады и отпускания тянулись на 20 % дольше, а в конце отпускания голос обрывался с −80 дБ.
+#define TSF_VOLENV_LN_RANGE (-11.0524f)
+// VDAC4 (MIDI.ELF 1.12): голос, у которого огибающая громкости ниже −94 дБ и уже не поднимется (спад к
+// уровню удержания ниже порога или само удержание), освобождает место. Решает одна огибающая, без
+// громкости ноты: громкость канала (CC7, CC11) может снова вырасти, и тихая сейчас нота стала бы слышна.
+#define TSF_SILENT_ENV 0.00002f
+
 // VDAC4: уступить ядро другим задачам в долгой работе (загрузка банка); по умолчанию — ничего.
 #ifndef TSF_REST
 #define TSF_REST() ((void)0)
@@ -1378,8 +1388,8 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 				e->level = 1.0f;
 				if (e->isAmpEnv)
 				{
-					// I don't truly understand this; just following what LinuxSampler does.
-					float mysterySlope = -9.226f / e->samplesUntilNextSegment;
+					// VDAC4 (1.12): за время спада — минус 96 дБ (TSF_VOLENV_LN_RANGE), было −80 (LinuxSampler).
+					float mysterySlope = TSF_VOLENV_LN_RANGE / e->samplesUntilNextSegment;
 					e->slope = TSF_EXPF(mysterySlope);
 					e->segmentIsExponential = TSF_TRUE;
 					if (e->parameters.sustain > 0.0f)
@@ -1413,8 +1423,8 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 			e->samplesUntilNextSegment = tsf_voice_envelope_release_samples(e, outSampleRate);
 			if (e->isAmpEnv)
 			{
-				// I don't truly understand this; just following what LinuxSampler does.
-				float mysterySlope = -9.226f / e->samplesUntilNextSegment;
+				// VDAC4 (1.12): за время отпускания — минус 96 дБ, как у спада.
+				float mysterySlope = TSF_VOLENV_LN_RANGE / e->samplesUntilNextSegment;
 				e->slope = TSF_EXPF(mysterySlope);
 				e->segmentIsExponential = TSF_TRUE;
 			}
@@ -2037,6 +2047,17 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 		}
 
 		if (posInt >= tmpSampleEnd || v->ampenv.segment == TSF_SEGMENT_DONE)
+		{
+			tsf_voice_kill(v);
+			return;
+		}
+		// VDAC4 (MIDI.ELF 1.12): затихший голос — прочь. У 45 % зон банка Creative 4M (фортепиано,
+		// щипковые, ударные) громкость спадает «в ноль» (удержание 96..144 дБ), но голос жил до
+		// отпускания клавиши (и педали): занимал место и такты, а когда заняты все 48, новой ноте
+		// отдавался слышный голос. Огибающая сейчас и уровень, к которому идёт спад, — оба ниже
+		// TSF_SILENT_ENV: голос не слышен и громче не станет.
+		if ((v->ampenv.segment == TSF_SEGMENT_DECAY || v->ampenv.segment == TSF_SEGMENT_SUSTAIN) &&
+		    v->ampenv.level < TSF_SILENT_ENV && v->ampenv.parameters.sustain < TSF_SILENT_ENV)
 		{
 			tsf_voice_kill(v);
 			return;

@@ -1257,6 +1257,24 @@ class PlayerHostTest(unittest.TestCase):
             self.assertEqual((r['open'], r['loaded_state']), ('1', str(STATE_PLAYING)))
             self.assertEqual(r['screen_loaded'], '1', 'с банком в 4 МБ экран остаётся')
 
+    def test_midi_screen_opened_mid_song_keeps_the_bank(self) -> None:
+        # PLAYER 1.52 (аудит MIDI 12.12.2026): окно плагина открылось посреди песни MIDI, а экрану Tang
+        # не хватило PSRAM. В 1.37–1.51 экран освобождал все ресурсы, и банк MIDI.SF2 уходил из-под
+        # синтезатора (ядро освобождает сразу) — синтезатор читал освобождённую память. Теперь ресурс
+        # играющего файла остаётся, экран ждёт, песня доигрывает.
+        song = pathlib.Path(r'E:\zx\Music\MIDI\hotel_california.mid')
+        bank = pathlib.Path(r'E:\zx\esp\soundfonts\creative4m\4gmgsmt.sf2')
+        if not song.is_file() or not bank.is_file():
+            self.skipTest(f'нет {song} или {bank}')
+        r = self.run_host('module', path=song, midi=1, bank=bank, psram=9_000_000, seconds=20)
+        room = int(r['psram_peak']) + 400_000          # песне хватает, экрану (720 КБ одним куском) — нет
+        r = self.run_host('module', path=song, midi=1, bank=bank, psram=room, seconds=20, ui=1,
+                          **{'ui-open-at': 3000})
+        self.assertIn('ui_opened_at_frames', r, 'окно открылось посреди песни')
+        self.assertEqual(r['bank_releases'], '0', 'банк играющей песни не освобождён')
+        self.assertIn('the screen waits', self.log)
+        self.assertGreaterEqual(int(r['pcm_frames']), 19 * RATE, 'песня играет дальше')
+
     def test_midi_seek(self) -> None:
         if not BANK.is_file():
             self.skipTest(f'нет {BANK}')
@@ -1298,6 +1316,55 @@ class PlayerHostTest(unittest.TestCase):
             left, right = self.midi_pcm([(0, send)] + hit)
             late[label] = energy(left, 0.28, 0.40)               # левое эхо — через 300 мс
         self.assertLess(late['dry'] * 10, late['echo'], late)
+
+    def test_midi_echo_follows_the_mode(self) -> None:
+        # MIDI.ELF 1.12: посыл CC94 — по режиму песни. GS и без сброса — эхо 300/200 мс, как прежде; после
+        # сброса GM эха нет (в GM CC94 не задан); в XG CC94 идёт в эффект Variation: после XG System On
+        # он вставкой (CC94 не действует), системная задержка Delay L,R — эхо со временами из SysEx
+        # (здесь слева 448 мс, справа 252 мс; у Robert Miles — Children 448/452 мс, в такт песни).
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        hit = [(10, b'\xB9\x5B\x00'), (10, b'\xB9\x5E\x7F'), (96, b'\x99\x4C\x7F'), (144, b'\x89\x4C\x00'),
+               (2016, b'\xB9\x07\x64')]                   # деревянная коробочка в 0,1 с, посыл эха 127
+        gm_on = b'\xF0\x05\x7E\x7F\x09\x01\xF7'
+        xg_on = b'\xF0\x08\x43\x10\x4C\x00\x00\x7E\x00\xF7'
+
+        def xg(address: int, *data: int) -> bytes:              # параметр эффекта XG 02 01 address
+            body = bytes([0x43, 0x10, 0x4C, 0x02, 0x01, address, *data, 0xF7])
+            return bytes([0xF0, len(body)]) + body
+
+        delay = [(1, xg_on), (2, xg(0x40, 0x06, 0x00)),           # тип: Delay L,R
+                 (3, xg(0x42, 0x23, 0x00)), (3, xg(0x44, 0x13, 0x58)),   # 448,0 и 252,0 мс (в 0,1 мс)
+                 (3, xg(0x4A, 0x00, 0x40)), (4, xg(0x5A, 0x01))]  # обратной связи нет, подключение системное
+        sound = {label: self.midi_pcm(setup + hit) for label, setup in
+                 (('plain', []), ('gm', [(1, gm_on)]), ('xg', [(1, xg_on)]), ('xg_delay', delay))}
+
+        def late(label: str, channel: int, start: float, end: float) -> float:
+            return energy(sound[label][channel], 0.1 + start, 0.1 + end)
+
+        self.assertGreater(late('plain', 0, 0.28, 0.40), 10 * late('gm', 0, 0.28, 0.40), 'после сброса GM эха нет')
+        self.assertGreater(late('plain', 0, 0.28, 0.40), 10 * late('xg', 0, 0.28, 0.40), 'XG: Variation вставкой — эха нет')
+        self.assertGreater(late('xg_delay', 0, 0.44, 0.52), 10 * late('xg', 0, 0.44, 0.52) + 1, 'XG: эхо слева через 448 мс')
+        self.assertGreater(late('xg_delay', 1, 0.24, 0.32), 10 * late('xg', 1, 0.24, 0.32) + 1, 'XG: эхо справа через 252 мс')
+        self.assertLess(late('xg_delay', 0, 0.28, 0.40), 2 * late('xg', 0, 0.28, 0.40) + 1, 'XG: эха 300 мс нет')
+
+    def test_midi_xg_part_mode_drums(self) -> None:
+        # MIDI.ELF 1.12: партия XG, назначенная ударной SysEx Part Mode (08 pp 07), без банка 127 звучит
+        # набором ударных, как канал 9; без назначения — мелодическим инструментом (прежде — всегда им).
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        xg_on = b'\xF0\x08\x43\x10\x4C\x00\x00\x7E\x00\xF7'
+        part_mode = b'\xF0\x08\x43\x10\x4C\x08\x00\x07\x01\xF7'        # партия 1 (канал 0) — ударные
+
+        def song(setup: list[tuple[int, bytes]], channel: int) -> list[int]:
+            events = [(0, xg_on)] + setup + [(10, bytes([0xC0 | channel, 0])), (10, bytes([0xB0 | channel, 0x5B, 0])),
+                                             (96, bytes([0x90 | channel, 38, 0x64])), (960, b'\xB0\x07\x64')]
+            left, right = self.midi_pcm(events)
+            return left + right
+
+        drums = song([], 9)
+        self.assertEqual(song([(1, part_mode)], 0), drums, 'партия XG, назначенная ударной')
+        self.assertNotEqual(song([], 0), drums, 'без назначения канал 0 — не ударные')
 
     def test_midi_chorus_spreads_the_channels(self) -> None:
         if not BANK.is_file():

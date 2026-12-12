@@ -37,6 +37,8 @@ constexpr uint32_t kCtrl = 0xC0 + 16U * PlayerOverlay::kOverlay;
 constexpr uint32_t kMem = 0x80000;
 
 const zm_core_t* core = nullptr;
+// 1.52: «экрану нет места, ресурсы файла остаются» уже в журнале (сброс — новый файл, screen_resume).
+bool noRoomSaid = false;
 // Выгрузка (1.42): оверлей выключен последней записью — задача экрана, если она ещё жива, в Tang
 // больше не пишет.
 volatile bool gone = false;
@@ -193,13 +195,19 @@ extern "C" uint32_t screen_tick(uint32_t now) {
               (unsigned)screen->stats().writeFails, (unsigned)screen->stats().noMemory);
   }
   // Экрану не хватило PSRAM (PLAYER 1.37): интерфейс — первым, ресурсы ESP (банк MIDI, ПЗУ OPL4,
-  // набор MWM) прочь все, на следующем шаге он возьмёт место. Плагин пришлёт нужный ресурс снова.
+  // набор MWM), которые открытому файлу не нужны, — прочь, на следующем шаге (через 1 с) он возьмёт
+  // место. С 1.52 ресурс играющего файла остаётся (player_release_unused): в 1.37–1.51 уходили все, и
+  // окно, открытое посреди MIDI, отнимало банк у синтезатора. Освобождать нечего — экран ждёт
+  // следующего файла; в журнал об этом — один раз на файл (повтор — каждую секунду).
   if (screen->stats().noMemory != misses && core->resource_release != nullptr) {
-    core->log("player: no room for the Tang screen, %u KB: all resources released",
-              (unsigned)(PlayerOverlay::kMemoryBytes / 1024));
-    core->resource_release(nullptr);
-    core->resource_release("MIDI.SF2");
-    core->resource_release("YRW801.ROM");
+    if (player_release_unused() != 0) {
+      core->log("player: no room for the Tang screen, %u KB: resources the open file does not use released",
+                (unsigned)(PlayerOverlay::kMemoryBytes / 1024));
+    } else if (!noRoomSaid) {
+      noRoomSaid = true;
+      core->log("player: no room for the Tang screen, %u KB: the open file's resources stay, the screen waits",
+                (unsigned)(PlayerOverlay::kMemoryBytes / 1024));
+    }
   }
   const bool tang = tangReady();
   if (tang != tangSeen) {
@@ -270,6 +278,7 @@ extern "C" int screen_yield(int midi, uint32_t wait_ms) {
 }
 
 extern "C" int screen_resume(int midi) {
+  noRoomSaid = false;
   if (suspended == kSuspendMidi && midi) {
     return 0;
   }

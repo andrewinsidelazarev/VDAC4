@@ -51,7 +51,11 @@
  * Память экрана (1.31): 0,7 МБ PSRAM одним куском. С 1.37 экран её не уступает никогда: при Tang
  * текстовое окно на Evo не нужно (пользователь 03.11.2026), а система однозадачная. Ресурсы ESP
  * (банк MIDI, ПЗУ OPL4, набор MWM), которые файлу не нужны, уходят сразу при его открытии
- * (release_for), экрану не хватило места — уходят все (screen.cpp); плагин пришлёт нужный.
+ * (release_for), экрану не хватило места — уходят и остальные ненужные (player_release_unused).
+ * С 1.52 ресурс играющего файла экран не трогает: в 1.37–1.51 он освобождал все ресурсы, и если
+ * окно открывалось посреди песни MIDI (экрану в этот миг не хватало PSRAM), банк уходил из-под
+ * синтезатора — тот читал освобождённую память (мусор в звуке или сбой ESP: ядро освобождает
+ * ресурс сразу, счётчика пользователей нет). Найдено аудитом MIDI 12.12.2026. Теперь экран ждёт.
  *
  * Спектр (1.38, view.c) считается в задаче декодера на ядре 0 — там же синтез MIDI: действительное
  * БПФ на 1024 — комплексным на 512 с разделением, порядок битов — таблицей, уровни экрана —
@@ -228,6 +232,8 @@ typedef struct {
   volatile int task_done;
   volatile int wants_rom;                 /* декодер искал ПЗУ OPL4, а его нет */
   char kit[13];                           /* набор волн MWM, который брал декодер */
+  /* Какие ресурсы нужны открытому файлу (1.52, release_for при AUDIO_OPEN): их экран не освобождает. */
+  volatile uint8_t need_midi, need_opl, need_sid;
   volatile uint32_t generation;           /* +1 на стоп и перемотку: недописанное — прочь */
   uint32_t buffer_target;
   int starving;
@@ -1975,6 +1981,7 @@ static void reply_open(int ok) {
  * нужный, когда понадобится: банк, набор и базу он шлёт до AUDIO_OPEN, ПЗУ — по флагу и открывает
  * файл заново. После stop_all: прежний декодер закрыт и ресурса уже не читает. */
 static void release_for(int midi, int opl, int sid) {
+  P->need_midi = (uint8_t)midi, P->need_opl = (uint8_t)opl, P->need_sid = (uint8_t)sid;
   if (core->resource_release == NULL) {
     return;
   }
@@ -1994,6 +2001,26 @@ static void release_for(int midi, int opl, int sid) {
       P->kit[0] = 0;
     }
   }
+}
+
+/* Экрану Tang не хватило PSRAM (screen.cpp, 1.52): прочь ресурсы, которые открытому файлу не нужны,
+ * — то же правило, что release_for при открытии. Ресурс играющего файла остаётся: его читает декодер,
+ * а ядро освобождает ресурс сразу. Выход: 1 — хоть один ресурс был и освобождён, 0 — нечего
+ * освобождать (экран подождёт следующего файла). Зовётся из задачи экрана. */
+int player_release_unused(void) {
+  if (core->resource_release == NULL || core->resource == NULL) {
+    return 0;
+  }
+  const uint8_t midi = P->need_midi, opl = P->need_opl, sid = P->need_sid;
+  const uint8_t* data = NULL;
+  size_t size = 0;
+  int freed = 0;
+  freed |= !midi && core->resource(MIDI_BANK, &data, &size) == ZM_OK;
+  freed |= !opl && core->resource(OPL4_ROM, &data, &size) == ZM_OK;
+  freed |= !opl && P->kit[0] != 0 && core->resource(P->kit, &data, &size) == ZM_OK;
+  freed |= !sid && core->resource(SID_BASE, &data, &size) == ZM_OK;
+  release_for(midi, opl, sid);
+  return freed;
 }
 
 /* --- поток с SD2 (1.47) ------------------------------------------------------------ */
@@ -3368,7 +3395,7 @@ int main(int argc, char* argv[]) {
   app.abi_major = ZM_APP_ABI_MAJOR;
   app.abi_minor = ZM_APP_ABI_MINOR;
   app.name = "player";
-  app.version = "1.51";
+  app.version = "1.52";
   app.command_first = AUDIO_VIEW;
   app.command_last = AUDIO_TAGS;
   app.start = start;

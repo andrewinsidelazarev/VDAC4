@@ -46,6 +46,9 @@ int screen_resume(int midi);
 
 /* Снимок для экрана (player.c): ZM_OK — есть. */
 int player_ui_model(zm_ui_model_t* model);
+/* Экрану не хватило PSRAM (player.c, 1.52): ресурсы, ненужные открытому файлу, — прочь; ресурс
+ * играющего файла остаётся. 1 — что-то освобождено, 0 — нечего. */
+int player_release_unused(void);
 
 #ifdef __cplusplus
 }
