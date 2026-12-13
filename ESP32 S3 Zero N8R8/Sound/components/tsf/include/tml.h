@@ -76,7 +76,12 @@ enum TMLSysexKind
 	TML_SYSEX_XG_VARIATION_CONNECT, // подключение: key — 0 (вставка: CC94 не действует), 1 (системный)
 	TML_SYSEX_XG_PART_MODE,         // режим партии XG: key — партия (канал) 0..15, velocity — 0 обычная, 1..5 ударные
 	TML_SYSEX_XG_VARIATION_P1,      // параметры 1..10 Variation: key — MSB, velocity — LSB (значение MSB·128 + LSB);
-	TML_SYSEX_XG_VARIATION_P10 = TML_SYSEX_XG_VARIATION_P1 + 9 // у задержек — время в 0,1 мс
+	TML_SYSEX_XG_VARIATION_P10 = TML_SYSEX_XG_VARIATION_P1 + 9, // у задержек — время в 0,1 мс
+	// VDAC4 (MIDI.ELF 1.13): системные реверберация и хорус — тип и параметры (прежде SysEx эффектов не брались).
+	TML_SYSEX_GS_EFFECT,       // GS 40 01 30..3F: key — младший байт адреса (30 макрос реверберации… 3F хорус → реверберация), velocity — значение
+	TML_SYSEX_XG_REVERB_TYPE,  // XG 02 01 00: key — MSB типа (01 Hall, 02 Room…), velocity — LSB (не пришёл — 0)
+	TML_SYSEX_XG_CHORUS_TYPE,  // XG 02 01 20: key — MSB (41 Chorus, 42 Celeste, 43 Flanger…), velocity — LSB
+	TML_SYSEX_XG_EFFECT        // XG 02 01 01..2F, кроме 20: key — адрес, velocity — значение (первый байт данных)
 };
 
 // Midi controller numbers
@@ -325,6 +330,9 @@ static int tml_sysex_kind(const unsigned char* d, int n, int* a, int* b)
 		if (d[5] == 0x00 && d[6] == 0x7F && d[7] == 0x00) return TML_SYSEX_GS_RESET;
 		if (d[5] == 0x00 && d[6] == 0x04) { *a = d[7] * 16383 / 127; return TML_SYSEX_MASTER_VOLUME; }
 		if (d[5] == 0x00 && d[6] == 0x05) { *a = d[7]; return TML_SYSEX_KEY_SHIFT; }
+		// VDAC4 (MIDI.ELF 1.13): системные реверберация и хорус (40 01 30..3F) — по одному байту данных (так шлют
+		// почти все песни: пачку из нескольких байтов — 35 файлов из 50 686 архива, берётся первый байт).
+		if (n >= 9 && d[5] == 0x01 && d[6] >= 0x30 && d[6] <= 0x3F) { *a = d[6]; *b = d[7]; return TML_SYSEX_GS_EFFECT; }
 		if ((d[5] & 0xF0) == 0x10 && d[6] == 0x15)
 		{
 			// Партия x: 0 — десятая (канал 9), 1..9 — каналы 0..8, A..F — каналы 10..15.
@@ -351,6 +359,23 @@ static int tml_sysex_kind(const unsigned char* d, int n, int* a, int* b)
 		}
 		if (n == 7 && d[3] == 0x02 && d[4] == 0x01 && d[5] == 0x5A) { *a = d[6]; return TML_SYSEX_XG_VARIATION_CONNECT; }
 		if (n == 7 && d[3] == 0x08 && d[4] < 16 && d[5] == 0x07) { *a = d[4]; *b = d[6]; return TML_SYSEX_XG_PART_MODE; }
+		// VDAC4 (MIDI.ELF 1.13): системные реверберация (02 01 00..1F) и хорус (02 01 20..2F). Тип — два байта (MSB,
+		// LSB; пришёл один MSB — LSB 0), прочие параметры — по байту.
+		if (d[3] == 0x02 && d[4] == 0x01 && (d[5] == 0x00 || d[5] == 0x20))
+		{
+			*a = d[6]; *b = n >= 8 ? d[7] : 0;
+			return d[5] == 0x00 ? TML_SYSEX_XG_REVERB_TYPE : TML_SYSEX_XG_CHORUS_TYPE;
+		}
+		if (d[3] == 0x02 && d[4] == 0x01 && d[5] <= 0x2F) { *a = d[5]; *b = d[6]; return TML_SYSEX_XG_EFFECT; }
+	}
+	// VDAC4 (MIDI.ELF 1.13): пачка XG (Bulk Dump, 43 0n 4C, число байтов, адрес 02 01 00 или 02 01 20, данные, сумма) —
+	// из неё только тип реверберации или хоруса: одно событие несёт одно значение (пачкой шлют ~240 файлов из
+	// 50 686 архива, прочие — по одному параметру).
+	if (n >= 11 && d[0] == 0x43 && (d[1] & 0xF0) == 0x00 && d[2] == 0x4C && d[5] == 0x02 && d[6] == 0x01 &&
+	    (d[7] == 0x00 || d[7] == 0x20) && ((d[3] << 7) | d[4]) >= 2)
+	{
+		*a = d[8]; *b = d[9];
+		return d[7] == 0x00 ? TML_SYSEX_XG_REVERB_TYPE : TML_SYSEX_XG_CHORUS_TYPE;
 	}
 	return 0;
 }

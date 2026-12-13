@@ -125,6 +125,20 @@
  *      мелодическим инструментом.
  *   3) В синтезаторе (components/tsf): огибающая — до −96 дБ за время стадии (было −80), голоса с
  *      огибающей ниже −94 дБ, которая уже не поднимется, освобождают место.
+ *
+ * 1.13 — остаток аудита (12.12.2026):
+ *   1) Системные реверберация и хорус по SysEx (effects_setup). Прежде SysEx эффектов не брались совсем, а в
+ *      архиве (каждый третий из 152 тыс. файлов) их шлют многие: GS — уровень реверберации 3417 файлов,
+ *      время 2962, макрос 1357, макрос хоруса 850; XG — тип реверберации 3315, хоруса 2838, их уровни
+ *      1374 и 1029. Теперь берутся тип (макрос), время, уровень и предфильтр реверберации; тип, частота,
+ *      глубина, задержка, обратная связь, уровень и посыл в реверберацию хоруса. Всё — отношением к
+ *      эффекту режима по умолчанию: без SysEx эффектов и с явными значениями по умолчанию (GS: Hall 2 и
+ *      Chorus 3, XG: Hall 1 и Chorus 1) эффекты считаются как в 1.12, отсчёт в отсчёт. Тип XG «No Effect»
+ *      выключает эффект.
+ *   2) В синтезаторе (components/tsf): срез фильтра голоса, который ведут огибающая и LFO, меняется
+ *      каждый отсчёт, а не ступенью раз в 64 отсчёта (689 раз в секунду).
+ *   Прошивка ESP 0.1.192 переводит звук в 16 бит с треугольным шумом и округлением (прежде разряды
+ *   отбрасывались); MIDI.ELF для этого не меняется.
  */
 #include <stddef.h>
 #include <string.h>
@@ -182,6 +196,7 @@
 #define REVERB_FEEDBACK 0.84f    /* «комната» 0,5: хвост около 2 с */
 #define REVERB_DAMP 0.2f         /* затухание высоких в хвосте */
 #define REVERB_WET 1.0f
+#define REVERB_FEEDBACK_MAX 0.985f   /* 1.13: больше по SysEx не бывает (хвост ~14 с) — гребёнки устойчивы */
 static const uint16_t comb_lengths[COMBS] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
 static const uint16_t allpass_lengths[ALLPASSES] = {556, 441, 341, 225};
 
@@ -210,6 +225,9 @@ enum { ROUTE_ECHO, ROUTE_NONE, ROUTE_REVERB, ROUTE_CHORUS };
 #define REVERB_IDLE (3 * RATE)
 #define CHORUS_IDLE CHORUS_LENGTH
 #define ECHO_IDLE (3 * RATE)
+/* 1.13: «эффект спит» — метка счётчика тишины (effect_needed). Хвосты реверберации и хоруса теперь зависят
+ * от SysEx (effects_setup): спящий эффект не должен проснуться от того, что хвост стал длиннее. */
+#define IDLE_SILENT 0xFFFFFFFFu
 
 typedef struct {
   float* buffer;
@@ -236,9 +254,17 @@ typedef struct {
   uint32_t echo_length, echo_left, echo_right, echo_back;
   float echo_feedback;
   uint8_t route;
+  /* 1.13: параметры по SysEx (effects_setup; без SysEx — константы REVERB_* и CHORUS_*, как в 1.12).
+   * Реверберация: обратная связь гребёнок, громкость (0 — выключена), коэффициент предфильтра (0 — нет)
+   * и его состояние. Хорус: задержка и размах качания (кадров), шаг фазы качания за кадр, громкость
+   * (0 — выключен), обратная связь, посыл выхода в реверберацию. */
+  float reverb_feedback, reverb_wet, reverb_lowpass, reverb_lowpass_z;
+  float chorus_base, chorus_depth, chorus_rate, chorus_level, chorus_feedback, chorus_to_reverb;
   float* memory;               /* всё одним блоком в PSRAM */
-  /* Кадров без посылов подряд: дольше *_IDLE — эффект молчит и не считается. */
+  /* Кадров без посылов подряд: дольше хвоста — эффект молчит и не считается (IDLE_SILENT — спит).
+   * Хвосты реверберации и хоруса — по параметрам (1.13), эха — ECHO_IDLE. */
   uint32_t reverb_idle, chorus_idle, echo_idle;
+  uint32_t reverb_tail, chorus_tail;
   /* Замер (1.8): такты и кадры, когда эффект считался. */
   uint64_t cycles_reverb, cycles_chorus, cycles_echo;
   uint64_t frames_reverb, frames_chorus, frames_echo;
@@ -330,6 +356,15 @@ typedef struct {
   uint8_t xg_drum[CHANNELS];
   uint8_t xg_var_type, xg_var_connect;
   uint16_t xg_var_param[10];
+  /* 1.13: системные реверберация и хорус по SysEx (effects_setup). fx_xg — действуют значения XG (сброс XG
+   * или последний SysEx эффектов — XG), иначе GS. gs_fx — значения адресов GS 40 01 30..3F (GS_*). XG —
+   * тип реверберации (MSB, LSB), её время (0xFF — по типу) и уровень; тип хоруса, его параметры 1..4
+   * (частота, глубина, обратная связь, задержка), уровень, посыл в реверберацию, звучит ли тип хоруса. */
+  uint8_t fx_xg;
+  uint8_t gs_fx[16];
+  uint8_t xg_rev_msb, xg_rev_lsb, xg_rev_time, xg_rev_return;
+  uint8_t xg_cho_msb, xg_cho_lsb, xg_cho_param[4], xg_cho_return, xg_cho_reverb, xg_cho_on;
+  uint8_t fx_logs;             /* записей об эффектах в журнале за песню (не больше FX_LOGS) */
   int8_t key_shift;
   float master_coarse, master_fine;
   float master, master_target;
@@ -583,9 +618,13 @@ static int effects_open(effects_t* e, uint32_t echo_length) {
     return 0;
   }
   memset(e->memory, 0, total * sizeof(float));
-  e->reverb_idle = REVERB_IDLE;               /* задержки пусты: молчат, пока не пошлют */
-  e->chorus_idle = CHORUS_IDLE;
-  e->echo_idle = ECHO_IDLE;
+  e->reverb_idle = e->chorus_idle = e->echo_idle = IDLE_SILENT;   /* задержки пусты: молчат, пока не пошлют */
+  /* 1.13: параметры как в 1.12 — до effects_setup (её зовёт сброс каналов при открытии). */
+  e->reverb_feedback = REVERB_FEEDBACK, e->reverb_wet = REVERB_WET, e->reverb_lowpass = 0.0f;
+  e->reverb_lowpass_z = 0.0f;
+  e->chorus_base = CHORUS_BASE, e->chorus_depth = CHORUS_DEPTH, e->chorus_rate = CHORUS_RATE;
+  e->chorus_level = CHORUS_LEVEL, e->chorus_feedback = 0.0f, e->chorus_to_reverb = 0.0f;
+  e->reverb_tail = REVERB_IDLE, e->chorus_tail = CHORUS_IDLE;
   float* next = e->memory;
   for (int side = 0; side < 2; ++side) {
     for (int i = 0; i < COMBS; ++i) {
@@ -620,7 +659,7 @@ _Static_assert(COMBS == 8 && ALLPASSES == 4, "comb4_block, allpass4x2_block: 8 c
 /* Четыре гребёнки Freeverb одной стороны над куском: в каждую линию — in[i] + store * FEEDBACK,
  * sum[i] += их выходы по порядку (как в 1.7: ((sum + y0) + y1) + y2) + y3). Четыре цепочки
  * store независимы — задержки FPU перекрываются; сумма читается и пишется раз в отсчёт. */
-static void comb4_block(comb_t* c, const float* in, float* sum, uint32_t frames) {
+static void comb4_block(comb_t* c, const float* in, float* sum, uint32_t frames, float feedback) {
   float* p0 = c[0].buffer + c[0].index;        /* a-регистры: места в линиях */
   float* p1 = c[1].buffer + c[1].index;
   float* p2 = c[2].buffer + c[2].index;
@@ -630,7 +669,7 @@ static void comb4_block(comb_t* c, const float* in, float* sum, uint32_t frames)
   float* const e2 = c[2].buffer + c[2].length;
   float* const e3 = c[3].buffer + c[3].length;
   float s0 = c[0].store, s1 = c[1].store, s2 = c[2].store, s3 = c[3].store;   /* f-регистры */
-  const float keep = 1.0f - REVERB_DAMP, damp = REVERB_DAMP, feedback = REVERB_FEEDBACK;
+  const float keep = 1.0f - REVERB_DAMP, damp = REVERB_DAMP;   /* feedback — 1.13: по SysEx (effects_setup) */
   while (frames != 0) {
     uint32_t run = frames;
     LINE_RUN(run, p0, e0);
@@ -744,22 +783,133 @@ static int bus_silent(const float* bus, uint32_t frames) {
 
 /* Считать ли эффект в этом куске: посылы есть — да; молчит дольше tail — нет, а на
  * переходе его задержки line (length отсчётов) обнуляются (хвост уже тише -60 дБ),
- * и он вернётся с чистого. */
+ * и он вернётся с чистого. 1.13: уснувший эффект помечен IDLE_SILENT (прежде счётчик просто
+ * оставался ≥ tail): хвост теперь меняется по SysEx. Стал короче уже прошедшей тишины — переход
+ * на ближайшем тихом куске; стал длиннее — спящий эффект так и спит. */
 static int effect_needed(uint32_t* idle, const float* bus, uint32_t frames, uint32_t tail,
                          float* line, size_t length) {
   if (!bus_silent(bus, frames)) {
     *idle = 0;
     return 1;
   }
-  if (*idle >= tail) {
+  if (*idle == IDLE_SILENT) {
     return 0;
   }
   *idle += frames;
   if (*idle >= tail) {
     memset(line, 0, length * sizeof(float));
+    *idle = IDLE_SILENT;
     return 0;
   }
   return 1;
+}
+
+/* Реверберация куска (1.13 — отдельной функцией, параметры — effects_setup): вход куска через предфильтр
+ * (если задан), 8 гребёнок на сторону — сумма, 4 фазовращателя — на месте, к out — с громкостью reverb_wet.
+ * Буферы куска — на стеке задачи (внутренняя память), не в PSRAM. */
+static void reverb_stage(effects_t* e, float* reverb, float* out, uint32_t frames) {
+  if (e->reverb_wet == 0.0f) {
+    /* Выключена (XG No Effect, уровень 0): шина молчит — хвост дозвучит в нулевую громкость, и эффект уснёт. */
+    memset(reverb, 0, frames * sizeof(float));
+  }
+  if (effect_needed(&e->reverb_idle, reverb, frames, e->reverb_tail, e->memory,
+                    (size_t)(e->chorus - e->memory))) {
+    const uint32_t start = cycle_count();
+    const float wet = e->reverb_wet, feedback = e->reverb_feedback, lowpass = e->reverb_lowpass;
+    float in[BLOCK], left[BLOCK], right[BLOCK];
+    for (uint32_t done = 0; done < frames;) {
+      const uint32_t n = frames - done < BLOCK ? frames - done : BLOCK;
+      for (uint32_t i = 0; i < n; ++i) {
+        in[i] = reverb[done + i] * REVERB_GAIN;
+        left[i] = 0.0f;
+        right[i] = 0.0f;
+      }
+      if (lowpass != 0.0f) {
+        /* Предфильтр GS (40 01 32, 1..7): однополюсный срез высоких на входе, z += a · (x − z). */
+        float z = e->reverb_lowpass_z;
+        for (uint32_t i = 0; i < n; ++i) {
+          z += lowpass * (in[i] - z);
+          in[i] = z;
+        }
+        e->reverb_lowpass_z = z;
+      }
+      comb4_block(&e->comb[0][0], in, left, n, feedback);
+      comb4_block(&e->comb[0][4], in, left, n, feedback);
+      comb4_block(&e->comb[1][0], in, right, n, feedback);
+      comb4_block(&e->comb[1][4], in, right, n, feedback);
+      allpass4x2_block(e->allpass[0], e->allpass[1], left, right, n);
+      float* o = out + 2 * done;
+      for (uint32_t i = 0; i < n; ++i) {
+        o[0] += left[i] * wet;
+        o[1] += right[i] * wet;
+        o += 2;
+      }
+      done += n;
+    }
+    e->cycles_reverb += cycle_count() - start;
+    e->frames_reverb += frames;
+  } else {
+    for (int k = 0; k < COMBS; ++k) {
+      e->comb[0][k].store = e->comb[1][k].store = 0.0f;
+    }
+    e->reverb_lowpass_z = 0.0f;
+  }
+}
+
+/* Хорус куска: треугольное качание (дёшево), правая отводка — на четверть периода позже. Линия, место и
+ * фаза — в регистрах на весь кусок. 1.13: задержка, размах, частота и громкость — effects_setup; с обратной
+ * связью или посылом в реверберацию (reverb не NULL) — второй цикл, без них — цикл 1.12. */
+static void chorus_stage(effects_t* e, float* chorus, float* out, uint32_t frames, float* reverb) {
+  if (e->chorus_level == 0.0f) {
+    memset(chorus, 0, frames * sizeof(float));   /* выключен (XG No Effect, уровень 0) */
+  }
+  if (!effect_needed(&e->chorus_idle, chorus, frames, e->chorus_tail, e->chorus, CHORUS_LENGTH)) {
+    return;
+  }
+  const uint32_t start = cycle_count();
+  float* const line = e->chorus;
+  uint32_t index = e->chorus_index;
+  float p = e->chorus_phase;
+  const float base = e->chorus_base, depth = e->chorus_depth, rate = e->chorus_rate, level = e->chorus_level;
+  const float feedback = e->chorus_feedback;
+  float* o = out;
+  if (feedback == 0.0f && reverb == NULL) {
+    for (uint32_t i = 0; i < frames; ++i) {
+      line[index] = chorus[i];
+      const float lfo_left = 4.0f * (p < 0.5f ? p : 1.0f - p) - 1.0f;
+      const float q = p + 0.25f < 1.0f ? p + 0.25f : p - 0.75f;
+      const float lfo_right = 4.0f * (q < 0.5f ? q : 1.0f - q) - 1.0f;
+      o[0] += chorus_tap(line, index, base + depth * lfo_left) * level;
+      o[1] += chorus_tap(line, index, base + depth * lfo_right) * level;
+      o += 2;
+      p = p + rate < 1.0f ? p + rate : p + rate - 1.0f;
+      index = (index + 1) & (CHORUS_LENGTH - 1);
+    }
+  } else {
+    /* Отводки читаются до записи: задержка не короче 2 кадров (effects_setup), текущее место им не нужно.
+     * В линию — вход и среднее отводок с обратной связью; в реверберацию — их среднее с громкостью хоруса. */
+    const float send = 0.5f * level * e->chorus_to_reverb, back = 0.5f * feedback;
+    for (uint32_t i = 0; i < frames; ++i) {
+      const float lfo_left = 4.0f * (p < 0.5f ? p : 1.0f - p) - 1.0f;
+      const float q = p + 0.25f < 1.0f ? p + 0.25f : p - 0.75f;
+      const float lfo_right = 4.0f * (q < 0.5f ? q : 1.0f - q) - 1.0f;
+      const float tap_left = chorus_tap(line, index, base + depth * lfo_left);
+      const float tap_right = chorus_tap(line, index, base + depth * lfo_right);
+      line[index] = chorus[i] + (tap_left + tap_right) * back;
+      o[0] += tap_left * level;
+      o[1] += tap_right * level;
+      if (reverb != NULL) {
+        reverb[i] += (tap_left + tap_right) * send;
+      }
+      o += 2;
+      p = p + rate < 1.0f ? p + rate : p + rate - 1.0f;
+      index = (index + 1) & (CHORUS_LENGTH - 1);
+    }
+  }
+  e->chorus_index = index;
+  e->chorus_phase = p;
+  e->cycles_chorus += cycle_count() - start;
+  e->frames_chorus += frames;
 }
 
 /* Шины посылов куска — через эффекты, прибавить к out (стерео). Шины лежат
@@ -779,62 +929,14 @@ static void effects_process(effects_t* e, float* sends, float* out, uint32_t fra
       echo[i] = 0.0f;
     }
   }
-  if (effect_needed(&e->reverb_idle, reverb, frames, REVERB_IDLE, e->memory,
-                    (size_t)(e->chorus - e->memory))) {
-    /* Реверберация: вход куска, 8 гребёнок на сторону — сумма, 4 фазовращателя — на месте.
-     * Буферы куска — на стеке задачи (внутренняя память), не в PSRAM. */
-    const uint32_t start = cycle_count();
-    float in[BLOCK], left[BLOCK], right[BLOCK];
-    for (uint32_t done = 0; done < frames;) {
-      const uint32_t n = frames - done < BLOCK ? frames - done : BLOCK;
-      for (uint32_t i = 0; i < n; ++i) {
-        in[i] = reverb[done + i] * REVERB_GAIN;
-        left[i] = 0.0f;
-        right[i] = 0.0f;
-      }
-      comb4_block(&e->comb[0][0], in, left, n);
-      comb4_block(&e->comb[0][4], in, left, n);
-      comb4_block(&e->comb[1][0], in, right, n);
-      comb4_block(&e->comb[1][4], in, right, n);
-      allpass4x2_block(e->allpass[0], e->allpass[1], left, right, n);
-      float* o = out + 2 * done;
-      for (uint32_t i = 0; i < n; ++i) {
-        o[0] += left[i] * REVERB_WET;
-        o[1] += right[i] * REVERB_WET;
-        o += 2;
-      }
-      done += n;
-    }
-    e->cycles_reverb += cycle_count() - start;
-    e->frames_reverb += frames;
+  /* 1.13: хорус шлёт в реверберацию (SysEx GS 40 01 3F, XG 02 01 2E) — он считается первым, и его выход
+   * успевает в шину реверберации этого же куска. Без посыла — порядок 1.12. */
+  if (e->chorus_to_reverb != 0.0f) {
+    chorus_stage(e, chorus, out, frames, reverb);
+    reverb_stage(e, reverb, out, frames);
   } else {
-    for (int k = 0; k < COMBS; ++k) {
-      e->comb[0][k].store = e->comb[1][k].store = 0.0f;
-    }
-  }
-  if (effect_needed(&e->chorus_idle, chorus, frames, CHORUS_IDLE, e->chorus, CHORUS_LENGTH)) {
-    /* Хорус: треугольное качание (дёшево), правая отводка — на четверть периода позже.
-     * Линия, место и фаза — в регистрах на весь кусок. */
-    const uint32_t start = cycle_count();
-    float* const line = e->chorus;
-    uint32_t index = e->chorus_index;
-    float p = e->chorus_phase;
-    float* o = out;
-    for (uint32_t i = 0; i < frames; ++i) {
-      line[index] = chorus[i];
-      const float lfo_left = 4.0f * (p < 0.5f ? p : 1.0f - p) - 1.0f;
-      const float q = p + 0.25f < 1.0f ? p + 0.25f : p - 0.75f;
-      const float lfo_right = 4.0f * (q < 0.5f ? q : 1.0f - q) - 1.0f;
-      o[0] += chorus_tap(line, index, CHORUS_BASE + CHORUS_DEPTH * lfo_left) * CHORUS_LEVEL;
-      o[1] += chorus_tap(line, index, CHORUS_BASE + CHORUS_DEPTH * lfo_right) * CHORUS_LEVEL;
-      o += 2;
-      p = p + CHORUS_RATE < 1.0f ? p + CHORUS_RATE : p + CHORUS_RATE - 1.0f;
-      index = (index + 1) & (CHORUS_LENGTH - 1);
-    }
-    e->chorus_index = index;
-    e->chorus_phase = p;
-    e->cycles_chorus += cycle_count() - start;
-    e->frames_chorus += frames;
+    reverb_stage(e, reverb, out, frames);
+    chorus_stage(e, chorus, out, frames, NULL);
   }
   if (effect_needed(&e->echo_idle, echo, frames, ECHO_IDLE, e->echo, e->echo_length)) {
     /* Эхо: четыре указателя в линии (запись, отводки слева, справа и обратной связи) идут вместе,
@@ -960,9 +1062,8 @@ static void effects_clear(effects_t* e) {
   }
   memset(e->memory, 0, total * sizeof(float));
   e->echo_low = 0.0f;
-  e->reverb_idle = REVERB_IDLE;
-  e->chorus_idle = CHORUS_IDLE;
-  e->echo_idle = ECHO_IDLE;
+  e->reverb_lowpass_z = 0.0f;
+  e->reverb_idle = e->chorus_idle = e->echo_idle = IDLE_SILENT;
 }
 
 /* Ударный ли канал: GS — назначение партии (SysEx Use for Rhythm Part, по умолчанию канал
@@ -1013,6 +1114,7 @@ static void set_program(midi_t* m, int channel) {
  * по умолчанию, ударный — канал 9; общие громкость и настройка — исходные. Голоса гаснут
  * быстро. */
 static void variation_route(midi_t* m);
+static void fx_reset(midi_t* m, int mode);
 
 static void reset_channels(midi_t* m, int mode) {
   tsf_reset(m->synth);
@@ -1032,6 +1134,7 @@ static void reset_channels(midi_t* m, int mode) {
     set_program(m, channel);
   }
   variation_route(m);
+  fx_reset(m, mode);                              /* 1.13: реверберация и хорус — режима по умолчанию */
 }
 
 /* Куда идёт посыл CC94 и с какими временами эхо (1.12). GS и без сброса — эхо 300/200 мс, как прежде;
@@ -1080,6 +1183,333 @@ static void variation_route(midi_t* m) {
   } else {
     e->route = ROUTE_NONE;
   }
+}
+
+/* --- реверберация и хорус по SysEx GS и XG (1.13) ----------------------------------------------------------
+ * Реверберация MIDI.ELF — Freeverb, хорус — одна линия с двумя качающимися отводками; у Roland и Yamaha
+ * алгоритмы другие и не изданы. Поэтому параметр SysEx переводится в физическую величину (секунды хвоста,
+ * герцы и миллисекунды качания, доля обратной связи) по таблицам ниже, и эффект меняется в том же
+ * ОТНОШЕНИИ к эффекту режима по умолчанию, что и у оригинала. Пример: GS Room 1 (время 80) — 2,568 · 0,517 =
+ * 1,327 с, Hall 2 по умолчанию (время 64) — 1,819 с: хвост станет 0,73 нынешнего (1,327 / 1,819).
+ * Поэтому без SysEx эффектов и с явными значениями по умолчанию эффекты те же, что в 1.12, до отсчёта.
+ *
+ * Откуда числа. XG: время реверберации (Table#4), частота (Table#1) и задержка (Table#2) хоруса — справочник
+ * Yamaha SW1000XG Data List; время Canyon (12,0 с) и Basement (0,6 с) — руководство MU80; шкала уровней
+ * (64 — 0 дБ, 127 — +6 дБ) — MU80 Sound List. GS: адреса и значения по умолчанию — руководство SC-88 Pro.
+ * Чего Roland и Yamaha не издали (время GS в секундах, влияние «характера», макросы, параметры типов хоруса
+ * XG, перевод типов реверберации XG в типы GS, частота и глубина хоруса GS) — из TiMidity++ (tables.c,
+ * reverb.c, readmidi.c); его макросы по умолчанию совпадают с руководством Roland. */
+
+/* Значения адресов GS 40 01 30..3F в m->gs_fx: реверберация — макрос, характер, предфильтр, уровень, время,
+ * обратная связь задержки, (36 нет), предзадержка; хорус — макрос, предфильтр, уровень, обратная связь,
+ * задержка, частота, глубина, посыл в реверберацию. Действуют у реверберации характер, предфильтр, уровень
+ * и время; у хоруса — всё, кроме предфильтра. Задержки «характеров» 6 и 7 (Delay, Panning Delay) MIDI.ELF
+ * не умеет — они звучат реверберацией. */
+enum { GS_REV_MACRO, GS_REV_CHAR, GS_REV_LPF, GS_REV_LEVEL, GS_REV_TIME, GS_REV_FB, GS_REV_36, GS_REV_PREDELAY,
+       GS_CHO_MACRO, GS_CHO_LPF, GS_CHO_LEVEL, GS_CHO_FB, GS_CHO_DELAY, GS_CHO_RATE, GS_CHO_DEPTH, GS_CHO_REVERB };
+#define FX_LOGS 8                /* записей об эффектах в журнал за песню — не больше */
+
+/* Время реверберации GS (40 01 34) в секундах — TiMidity++ (reverb_time_table). */
+static const float gs_reverb_seconds[128] = {
+  0.410349f, 0.440872f, 0.468882f, 0.494640f, 0.518394f, 0.540373f, 0.560793f, 0.579854f,
+  0.597743f, 0.614635f, 0.630688f, 0.646053f, 0.660866f, 0.675251f, 0.689325f, 0.703192f,
+  0.716947f, 0.730676f, 0.744456f, 0.758358f, 0.772441f, 0.786761f, 0.801365f, 0.816293f,
+  0.831583f, 0.847262f, 0.863356f, 0.879886f, 0.896866f, 0.914308f, 0.932223f, 0.950614f,
+  0.969484f, 0.988835f, 1.008663f, 1.028967f, 1.049741f, 1.070980f, 1.092677f, 1.114826f,
+  1.137419f, 1.160450f, 1.183914f, 1.207803f, 1.232115f, 1.256845f, 1.281992f, 1.307556f,
+  1.333540f, 1.359947f, 1.386784f, 1.414061f, 1.441788f, 1.469982f, 1.498661f, 1.527845f,
+  1.557561f, 1.587836f, 1.618703f, 1.650199f, 1.682363f, 1.715240f, 1.748879f, 1.783333f,
+  1.818659f, 1.854921f, 1.892183f, 1.930517f, 1.970001f, 2.010713f, 2.052741f, 2.096173f,
+  2.141107f, 2.187641f, 2.235880f, 2.285935f, 2.337920f, 2.391955f, 2.448163f, 2.506674f,
+  2.567622f, 2.631144f, 2.697384f, 2.766490f, 2.838612f, 2.913907f, 2.992536f, 3.074662f,
+  3.160454f, 3.250085f, 3.343730f, 3.441570f, 3.543786f, 3.650566f, 3.762098f, 3.878575f,
+  4.000192f, 4.127146f, 4.259638f, 4.397868f, 4.542042f, 4.692364f, 4.849041f, 5.012281f,
+  5.182294f, 5.359289f, 5.543476f, 5.735064f, 5.934264f, 6.141286f, 6.356336f, 6.356336f,
+  6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f,
+  6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f, 6.356336f,
+};
+/* «Характер» GS (Room 1, Room 2, Room 3, Hall 1, Hall 2, Plate, Delay, Panning Delay): множители времени и
+ * уровня — TiMidity++ (gs_revchar_to_rt, gs_revchar_to_level). */
+static const float gs_char_time[8] = {0.516850262f, 1.004226004f, 0.691046825f, 0.893006004f,
+                                      1.0f, 0.538476488f, 1.0f, 1.0f};
+static const float gs_char_level[8] = {0.744025605f, 1.224309745f, 0.858592403f, 1.0471802f,
+                                       1.0f, 0.865335496f, 1.0f, 1.0f};
+/* Макросы реверберации GS (40 01 30, 0..7): характер, предфильтр, уровень, время, обратная связь, предзадержка. */
+static const uint8_t gs_reverb_macro[8][6] = {
+  {0, 3, 64, 80, 0, 0}, {1, 4, 64, 56, 0, 0}, {2, 0, 64, 64, 0, 0}, {3, 4, 64, 72, 0, 0},
+  {4, 0, 64, 64, 0, 0}, {5, 0, 64, 88, 0, 0}, {6, 0, 64, 32, 40, 0}, {7, 0, 64, 64, 32, 0},
+};
+/* Макросы хоруса GS (40 01 38, 0..7: Chorus 1–4, Feedback Chorus, Flanger, Short Delay, Short Delay FB):
+ * предфильтр, уровень, обратная связь, задержка, частота, глубина, посыл в реверберацию. */
+static const uint8_t gs_chorus_macro[8][7] = {
+  {0, 64, 0, 112, 3, 5, 0}, {0, 64, 5, 80, 9, 19, 0}, {0, 64, 8, 80, 3, 19, 0}, {0, 64, 16, 64, 9, 16, 0},
+  {0, 64, 64, 127, 2, 24, 0}, {0, 64, 112, 127, 1, 5, 0}, {0, 64, 0, 127, 0, 127, 0}, {0, 64, 80, 127, 0, 127, 0},
+};
+/* XG: время реверберации (02 01 02, 0..69) в секундах — Table#4. */
+static const float xg_reverb_seconds[70] = {
+  0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.4f,
+  1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 2.0f, 2.1f, 2.2f, 2.3f, 2.4f, 2.5f, 2.6f,
+  2.7f, 2.8f, 2.9f, 3.0f, 3.1f, 3.2f, 3.3f, 3.4f, 3.5f, 3.6f, 3.7f, 3.8f,
+  3.9f, 4.0f, 4.1f, 4.2f, 4.3f, 4.4f, 4.5f, 4.6f, 4.7f, 4.8f, 4.9f, 5.0f,
+  5.5f, 6.0f, 6.5f, 7.0f, 7.5f, 8.0f, 8.5f, 9.0f, 9.5f, 10.0f, 11.0f, 12.0f,
+  13.0f, 14.0f, 15.0f, 16.0f, 17.0f, 18.0f, 19.0f, 20.0f, 25.0f, 30.0f,
+};
+/* XG: частота качания хоруса (02 01 22, 0..127), Гц — Table#1. */
+static const float xg_lfo_hz[128] = {
+  0.00f, 0.08f, 0.08f, 0.16f, 0.16f, 0.25f, 0.25f, 0.33f, 0.33f, 0.42f, 0.42f, 0.50f, 0.50f, 0.58f, 0.58f, 0.67f,
+  0.67f, 0.75f, 0.75f, 0.84f, 0.84f, 0.92f, 0.92f, 1.00f, 1.00f, 1.09f, 1.09f, 1.17f, 1.17f, 1.26f, 1.26f, 1.34f,
+  1.34f, 1.43f, 1.43f, 1.51f, 1.51f, 1.59f, 1.59f, 1.68f, 1.68f, 1.76f, 1.76f, 1.85f, 1.85f, 1.93f, 1.93f, 2.01f,
+  2.01f, 2.10f, 2.10f, 2.18f, 2.18f, 2.27f, 2.27f, 2.35f, 2.35f, 2.43f, 2.43f, 2.52f, 2.52f, 2.60f, 2.60f, 2.69f,
+  2.69f, 2.77f, 2.86f, 2.94f, 3.02f, 3.11f, 3.19f, 3.28f, 3.36f, 3.44f, 3.53f, 3.61f, 3.70f, 3.86f, 4.03f, 4.20f,
+  4.37f, 4.54f, 4.71f, 4.87f, 5.04f, 5.21f, 5.38f, 5.55f, 5.72f, 6.05f, 6.39f, 6.72f, 7.06f, 7.40f, 7.73f, 8.07f,
+  8.41f, 8.74f, 9.08f, 9.42f, 9.75f, 10.0f, 10.7f, 11.4f, 12.1f, 12.7f, 13.4f, 14.1f, 14.8f, 15.4f, 16.1f, 16.8f,
+  17.4f, 18.1f, 19.5f, 20.8f, 22.2f, 23.5f, 24.8f, 26.2f, 27.5f, 28.9f, 30.2f, 31.6f, 32.9f, 34.3f, 37.0f, 39.7f,
+};
+/* XG: задержка хоруса (02 01 25) 100..127, мс — Table#2; 0..99 — по 0,1 мс. */
+static const float xg_delay_high[28] = {
+  10.0f, 11.1f, 12.2f, 13.3f, 14.4f, 15.5f, 17.1f, 18.6f, 20.2f, 21.8f, 23.3f, 24.9f, 26.5f, 28.0f,
+  29.6f, 31.2f, 32.8f, 34.3f, 35.9f, 37.5f, 39.0f, 40.6f, 42.2f, 43.7f, 45.3f, 46.9f, 48.4f, 50.0f,
+};
+/* Типы хоруса XG: MSB, LSB и параметры 1..4 по умолчанию (частота, глубина, обратная связь, задержка) —
+ * TiMidity++ (effect_parameter_xg). */
+static const struct { uint8_t msb, lsb, p[4]; } xg_chorus_types[] = {
+  {0x41, 0x00, {6, 54, 77, 106}},  {0x41, 0x01, {8, 63, 64, 30}},   {0x41, 0x02, {4, 44, 64, 110}},  /* Chorus 1–3 */
+  {0x41, 0x03, {9, 10, 64, 109}},  {0x41, 0x04, {28, 34, 67, 105}}, {0x41, 0x05, {9, 34, 69, 105}},  /* GM Chorus 1–3 */
+  {0x41, 0x06, {26, 29, 75, 102}}, {0x41, 0x07, {6, 43, 107, 111}}, {0x41, 0x08, {9, 32, 69, 104}},  /* GM 4, FB, Chorus 4 */
+  {0x42, 0x00, {12, 32, 64, 0}},   {0x42, 0x01, {28, 18, 90, 2}},   {0x42, 0x02, {4, 63, 44, 2}},    /* Celeste 1–3 */
+  {0x42, 0x08, {8, 29, 64, 0}},                                                                       /* Celeste 4 */
+  {0x43, 0x00, {14, 14, 104, 2}},  {0x43, 0x01, {32, 17, 26, 2}},   {0x43, 0x07, {3, 21, 120, 1}},   /* Flanger 1, 2, GM */
+  {0x43, 0x08, {4, 109, 109, 2}},  {0x44, 0x00, {12, 25, 64, 0}},                                     /* Flanger 3, Symphonic */
+};
+
+/* Задержка хоруса XG (Table#2), мс. */
+static float xg_delay_ms(uint8_t value) {
+  return value < 100 ? (float)value * 0.1f : xg_delay_high[(value > 127 ? 127 : value) - 100];
+}
+
+/* Задержка хоруса GS, мс — TiMidity++ (chorus_delay_time_table): 0..99 — по 10/127 мс, 100..127 — от 10 до 25 мс. */
+static float gs_delay_ms(uint8_t value) {
+  return value < 100 ? (float)value * (10.0f / 127.0f) : 10.0f + (float)(value - 100) * (15.0f / 27.0f);
+}
+
+/* Тип реверберации XG → макрос GS (как TiMidity++, set_xg_reverb_type): Hall, Stage → Hall 1 (LSB 1 — Hall 2),
+ * Room → Room 1–3, Plate → Plate, White Room и Tunnel → Hall 2; 8 и 9 — Canyon и Basement со своим временем
+ * (MU80). LSB, которого нет у типа, — базовый тип (так у Yamaha; в архиве Hall с LSB 10..12 — у 5 тыс.
+ * файлов). −1 — No Effect (MSB 00, 05..0F, 14 и выше). */
+static int xg_reverb_macro(uint8_t msb, uint8_t lsb) {
+  switch (msb) {
+    case 0x01: case 0x03: return lsb == 1 ? 4 : 3;
+    case 0x02: return lsb == 1 ? 1 : (lsb == 2 ? 2 : 0);
+    case 0x04: return 5;
+    case 0x10: case 0x11: return 4;
+    case 0x12: return 8;
+    case 0x13: return 9;
+    default: return -1;
+  }
+}
+
+/* Секунды хвоста и множитель уровня макроса GS (8 и 9 — Canyon и Basement XG, уровень — как у Hall 2). */
+static void reverb_of(int macro, float* seconds, float* level) {
+  if (macro >= 8) {
+    *seconds = macro == 8 ? 12.0f : 0.6f;
+    *level = gs_char_level[4];
+    return;
+  }
+  const uint8_t* p = gs_reverb_macro[macro];
+  *seconds = gs_reverb_seconds[p[3]] * gs_char_time[p[0]];
+  *level = gs_char_level[p[0]];
+}
+
+/* Макрос GS ставит все параметры своего эффекта (как у Roland: макрос — набор значений). */
+static void gs_reverb_set_macro(midi_t* m, uint8_t macro) {
+  if (macro > 7) {
+    return;
+  }
+  const uint8_t* p = gs_reverb_macro[macro];
+  m->gs_fx[GS_REV_MACRO] = macro;
+  m->gs_fx[GS_REV_CHAR] = p[0], m->gs_fx[GS_REV_LPF] = p[1], m->gs_fx[GS_REV_LEVEL] = p[2];
+  m->gs_fx[GS_REV_TIME] = p[3], m->gs_fx[GS_REV_FB] = p[4], m->gs_fx[GS_REV_PREDELAY] = p[5];
+}
+
+static void gs_chorus_set_macro(midi_t* m, uint8_t macro) {
+  if (macro > 7) {
+    return;
+  }
+  m->gs_fx[GS_CHO_MACRO] = macro;
+  memcpy(m->gs_fx + GS_CHO_LPF, gs_chorus_macro[macro], 7);
+}
+
+/* Тип хоруса XG: параметры 1..4 — по умолчанию типа. LSB, которого нет, — базовый тип; Phaser (48) и
+ * Ensemble Detune (57) MIDI.ELF не умеет — звучат как Chorus 1; прочие MSB — No Effect (хорус выключен). */
+static void xg_chorus_set_type(midi_t* m, uint8_t msb, uint8_t lsb) {
+  m->xg_cho_msb = msb, m->xg_cho_lsb = lsb;
+  int found = -1;
+  for (int pass = 0; pass < 2 && found < 0; ++pass) {
+    const uint8_t want = pass == 0 ? lsb : 0;
+    for (size_t i = 0; i < sizeof(xg_chorus_types) / sizeof(xg_chorus_types[0]); ++i) {
+      if (xg_chorus_types[i].msb == msb && xg_chorus_types[i].lsb == want) {
+        found = (int)i;
+        break;
+      }
+    }
+  }
+  if (found < 0 && (msb == 0x48 || msb == 0x57)) {
+    found = 0;
+  }
+  m->xg_cho_on = (uint8_t)(found >= 0);
+  memcpy(m->xg_cho_param, xg_chorus_types[found >= 0 ? found : 0].p, 4);
+}
+
+/* Параметры эффектов из SysEx (m->gs_fx или XG) → effects_t. Всё — отношением к эффекту режима по умолчанию
+ * (GS: Hall 2, Chorus 3; XG: Hall 1, Chorus 1): при равенстве множители ровно 1, разности ровно 0, и эффекты
+ * считаются отсчёт в отсчёт как в 1.12. Зовётся между кусками, когда ядро 1 не работает (события
+ * применяются до split_block) — гонки с effects_process нет. */
+static void effects_setup(midi_t* m) {
+  effects_t* const e = &m->effects;
+  /* Реверберация: секунды хвоста и уровень сейчас и по умолчанию режима. */
+  float seconds, reference, level, base_level;
+  int on = 1;
+  uint8_t lowpass = 0;
+  if (m->fx_xg) {
+    reverb_of(3, &reference, &base_level);                    /* XG по умолчанию — Hall 1 */
+    const int macro = xg_reverb_macro(m->xg_rev_msb, m->xg_rev_lsb);
+    if (macro < 0) {
+      on = 0, seconds = reference, level = 0.0f;
+    } else {
+      reverb_of(macro, &seconds, &level);
+      if (m->xg_rev_time != 0xFF) {
+        seconds = xg_reverb_seconds[m->xg_rev_time];
+      }
+      level *= (float)m->xg_rev_return / 64.0f;
+    }
+  } else {
+    const uint8_t* g = m->gs_fx;
+    seconds = gs_reverb_seconds[g[GS_REV_TIME] & 0x7F] * gs_char_time[g[GS_REV_CHAR] & 7];
+    reference = gs_reverb_seconds[64] * gs_char_time[4];        /* GS по умолчанию — Hall 2, время 64 */
+    level = gs_char_level[g[GS_REV_CHAR] & 7] * ((float)g[GS_REV_LEVEL] / 64.0f);
+    base_level = gs_char_level[4];
+    lowpass = g[GS_REV_LPF] & 7;
+  }
+  /* Хвост Freeverb: время спада до −60 дБ обратно пропорционально −lg(обратной связи). Хвост в k раз
+   * длиннее — обратная связь в степени 1/k: 0,84 → хвост вдвое длиннее при 0,84^0,5 = 0,917. */
+  float feedback = !on || seconds == reference ? REVERB_FEEDBACK : powf(REVERB_FEEDBACK, reference / seconds);
+  feedback = feedback < REVERB_FEEDBACK_MAX ? feedback : REVERB_FEEDBACK_MAX;
+  const float wet = on ? REVERB_WET * (level / base_level) : 0.0f;
+  /* Предфильтр GS — срез (7 − n) / 7 · 16 кГц + 200 Гц (как TiMidity++), однополюсный: a = 1 − e^(−2π·f/RATE). */
+  const float cutoff = (float)(7 - lowpass) / 7.0f * 16000.0f + 200.0f;
+  e->reverb_lowpass = lowpass != 0 ? 1.0f - expf(-2.0f * 3.14159265f * cutoff / (float)RATE) : 0.0f;
+  e->reverb_feedback = feedback, e->reverb_wet = wet;
+  /* Хвост для «сна»: 3 с при обратной связи 1.12; длиннее — во столько раз, во сколько дольше спад. */
+  const float longer = feedback > REVERB_FEEDBACK ? logf(REVERB_FEEDBACK) / logf(feedback) : 1.0f;
+  e->reverb_tail = (uint32_t)((float)REVERB_IDLE * longer);
+
+  /* Хорус: частота (Гц), глубина и задержка (мс), обратная связь сейчас и по умолчанию режима. */
+  float rate, rate0, depth, depth0, delay, delay0, back, back0, level_c, to_reverb;
+  int chorus_on = 1;
+  if (m->fx_xg) {
+    const uint8_t* p = m->xg_cho_param;                       /* XG по умолчанию — Chorus 1: 6, 54, 77, 106 */
+    chorus_on = m->xg_cho_on;
+    rate = xg_lfo_hz[p[0] & 0x7F], rate0 = xg_lfo_hz[6];
+    depth = (float)(p[1] + 1) / 6.4f, depth0 = (float)(54 + 1) / 6.4f;   /* TiMidity++: (n + 1) / 3,2 / 2 мс */
+    delay = xg_delay_ms(p[3]), delay0 = xg_delay_ms(106);
+    back = (float)((int)p[2] - 64) * 0.01526f, back0 = (float)(77 - 64) * 0.01526f;   /* ±63 → ±0,96 */
+    level_c = (float)m->xg_cho_return / 64.0f;
+    to_reverb = (float)m->xg_cho_reverb / 64.0f;
+  } else {
+    const uint8_t* g = m->gs_fx;                              /* GS по умолчанию — Chorus 3: 8, 80, 3, 19 */
+    rate = 0.122f * (float)g[GS_CHO_RATE], rate0 = 0.122f * 3.0f;        /* TiMidity++: 0,122 Гц на шаг */
+    depth = (float)(g[GS_CHO_DEPTH] + 1) / 3.2f, depth0 = (float)(19 + 1) / 3.2f;
+    delay = gs_delay_ms(g[GS_CHO_DELAY]), delay0 = gs_delay_ms(80);
+    back = (float)g[GS_CHO_FB] * 0.00763f, back0 = 8.0f * 0.00763f;     /* 127 → 0,97 */
+    level_c = (float)g[GS_CHO_LEVEL] / 64.0f;
+    to_reverb = (float)g[GS_CHO_REVERB] / 127.0f;
+  }
+  float d = CHORUS_DEPTH * (depth / depth0), b = CHORUS_BASE * (delay / delay0);
+  /* Линия — CHORUS_LENGTH кадров (46 мс): задержка с размахом — в ней, и не короче размаха + 2 кадра
+   * (отводка не заходит вперёд записи). У Celeste задержка 0 — качание от 2 кадров до двух размахов. */
+  const float most = (float)(CHORUS_LENGTH - 4);
+  d = d < most / 2.0f ? d : most / 2.0f;
+  b = b + d <= most ? b : most - d;
+  b = b >= d + 2.0f ? b : d + 2.0f;
+  float fb = back - back0;
+  fb = fb > 0.9f ? 0.9f : (fb < -0.9f ? -0.9f : fb);
+  e->chorus_base = b, e->chorus_depth = d;
+  e->chorus_rate = CHORUS_RATE * (rate0 > 0.0f ? rate / rate0 : 1.0f);
+  e->chorus_level = chorus_on ? CHORUS_LEVEL * level_c : 0.0f;
+  e->chorus_feedback = chorus_on ? fb : 0.0f;
+  e->chorus_to_reverb = chorus_on ? to_reverb : 0.0f;
+  /* Хвост хоруса: линия; с обратной связью — ещё столько проходов задержки, сколько нужно до −60 дБ. */
+  uint32_t loops = 0;
+  if (e->chorus_feedback != 0.0f) {
+    const float a = e->chorus_feedback < 0.0f ? -e->chorus_feedback : e->chorus_feedback;
+    loops = (uint32_t)(3.0f / -log10f(a)) + 1;
+  }
+  e->chorus_tail = CHORUS_IDLE + loops * (uint32_t)(b + d);
+
+  /* В журнал — смена (не больше FX_LOGS за песню): хвост в сотых секунды, уровни в процентах. */
+  if (m->fx_logs < FX_LOGS && (wet != REVERB_WET || feedback != REVERB_FEEDBACK || lowpass != 0 ||
+                               e->chorus_level != CHORUS_LEVEL || b != CHORUS_BASE || d != CHORUS_DEPTH ||
+                               e->chorus_rate != CHORUS_RATE || e->chorus_feedback != 0.0f ||
+                               e->chorus_to_reverb != 0.0f)) {
+    const uint32_t hundredths = (uint32_t)(seconds * 100.0f + 0.5f);
+    m->fx_logs++;
+    host->log("midi: %s reverb %s %u.%02u s, level %u%%; chorus %s, level %u%%, to reverb %u%%",
+              m->fx_xg ? "XG" : "GS", on ? "on" : "off", (unsigned)(hundredths / 100),
+              (unsigned)(hundredths % 100), (unsigned)(wet * 100.0f + 0.5f), chorus_on ? "on" : "off",
+              (unsigned)(level_c * 100.0f + 0.5f), (unsigned)(e->chorus_to_reverb * 100.0f + 0.5f));
+  }
+}
+
+/* Эффекты — по умолчанию режима (сброс): XG — Hall 1 и Chorus 1, прочие — GS Hall 2 и Chorus 3. */
+static void fx_reset(midi_t* m, int mode) {
+  m->fx_xg = (uint8_t)(mode == MODE_XG);
+  memset(m->gs_fx, 0, sizeof(m->gs_fx));
+  gs_reverb_set_macro(m, 4);
+  gs_chorus_set_macro(m, 2);
+  m->xg_rev_msb = 0x01, m->xg_rev_lsb = 0x00, m->xg_rev_time = 0xFF, m->xg_rev_return = 64;
+  xg_chorus_set_type(m, 0x41, 0x00);
+  m->xg_cho_return = 64, m->xg_cho_reverb = 0;
+  effects_setup(m);
+}
+
+/* SysEx эффектов (1.13): GS — адрес 40 01 30..3F; XG — тип реверберации или хоруса либо параметр 02 01 xx.
+ * Последний SysEx решает, чьи значения действуют (fx_xg): песня под GS-сбросом с XG-эффектами — XG. */
+static void fx_sysex(midi_t* m, const tml_message* message) {
+  const uint8_t key = (uint8_t)(message->key & 0x7F), value = (uint8_t)(message->velocity & 0x7F);
+  switch (message->channel) {
+    case TML_SYSEX_GS_EFFECT:
+      m->fx_xg = 0;
+      if (key == 0x30) {
+        gs_reverb_set_macro(m, value);
+      } else if (key == 0x38) {
+        gs_chorus_set_macro(m, value);
+      } else if (key > 0x30 && key <= 0x3F) {
+        m->gs_fx[key - 0x30] = value;
+      }
+      break;
+    case TML_SYSEX_XG_REVERB_TYPE:
+      m->fx_xg = 1;
+      m->xg_rev_msb = key, m->xg_rev_lsb = value, m->xg_rev_time = 0xFF;   /* смена типа — время типа */
+      break;
+    case TML_SYSEX_XG_CHORUS_TYPE:
+      m->fx_xg = 1;
+      xg_chorus_set_type(m, key, value);
+      break;
+    default:                                      /* TML_SYSEX_XG_EFFECT: key — адрес 02 01 xx */
+      switch (key) {
+        case 0x01: m->xg_rev_lsb = value, m->xg_rev_time = 0xFF; break;            /* LSB типа отдельно */
+        case 0x02: m->xg_rev_time = value < 70 ? value : 69; break;                /* параметр 1 — время */
+        case 0x0C: m->xg_rev_return = value; break;
+        case 0x21: xg_chorus_set_type(m, m->xg_cho_msb, value); break;
+        case 0x22: case 0x23: case 0x24: case 0x25: m->xg_cho_param[key - 0x22] = value; break;
+        case 0x2C: m->xg_cho_return = value; break;
+        case 0x2E: m->xg_cho_reverb = value; break;
+        default: return;                          /* прочие параметры MIDI.ELF не берёт — пересчёт не нужен */
+      }
+      m->fx_xg = 1;
+      break;
+  }
+  effects_setup(m);
 }
 
 /* Нажатие: у мелодической партии — со сдвигом тональности GS; какая клавиша звучит —
@@ -1169,6 +1599,12 @@ static void sysex(midi_t* m, const tml_message* message, int notes) {
     case TML_SYSEX_XG_VARIATION_CONNECT:
       m->xg_var_connect = (uint8_t)(message->key != 0);
       variation_route(m);
+      break;
+    case TML_SYSEX_GS_EFFECT:                       /* 1.13: системные реверберация и хорус */
+    case TML_SYSEX_XG_REVERB_TYPE:
+    case TML_SYSEX_XG_CHORUS_TYPE:
+    case TML_SYSEX_XG_EFFECT:
+      fx_sysex(m, message);
       break;
     default:
       if (message->channel >= TML_SYSEX_XG_VARIATION_P1 && message->channel <= TML_SYSEX_XG_VARIATION_P10) {
@@ -1895,7 +2331,7 @@ int main(int argc, char* argv[]) {
   table.abi_major = ZM_SOURCE_ABI_MAJOR;
   table.abi_minor = ZM_SOURCE_ABI_MINOR;
   table.name = "midi";
-  table.version = "1.12";
+  table.version = "1.13";
   table.extensions = "MID RMI";
   table.input = ZM_INPUT_WHOLE;
   table.keeps_file = 0;

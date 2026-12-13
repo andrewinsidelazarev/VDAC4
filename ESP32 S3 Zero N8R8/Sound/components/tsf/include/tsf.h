@@ -1875,6 +1875,9 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 
 	// VDAC4: фильтр пересчитывается и после смены среза или резонанса модуляторами.
 	TSF_BOOL dynamicLowpass = (v->modLfoToFilterFc != 0.0f || v->modEnvToFilterFc != 0.0f || v->lowpassDirty);
+	// VDAC4 (MIDI.ELF 1.13): коэффициенты фильтра внутри куска — от прежних (ramp*) с шагом step* на отсчёт.
+	TSF_BOOL rampLowpass = TSF_FALSE;
+	float rampA0 = 0.0f, rampB1 = 0.0f, rampB2 = 0.0f, stepA0 = 0.0f, stepB1 = 0.0f, stepB2 = 0.0f;
 	float tmpSampleRate = f->outSampleRate;
 
 	TSF_BOOL dynamicPitchRatio = (v->modLfoToPitch != 0.0f || v->modEnvToPitch != 0.0f || v->vibLfoToPitch != 0.0f || v->portaCents != 0.0f); // VDAC4
@@ -1897,19 +1900,6 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 		float gainMono, gainLeft, gainRight, gainEnd, stepMono, stepLeft, stepRight;
 		int blockSamples = (numSamples > TSF_RENDER_EFFECTSAMPLEBLOCK ? TSF_RENDER_EFFECTSAMPLEBLOCK : numSamples);
 		numSamples -= blockSamples;
-
-		if (dynamicLowpass)
-		{
-			float fres = v->initialFilterFc + v->modlfo.level * v->modLfoToFilterFc + v->modenv.level * v->modEnvToFilterFc;
-			// VDAC4 (1.8): срез тот же (огибающая на удержании, LFO нет) — фильтр тот же: без powf и tanf
-			if (v->lowpassDirty || !v->lowpassFresValid || fres != v->lowpassFres)
-			{
-				float lowpassFc = (fres <= 13500 ? tsf_cents2Hertz(fres) / tmpSampleRate : 1.0f);
-				tmpLowpass.active = (lowpassFc < 0.499f);
-				if (tmpLowpass.active) tsf_voice_lowpass_setup(&tmpLowpass, lowpassFc);
-				v->lowpassFres = fres, v->lowpassFresValid = 1;
-			}
-		}
 
 		if (dynamicPitchRatio)
 		{
@@ -1934,6 +1924,45 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 		// Update LFOs.
 		if (updateModLFO) tsf_voice_lfo_process(&v->modlfo, blockSamples);
 		if (updateVibLFO) tsf_voice_lfo_process(&v->viblfo, blockSamples);
+
+		// VDAC4 (MIDI.ELF 1.13): фильтр — по срезу на конце куска (огибающая модуляции и LFO уже прошли
+		// кусок), а внутри куска его коэффициенты идут от прежних линейно, как громкость. До 1.13 срез брался
+		// на начале куска и стоял ступенью до следующего: при развёртке среза огибающей, LFO или CC74
+		// коэффициенты прыгали 689 раз в секунду (44100 / 64 отсчёта), и с резонансом это слышно призвуком
+		// 689 Гц (замер 12.12.2026: линия на 18 дБ над фоном, разность с шагом 4 отсчёта — минус 37 дБ).
+		// Почему наклон не раскачает фильтр: у устойчивого фильтра второго порядка знаменатель (b1, b2)
+		// лежит в треугольнике |b2| < 1, |b1| < 1 + b2; треугольник выпуклый, поэтому и все точки отрезка
+		// между двумя устойчивыми фильтрами — устойчивые. Срез не сменился — коэффициенты те же, без наклона.
+		// Срез или резонанс сменил контроллер (CC74, CC71, NRPN, давление: lowpassDirty) — новый фильтр сразу,
+		// как в 1.12: значение контроллера и так меняется скачком, а наклон на 64 отсчёта при сильном резонансе
+		// только меняет, как звенит резонатор до следующего сообщения (замер: щелчков не больше и не меньше).
+		rampLowpass = TSF_FALSE;
+		if (dynamicLowpass)
+		{
+			float fres = v->initialFilterFc + v->modlfo.level * v->modLfoToFilterFc + v->modenv.level * v->modEnvToFilterFc;
+			// VDAC4 (1.8): срез тот же (огибающая на удержании, LFO нет) — фильтр тот же: без powf и tanf
+			if (v->lowpassDirty || !v->lowpassFresValid || fres != v->lowpassFres)
+			{
+				const TSF_BOOL wasActive = tmpLowpass.active, byController = v->lowpassDirty;
+				const float fromA0 = tmpLowpass.a0, fromB1 = tmpLowpass.b1, fromB2 = tmpLowpass.b2;
+				float lowpassFc = (fres <= 13500 ? tsf_cents2Hertz(fres) / tmpSampleRate : 1.0f);
+				tmpLowpass.active = (lowpassFc < 0.499f);
+				if (tmpLowpass.active) tsf_voice_lowpass_setup(&tmpLowpass, lowpassFc);
+				v->lowpassFres = fres, v->lowpassFresValid = 1;
+				v->lowpassDirty = 0; // VDAC4 (1.13): следующие куски этого вызова — без пересчёта
+				// Фильтр был и остаётся, срез ведут огибающая и LFO — наклон; включился, выключился или его
+				// сменил контроллер — сразу, как прежде.
+				if (wasActive && tmpLowpass.active && !byController && blockSamples > 1)
+				{
+					const float inv = 1.0f / (float)blockSamples;
+					rampLowpass = TSF_TRUE;
+					rampA0 = fromA0, rampB1 = fromB1, rampB2 = fromB2;
+					stepA0 = (tmpLowpass.a0 - fromA0) * inv;
+					stepB1 = (tmpLowpass.b1 - fromB1) * inv;
+					stepB2 = (tmpLowpass.b2 - fromB2) * inv;
+				}
+			}
+		}
 
 		// VDAC4: громкость к концу куска — по огибающей после него; внутри — линейно.
 		gainEnd = (dynamicGain ? tsf_decibelsToGain(v->noteGainDB + v->modlfo.level * tmpModLfoToVolume) * (1.0f / 32767.0f) : noteGain) * v->ampenv.level;
@@ -1990,7 +2019,24 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 				}
 				if (isLooping && posInt > tmpLoopEnd) { posInt = tmpLoopStart + (posInt - tmpLoopStart) % loopLength; looped = 1; } // VDAC4
 			}
-			if (lowpass)
+			if (lowpass && rampLowpass)
+			{
+				// VDAC4 (1.13): срез сменился — коэффициенты шаг за шагом от прежних к новым (a1 всегда 2·a0);
+				// на последнем отсчёте куска они — новые.
+				float* m;
+				float ra0 = rampA0, rb1 = rampB1, rb2 = rampB2;
+				const float da0 = stepA0, db1 = stepB1, db2 = stepB2;
+				for (m = monoBlock; m != mono; m++)
+				{
+					const float val = *m;
+					ra0 += da0, rb1 += db1, rb2 += db2;
+					const float lp = val * ra0 + z1;
+					z1 = val * (ra0 + ra0) + z2 - rb1 * lp;
+					z2 = val * ra0 - rb2 * lp;
+					*m = lp;
+				}
+			}
+			else if (lowpass)
 			{
 				// VDAC4 (1.8): фильтр по отсчётам куска, на месте
 				float* m;
@@ -2020,7 +2066,16 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 			unsigned int oldFrac = posFrac;
 
 			// Low-pass filter.
-			if (tmpLowpass.active) val = tsf_voice_lowpass_process(&tmpLowpass, val);
+			if (tmpLowpass.active && rampLowpass)
+			{
+				// VDAC4 (1.13): коэффициенты — с наклоном, как в быстром пути
+				rampA0 += stepA0, rampB1 += stepB1, rampB2 += stepB2;
+				const float lp = val * rampA0 + tmpLowpass.z1;
+				tmpLowpass.z1 = val * (rampA0 + rampA0) + tmpLowpass.z2 - rampB1 * lp;
+				tmpLowpass.z2 = val * rampA0 - rampB2 * lp;
+				val = lp;
+			}
+			else if (tmpLowpass.active) val = tsf_voice_lowpass_process(&tmpLowpass, val);
 
 			switch (f->outputmode)
 			{

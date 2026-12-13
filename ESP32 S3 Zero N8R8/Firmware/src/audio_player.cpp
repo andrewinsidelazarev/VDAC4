@@ -77,6 +77,60 @@ i2s_chan_handle_t channelOf(void* channel) {
   return static_cast<i2s_chan_handle_t>(channel);
 }
 
+// --- Дизеринг (0.1.192) --------------------------------------------------------------------------------
+// ЦАП получает 16-битные отсчёты, а приложения отдают float (pcmWrite), трекер прошивки считает во float, и
+// громкость умножает отсчёт на volume / 256. До 0.1.192 лишние разряды просто отбрасывались: float — к нулю
+// (static_cast), громкость — сдвигом «>> 8» (вниз). Ошибка такого округления повторяет сам сигнал: на тихих
+// местах (хвосты реверберации, затухания, тихие вступления) это не шум, а искажение — гармоники и
+// «зернистость» звука, а у сдвига ещё и смещение на полразряда вниз. Громкость по умолчанию — 200, значит,
+// второе округление идёт всегда.
+// Теперь перед округлением к отсчёту прибавляется случайный шум с треугольным распределением от −1 до +1
+// младшего разряда (TPDF: разность двух равномерных случайных чисел), и округление — к ближайшему. Ошибка
+// становится ровным тихим шумом (около −101 дБ к полной шкале), не связанным с сигналом: тихие звуки не
+// искажаются, а растворяются в шуме, как в аналоговой записи. Цифровая тишина (ровно ноль) остаётся нулём —
+// в паузах шипения нет. Случайные числа — xorshift32: три сдвига и три «исключающих или» на отсчёт.
+
+// Следующее 32-битное случайное число (Марсалья, xorshift32; состояние — не ноль).
+inline uint32_t ditherNext(uint32_t& state) {
+  state ^= state << 13;
+  state ^= state >> 17;
+  state ^= state << 5;
+  return state;
+}
+
+// Отсчёт в шкале int16 (value = float · 32767) → int16: шум TPDF ±1 разряд, предел, округление к ближайшему.
+// Пример: 0,3 без шума всегда давал бы 0 — тихий сигнал пропадал бы целиком; с шумом это 0 или 1 (иногда −1),
+// в среднем ровно 0,3.
+inline int16_t ditherToPcm(float value, uint32_t& state) {
+  if (value == 0.0f) {
+    return 0;
+  }
+  const uint32_t random = ditherNext(state);
+  // Две независимые 16-битные половины: их разность / 65536 — треугольный шум от −1 до +1.
+  value += (static_cast<float>(random & 0xFFFFu) - static_cast<float>(random >> 16)) * (1.0f / 65536.0f);
+  if (value > 32767.0f) {
+    value = 32767.0f;
+  } else if (value < -32768.0f) {
+    value = -32768.0f;
+  }
+  // value + 32768,5 всегда больше нуля, и отбрасывание дроби — это округление вниз: вместе с «,5» —
+  // к ближайшему целому.
+  return static_cast<int16_t>(static_cast<int32_t>(value + 32768.5f) - 32768);
+}
+
+// Отсчёт · volume / 256 (громкость, volume < 256) с тем же шумом: произведение — в 1/256 разряда, шум — сумма
+// двух равномерных 0..255 минус 255 (треугольный от −255 до +255, то есть ±1 разряд), «+ 128 >> 8» —
+// округление к ближайшему (сдвиг целого со знаком у GCC — вниз).
+inline int16_t ditherScale(int16_t sample, int32_t volume, uint32_t& state) {
+  const int32_t scaled = static_cast<int32_t>(sample) * volume;
+  if (scaled == 0) {
+    return 0;
+  }
+  const uint32_t random = ditherNext(state);
+  const int32_t noise = static_cast<int32_t>(random & 0xFFu) + static_cast<int32_t>((random >> 8) & 0xFFu) - 255;
+  return static_cast<int16_t>((scaled + noise + 128) >> 8);
+}
+
 // Все буферы DMA остановленного канала — нулями: после запуска в ЦАП не уйдёт
 // ничего из того, что лежало в них до остановки.
 void preloadSilence(i2s_chan_handle_t channel) {
@@ -987,13 +1041,7 @@ void AudioPlayer::moduleStep() {
   xm_render(context, mix_, kModuleFrames);
   const float gain = 32767.0f * static_cast<float>(volume_.load()) / 256.0f;
   for (size_t index = 0; index < kModuleFrames * 2; ++index) {
-    float value = mix_[index] * gain;
-    if (value > 32767.0f) {
-      value = 32767.0f;
-    } else if (value < -32768.0f) {
-      value = -32768.0f;
-    }
-    pcm_[index] = static_cast<int16_t>(value);
+    pcm_[index] = ditherToPcm(mix_[index] * gain, ditherPlay_);   // 0.1.192: с шумом и округлением
   }
   writeI2s(kModuleFrames * 2 * sizeof(int16_t));
   uint8_t index = 0;
@@ -1244,8 +1292,9 @@ void AudioPlayer::play(size_t frames) {
   }
   const int32_t volume = volume_.load();
   if (volume != kFullVolume) {
+    // 0.1.192: громкость — с шумом и округлением к ближайшему (прежде «>> 8» отбрасывал разряды вниз).
     for (size_t index = 0; index < total * 2; ++index) {
-      pcm_[index] = static_cast<int16_t>((pcm_[index] * volume) >> 8);
+      pcm_[index] = ditherScale(pcm_[index], volume, ditherPlay_);
     }
   }
   writeI2s(total * 2 * sizeof(int16_t));
@@ -1371,8 +1420,9 @@ size_t AudioPlayer::pcmWrite(const float* frames, size_t count) {
       float right = channels == 2 ? source[index * channels + 1] : left;
       left = left > 1.0f ? 1.0f : (left < -1.0f ? -1.0f : left);
       right = right > 1.0f ? 1.0f : (right < -1.0f ? -1.0f : right);
-      chunk[index * 2] = static_cast<int16_t>(left * 32767.0f);
-      chunk[index * 2 + 1] = static_cast<int16_t>(right * 32767.0f);
+      // 0.1.192: с шумом и округлением к ближайшему (прежде — к нулю, без шума).
+      chunk[index * 2] = ditherToPcm(left * 32767.0f, ditherWrite_);
+      chunk[index * 2 + 1] = ditherToPcm(right * 32767.0f, ditherWrite_);
     }
     input_.write(reinterpret_cast<const uint8_t*>(chunk), part * 4);
     done += part;

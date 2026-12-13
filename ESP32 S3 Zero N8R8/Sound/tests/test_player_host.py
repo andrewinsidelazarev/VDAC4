@@ -361,6 +361,30 @@ def midi_events(events: list[tuple[int, bytes]]) -> bytes:
     return b'MThd' + struct.pack('>IHHH', 6, 0, 1, 480) + b'MTrk' + struct.pack('>I', len(body)) + body
 
 
+GS_RESET = b'\xF0\x0A\x41\x10\x42\x12\x40\x00\x7F\x00\x41\xF7'
+XG_ON = b'\xF0\x08\x43\x10\x4C\x00\x00\x7E\x00\xF7'
+
+
+def gs_sysex(address: int, *data: int) -> bytes:
+    """Событие SMF: SysEx Roland GS (DT1) в адрес 40 01 address, с контрольной суммой Roland."""
+    payload = [0x40, 0x01, address, *data]
+    body = bytes([0x41, 0x10, 0x42, 0x12, *payload, (128 - sum(payload) % 128) % 128, 0xF7])
+    return bytes([0xF0, len(body)]) + body
+
+
+def xg_sysex(address: int, *data: int) -> bytes:
+    """Событие SMF: SysEx Yamaha XG (Parameter Change) в адрес 02 01 address."""
+    body = bytes([0x43, 0x10, 0x4C, 0x02, 0x01, address, *data, 0xF7])
+    return bytes([0xF0, len(body)]) + body
+
+
+def xg_bulk(address: int, *data: int) -> bytes:
+    """Событие SMF: пачка Yamaha XG (Bulk Dump) с адреса 02 01 address, с контрольной суммой."""
+    payload = [len(data) >> 7, len(data) & 0x7F, 0x02, 0x01, address, *data]
+    body = bytes([0x43, 0x00, 0x4C, *payload, (128 - sum(payload) % 128) % 128, 0xF7])
+    return bytes([0xF0, len(body)]) + body
+
+
 def energy(samples, start: float, end: float) -> float:
     part = samples[int(start * RATE):int(end * RATE)]
     return sum(value * value for value in part) / max(1, len(part))
@@ -1377,6 +1401,75 @@ class PlayerHostTest(unittest.TestCase):
             difference = [a - b for a, b in zip(left, right)]
             side[label] = energy(difference, 0.2, 0.8) / max(1.0, energy(left, 0.2, 0.8))
         self.assertGreater(side['chorus'], side['dry'] * 3 + 0.01, side)
+
+    # MIDI.ELF 1.13: системные реверберация и хорус по SysEx GS (40 01 30..3F) и XG (02 01 00..2F).
+    def fx_hit(self, setup: list[bytes], reverb: int, chorus: int) -> tuple[list[int], list[int]]:
+        """Деревянная коробочка (ударные) в 0,1 с с посылами CC91 и CC93; SysEx setup — в начале песни."""
+        events = [(0, data) for data in setup]
+        events += [(10, bytes([0xB9, 0x5B, reverb])), (10, bytes([0xB9, 0x5D, chorus])),
+                   (96, b'\x99\x4C\x7F'), (144, b'\x89\x4C\x00'), (2400, b'\xB9\x07\x64')]
+        return self.midi_pcm(events)
+
+    def fx_tail(self, setup: list[bytes], reverb: int = 127, chorus: int = 0) -> float:
+        """Хвост 0,5–2,2 с относительно удара 0,1–0,2 с (выравнивание громкости не влияет на отношение)."""
+        left, right = self.fx_hit(setup, reverb, chorus)
+        hit = energy(left, 0.1, 0.2) + energy(right, 0.1, 0.2)
+        return (energy(left, 0.5, 2.2) + energy(right, 0.5, 2.2)) / max(1.0, hit)
+
+    def test_midi_effect_sysex_defaults_are_exact(self) -> None:
+        # Явные значения по умолчанию (GS: Hall 2, Chorus 3; XG: Hall 1, Chorus 1) — тот же звук до отсчёта:
+        # эффекты меняются отношением к эффекту режима по умолчанию, и без SysEx они как в 1.12.
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        cases = {
+            'gs': ([GS_RESET], [GS_RESET, gs_sysex(0x30, 4), gs_sysex(0x38, 2)]),
+            'plain': ([], [gs_sysex(0x30, 4), gs_sysex(0x33, 64), gs_sysex(0x34, 64), gs_sysex(0x3A, 64)]),
+            'xg': ([XG_ON], [XG_ON, xg_sysex(0x00, 0x01, 0x00), xg_sysex(0x20, 0x41, 0x00),
+                             xg_sysex(0x0C, 64), xg_sysex(0x2C, 64), xg_sysex(0x22, 6)]),
+        }
+        for label, (plain, explicit) in cases.items():
+            self.assertTrue(self.fx_hit(plain, 100, 100) == self.fx_hit(explicit, 100, 100), label)
+
+    def test_midi_reverb_follows_sysex(self) -> None:
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        gs = {label: self.fx_tail(setup) for label, setup in (
+            ('default', [GS_RESET]), ('long', [GS_RESET, gs_sysex(0x34, 127)]),       # 6,36 с против 1,82 с
+            ('short', [GS_RESET, gs_sysex(0x34, 0)]), ('room1', [GS_RESET, gs_sysex(0x30, 0)]))}
+        self.assertGreater(gs['long'], gs['default'] * 2, gs)
+        self.assertLess(gs['short'] * 2, gs['default'], gs)
+        self.assertLess(gs['room1'], gs['default'], gs)
+        # Выключенная реверберация: посыл CC91 ни на что не влияет. (Сравнивать с CC91 0 без SysEx нельзя: у
+        # коробочки в банке свой посыл реверберации, и немного её звучит и при CC91 0.)
+        off = [GS_RESET, gs_sysex(0x33, 0)]
+        self.assertTrue(self.fx_hit(off, 127, 0) == self.fx_hit(off, 0, 0), 'GS: уровень реверберации 0')
+        xg = {label: self.fx_tail(setup) for label, setup in (
+            ('default', [XG_ON]), ('long', [XG_ON, xg_sysex(0x02, 69)]),               # 30 с (предел 0,985)
+            ('room', [XG_ON, xg_sysex(0x00, 0x02, 0x00)]), ('basement', [XG_ON, xg_sysex(0x00, 0x13, 0x00)]))}
+        self.assertGreater(xg['long'], xg['default'] * 2, xg)
+        self.assertLess(xg['room'], xg['default'], xg)
+        self.assertLess(xg['basement'] * 2, xg['default'], xg)
+        for label, off in (('No Effect', [XG_ON, xg_sysex(0x00, 0x00, 0x00)]), ('уровень 0', [XG_ON, xg_sysex(0x0C, 0)])):
+            self.assertTrue(self.fx_hit(off, 127, 0) == self.fx_hit(off, 0, 0), f'XG: {label}')
+        self.assertTrue(self.fx_hit([XG_ON, xg_bulk(0x00, 0x02, 0x00)], 127, 0) ==
+                        self.fx_hit([XG_ON, xg_sysex(0x00, 0x02, 0x00)], 127, 0), 'XG: тип пачкой — как параметром')
+
+    def test_midi_chorus_follows_sysex(self) -> None:
+        if not BANK.is_file():
+            self.skipTest(f'нет {BANK}')
+        # Выключенный хорус: посыл CC93 ни на что не влияет.
+        for label, off in (('XG: хорус No Effect', [XG_ON, xg_sysex(0x20, 0x40, 0x00)]),
+                           ('GS: уровень хоруса 0', [GS_RESET, gs_sysex(0x3A, 0)])):
+            self.assertTrue(self.fx_hit(off, 0, 127) == self.fx_hit(off, 0, 0), label)
+        # Посыл хоруса в реверберацию (40 01 3F): хвост реверберации и без посыла CC91.
+        late = {label: self.fx_tail(setup, reverb=0, chorus=127) for label, setup in (
+            ('chorus', [GS_RESET]), ('to_reverb', [GS_RESET, gs_sysex(0x3F, 127)]))}
+        self.assertGreater(late['to_reverb'], late['chorus'] * 10 + 1e-6, late)
+        # Флэнжер (макрос 5: обратная связь 112) — другой звук, и он затухает (обратная связь устойчива).
+        flanger, _ = self.fx_hit([GS_RESET, gs_sysex(0x38, 5)], 0, 127)
+        chorus, _ = self.fx_hit([GS_RESET], 0, 127)
+        self.assertNotEqual(flanger, chorus)
+        self.assertLess(energy(flanger, 1.5, 2.4), energy(flanger, 0.1, 0.2) / 1000 + 1)
 
     def test_midi_portamento_glides(self) -> None:
         if not BANK.is_file():

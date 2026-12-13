@@ -250,6 +250,11 @@ class AudioPlayer {
   // Вывод PCM приложения: частота источника (после неё — repeat_), каналы.
   std::atomic<uint32_t> pcmRate_;
   uint8_t pcmChannels_;
+  // Генераторы шума дизеринга (0.1.192, ditherToPcm и ditherScale в audio_player.cpp): у задачи приложения
+  // (pcmWrite) и у задачи звука (play, moduleStep) — свой, чтобы две задачи не делили одно состояние.
+  // Начальные значения — любые, кроме нуля (у генератора xorshift ноль так и остаётся нулём).
+  uint32_t ditherWrite_ = 0x6D2B79F5u;
+  uint32_t ditherPlay_ = 0x9E3779B9u;
 
   volatile bool ready_;
   std::atomic<bool> streamOpen_;

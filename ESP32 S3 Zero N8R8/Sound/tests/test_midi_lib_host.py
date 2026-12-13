@@ -36,7 +36,9 @@ CHECKS = ['tml_format1_merge_keeps_every_track', 'tml_tempo_changes_do_not_drift
           'mono_mode', 'sf2_fixed_key', 'sf2_rom_samples', 'missing_preset_is_silent',
           'tml_sysex_events', 'tml_many_tracks_fast', 'sf2_out_of_memory_is_clean',
           # MIDI.ELF 1.12: огибающая до −96 дБ, затихший голос освобождает место.
-          'envelope_release_96db', 'silent_voice_freed']
+          'envelope_release_96db', 'silent_voice_freed',
+          # MIDI.ELF 1.13: срез фильтра без ступеней раз в 64 отсчёта.
+          'filter_sweep_without_steps']
 
 
 class MidiLibHostTest(unittest.TestCase):

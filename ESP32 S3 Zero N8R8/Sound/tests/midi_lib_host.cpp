@@ -1167,6 +1167,48 @@ bool silent_voice_freed() {
          check(late_g == 1, "голос с удержанием 60 дБ снят");
 }
 
+// --- MIDI.ELF 1.13 ------------------------------------------------------------------------
+
+enum { G_MODENV_TO_FC = 11, G_MODENV_ATTACK = 26 };
+
+// Левый канал total отсчётов, рендер кусками по part (part = 4 — фильтр пересчитывается почти на
+// каждом отсчёте, как непрерывный).
+std::vector<float> render_left(tsf* f, int part, int total) {
+  std::vector<float> left;
+  float out[2 * 64], sends[3 * 64];
+  for (int done = 0; done < total; done += part) {
+    tsf_render_float_sends(f, out, sends, part);
+    for (int i = 0; i < part; ++i) left.push_back(out[2 * i]);
+  }
+  return left;
+}
+
+// Огибающая модуляции разворачивает срез на 6 октав (3000 → 10200 центов) за ~1 с, резонанс 20 дБ, синус
+// 441 Гц проходит через пик резонанса. Рендер кусками по 64 против кусков по 4 (почти непрерывный срез):
+// до 1.13 срез с начала куска стоял ступенью все 64 отсчёта, коэффициенты прыгали 689 раз в секунду —
+// разность −28,9 дБ к сигналу, боковая линия 441 + 689 Гц −73 дБ. С 1.13 срез — на конце куска, внутри
+// коэффициенты идут линейно: разность −51,8 дБ (остаток — у самой ноты, не ступени), линия −121 дБ.
+bool filter_sweep_without_steps() {
+  const Zone zone = looped_zone({{G_FC, 3000}, {G_Q, 200}, {G_MODENV_TO_FC, 7200}, {G_MODENV_ATTACK, 3600}});
+  tsf* f = simple_bank(zone);
+  tsf* g = simple_bank(zone);
+  if (!check(f != nullptr && g != nullptr, "банк не загрузился")) return false;
+  tsf_channel_note_on(f, 0, 60, 1.0f);
+  tsf_channel_note_on(g, 0, 60, 1.0f);
+  const int total = 44100;
+  const std::vector<float> coarse = render_left(f, 64, total), fine = render_left(g, 4, total);
+  tsf_close(f);
+  tsf_close(g);
+  double signal = 0.0, error = 0.0;
+  for (int i = 0; i < total; ++i) {
+    signal += double(fine[i]) * fine[i];
+    error += double(coarse[i] - fine[i]) * (coarse[i] - fine[i]);
+  }
+  const double db = 10.0 * std::log10(std::max(error, 1e-30) / std::max(signal, 1e-30));
+  if (std::getenv("MIDI_LIB_VERBOSE")) std::fprintf(stderr, "filter_sweep_without_steps: %.1f dB\n", db);   // замер
+  return check(signal > 1.0 && db < -45.0, "разность кусков 64 и 4: " + std::to_string(db) + " дБ");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);   // при падении вывод до него не теряется
   report("tml_format1_merge_keeps_every_track", tml_format1_merge_keeps_every_track());
@@ -1215,5 +1257,6 @@ int main() {
   report("sf2_out_of_memory_is_clean", sf2_out_of_memory_is_clean());
   report("envelope_release_96db", envelope_release_96db());
   report("silent_voice_freed", silent_voice_freed());
+  report("filter_sweep_without_steps", filter_sweep_without_steps());
   return g_failures ? 1 : 0;
 }
