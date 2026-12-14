@@ -197,6 +197,14 @@ class ModuleApp : public App {
   static int coreDataOpen(const char* name, void** file, uint32_t* size);
   static int coreDataRead(void* file, uint32_t offset, void* data, uint32_t count, uint32_t* got);
   static void coreDataClose(void* file);
+  // ABI 1.23: свой кэш приложения на флешке USB (app_cache_files.hpp, 0.1.193)
+  static int coreCacheReady();
+  static int coreCacheOpen(const char* name, int mode, void** file, uint32_t* size);
+  static int coreCacheRead(void* file, uint32_t offset, void* data, uint32_t count, uint32_t* got);
+  static int coreCacheWrite(void* file, const void* data, uint32_t count);
+  static int coreCacheClose(void* file, int keep);
+  static int coreCacheRemove(const char* name);
+  static int coreCacheList(const char* dir, void (*each)(void*, const char*, uint32_t, uint32_t), void* context);
   // MOD_QUERY с флагом 0x04: файл данных приложения app — на флешку (0.1.165); программа Z80 назвала
   // номер файла (index >= 0) — на учёт, читать у неё по запросу (0.1.166 — без флешки, 0.1.167 — всегда,
   // флешку для файлов данных не трогать)

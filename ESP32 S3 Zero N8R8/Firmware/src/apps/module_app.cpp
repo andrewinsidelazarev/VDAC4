@@ -41,6 +41,7 @@
 #include "zifi/sd2_files.hpp"
 #include "zifi/tang_files.hpp"
 #include "zifi/app_data_files.hpp"
+#include "zifi/app_cache_files.hpp"
 #include "zifi/usb_drive.hpp"
 
 namespace {
@@ -56,6 +57,17 @@ zifi::AppDataFiles& appData() {
     void* place = heap_caps_malloc(sizeof(zifi::AppDataFiles), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return place != nullptr ? new (place) zifi::AppDataFiles(zifi::UsbDrive::kAppDataRoot)
                             : new zifi::AppDataFiles(zifi::UsbDrive::kAppDataRoot);
+  }();
+  return *files;
+}
+
+// Свой кэш приложения на флешке (0.1.193, ABI 1.23): задачи приложения, свой замок. Объект — в PSRAM,
+// как appData: внутренней памяти мало.
+zifi::AppCacheFiles& appCache() {
+  static zifi::AppCacheFiles* files = [] {
+    void* place = heap_caps_malloc(sizeof(zifi::AppCacheFiles), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return place != nullptr ? new (place) zifi::AppCacheFiles(zifi::UsbDrive::kAppDataRoot)
+                            : new zifi::AppCacheFiles(zifi::UsbDrive::kAppDataRoot);
   }();
   return *files;
 }
@@ -350,6 +362,13 @@ ModuleApp::ModuleApp(AppHost& host, AudioPlayer& player) : host_(host), player_(
   core_.link_read_checked = coreLinkReadChecked;
   core_.link_burst_dma = coreLinkBurstDma;
   core_.link_burst_wait = coreLinkBurstWait;
+  core_.cache_ready = coreCacheReady;
+  core_.cache_open = coreCacheOpen;
+  core_.cache_read = coreCacheRead;
+  core_.cache_write = coreCacheWrite;
+  core_.cache_close = coreCacheClose;
+  core_.cache_remove = coreCacheRemove;
+  core_.cache_list = coreCacheList;
 }
 
 void ModuleApp::begin() {
@@ -748,6 +767,81 @@ int ModuleApp::coreDataRead(void* file, uint32_t offset, void* data, uint32_t co
 
 void ModuleApp::coreDataClose(void* file) {
   appData().close(file);
+}
+
+// ABI 1.23 (0.1.193): свой кэш приложения на флешке — /SYSTEM/CACHE/<ПРИЛОЖЕНИЕ>/ (имя его ELF без «.ELF»).
+// Том — номер монтирования флешки (вынули и вставили — дескрипторы закрыты); буква диска FatFs — для
+// списка папки самим FatFs (имя, длина, время за один проход).
+namespace {
+void cacheAppName(const char* elf, char* app, size_t size) {
+  size_t i = 0;
+  for (; elf != nullptr && i + 1 < size && elf[i] != 0 && elf[i] != '.'; ++i) {
+    app[i] = elf[i];
+  }
+  app[i] = 0;
+}
+}  // namespace
+
+static bool cacheVolume() {
+#if ZIFI_HAS_USB_DRIVE
+  zifi::UsbDrive& drive = zifi::usbDrive();
+  const bool ready = drive.isReady();
+  char letter[4] = {};
+  if (ready && drive.fatDrive(letter, sizeof(letter))) {
+    appCache().setDrive(letter, zifi::UsbDrive::kAppDataRoot + strlen(zifi::UsbDrive::kMountPoint));
+  } else {
+    appCache().setDrive("", "");
+  }
+  appCache().setVolume(ready ? drive.generation() : 0);
+  return ready;
+#else
+  appCache().setVolume(0);
+  return false;
+#endif
+}
+
+int ModuleApp::coreCacheReady() {
+#if ZIFI_HAS_USB_DRIVE
+  return zifi::usbDrive().isReady() ? 1 : 0;
+#else
+  return 0;
+#endif
+}
+
+int ModuleApp::coreCacheOpen(const char* name, int mode, void** file, uint32_t* size) {
+  char app[9];
+  cacheAppName(instance_ != nullptr ? instance_->appName_ : "", app, sizeof(app));
+  cacheVolume();
+  return appCache().open(app, name, mode, file, size);
+}
+
+int ModuleApp::coreCacheRead(void* file, uint32_t offset, void* data, uint32_t count, uint32_t* got) {
+  cacheVolume();
+  return appCache().read(file, offset, data, count, got);
+}
+
+int ModuleApp::coreCacheWrite(void* file, const void* data, uint32_t count) {
+  cacheVolume();
+  return appCache().write(file, data, count);
+}
+
+int ModuleApp::coreCacheClose(void* file, int keep) {
+  cacheVolume();
+  return appCache().close(file, keep != 0);
+}
+
+int ModuleApp::coreCacheRemove(const char* name) {
+  char app[9];
+  cacheAppName(instance_ != nullptr ? instance_->appName_ : "", app, sizeof(app));
+  cacheVolume();
+  return appCache().remove(app, name);
+}
+
+int ModuleApp::coreCacheList(const char* dir, void (*each)(void*, const char*, uint32_t, uint32_t), void* context) {
+  char app[9];
+  cacheAppName(instance_ != nullptr ? instance_->appName_ : "", app, sizeof(app));
+  cacheVolume();
+  return appCache().list(app, dir, each, context);
 }
 
 // [флаги][длина LE32][время FAT LE32][имя, 0] → [0 есть / 1 шли / 2 нет места / 3 плохое имя][свободно LE32]
@@ -1804,6 +1898,7 @@ void ModuleApp::stopApp() {
     coreSockClose(static_cast<int>(i));
   }
   appData().closeAll();                  // файлы данных приложения (data_open, 0.1.165)
+  appCache().closeAll();                 // свой кэш приложения на флешке (cache_open, 0.1.193)
   for (size_t i = 0; i < kMaxDiskFiles; ++i) {
     if (g_diskFiles[i] != nullptr) {
       coreSdClose(g_diskFiles[i]);

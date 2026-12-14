@@ -484,6 +484,20 @@ bool UsbDrive::isReady() const { return g_state.load() == kReady; }
 
 uint32_t UsbDrive::generation() const { return g_generation.load(); }
 
+bool UsbDrive::fatDrive(char* out, size_t size) const {
+  msc_device_t* device = g_device;
+  if (out == nullptr || size < 3 || g_state.load() != kReady || device == nullptr) {
+    return false;
+  }
+  // Диск FatFs флешки = её том (VolToPart: том N — диск N), как у setTransferBytes
+  const BYTE pdrv = ff_diskio_get_pdrv_disk(&device->disk);
+  if (pdrv >= FF_VOLUMES) {
+    return false;
+  }
+  snprintf(out, size, "%c:", static_cast<char>('0' + pdrv));
+  return true;
+}
+
 uint32_t UsbDrive::transferBytes() const {
   return g_state.load() == kReady ? g_transferBytes.load() : 0;
 }
