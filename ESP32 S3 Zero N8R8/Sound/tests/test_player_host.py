@@ -629,6 +629,8 @@ class PlayerHostTest(unittest.TestCase):
         self.assertEqual(values['start'], '0')
         self.assertEqual(values['tone_own'], '0', 'тон делает ядро')
         self.assertEqual(values['tasks_after_stop'], '0', 'задача плеера кончилась')
+        self.assertLessEqual(int(values['core1_max_priority']), 1,
+                             'задача плеера на ядре 1 выше обмена с Evo (loopTask, приоритет 1)')
         self.assertEqual(values['modules_after_stop'], '0', 'декодер закрыт')
         self.assertEqual(values.get('replies_outside', '0'), '0')
         return values
@@ -2390,6 +2392,10 @@ class RadioTest(unittest.TestCase):
         self.log = result.stderr.decode('cp866', 'replace')
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         self.assertEqual(values['tasks_after_stop'], '0', 'задачи плеера (и радио) вышли')
+        # задача радио — на ядре 1 рядом с обменом с Evo: выше его приоритета 1 — плагин без ответов,
+        # пока она считает вход в TLS (PLAYER до 1.53, станция с сертификатом ECDSA)
+        self.assertLessEqual(int(values['core1_max_priority']), 1,
+                             'задача радио на ядре 1 выше обмена с Evo (loopTask, приоритет 1)')
         self.assertEqual(values['modules_after_stop'], '0')
         return values
 

@@ -198,6 +198,9 @@ bool noWorker = false;
 int busyRenderMs = 0;                  // --busy-render МС: render декодера дольше на столько
 int workerBusyMs = 0;                  // --worker-busy МС: ядро 1 занято после каждого render
 std::atomic<unsigned> workerPriority{0};
+// Самый высокий приоритет задачи плеера на ядре 1. Обмен с Evo (loopTask) — там же с приоритетом 1:
+// задача выше его останавливает ответы плагину («ESP does not answer», радио до PLAYER 1.53).
+std::atomic<unsigned> core1MaxPriority{0};
 std::atomic<long long> core1BusyUntil{0};   // ... до этого мига (такты steady_clock)
 std::thread::id scenarioThread;        // поток сценария — «задача команд Evo»
 
@@ -310,6 +313,7 @@ void coreDelay(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseco
 
 int coreTaskStart(zm_task_fn fn, void* arg, uint32_t stack, uint8_t priority, int8_t core) {
   const bool isWorker = core == 1 && stack == 4096;
+  if (core == 1 && priority > core1MaxPriority) core1MaxPriority = priority;
   if (isWorker) workerPriority = priority;
   if (noWorker && isWorker) {
     return ZM_ERROR;                   // помощник PLAYER на ядре 1
@@ -1264,6 +1268,7 @@ void stopApp() {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   print("tasks_after_stop", tasks);
+  print("core1_max_priority", core1MaxPriority);
   print("modules_after_stop", modulesOpen);
   print("module_loads", moduleLoads);
   std::lock_guard<std::mutex> lock(allocLock);
