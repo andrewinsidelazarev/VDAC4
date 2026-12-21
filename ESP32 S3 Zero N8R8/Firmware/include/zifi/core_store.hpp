@@ -40,7 +40,7 @@ const char* sync(const char* name, Progress progress, void* ctx);
 // Загрузить ядро в ПЛИС (не в кэше — сначала с SD) и дождаться его на LINK; *version — VERSION
 // нового ядра. SD Tang при этом снимается: у ядра из кэша моста к ней нет. Удача — только если
 // работает ядро из кэша (личность 3+); не вышло — Tang возвращается в слот 0 (TS-Config).
-// Ядро, у которого есть свой слот во flash Tang (kFlashCores: VIDEO — слот 3), грузится оттуда
+// Ядро, у которого есть свой слот во flash Tang (kFlashCores: VIDEO — слот 3, OS — слот 4), грузится оттуда
 // (прошивка BL616 35+, команда BOOT); в слоте нет битстрима или BL616 старше — как прежде, с SD
 // через кэш.
 const char* load(const char* name, uint32_t* version, Progress progress, void* ctx);
@@ -51,7 +51,10 @@ struct FlashCore {
   uint32_t slot;
   uint32_t personality;
 };
-constexpr FlashCore kFlashCores[] = {{"VIDEO", 3, 0x05}};
+// OS (0.1.194, 18.12.2026) — ядро ОС для S31 (личность 0x10, ветка esp32-s31, Cores/OS): 2D-ускоритель,
+// вывод 720p; его образ пишут в слот 4 (`tang_tool.py update --slot 4`), запускает консоль
+// `tang core load OS`, назад — `tang boot`. Слот 4 пуст — как прочие ядра, CORES/OS.BIN с SD Tang.
+constexpr FlashCore kFlashCores[] = {{"VIDEO", 3, 0x05}, {"OS", 4, 0x10}};
 // То же без SD: ядро уже в кэше (служба 8268, tang_tool.py core-load).
 const char* loadCached(const char* name, uint32_t* version);
 // Слой ESP ядра `ИМЯ.ELF` с SD Tang — в PSRAM (*data освобождает вызывающий, heap_caps_free);
