@@ -286,6 +286,17 @@ enum Command : uint8_t {
   kAck = 0xFE,
 };
 
+// Команда 0x6F — кусок файла данных приложения (0.1.166), только если в ней есть управление куска:
+// [номер запроса][смещение LE32], kDataPiecePrefix байт; пустой кусок («не прочитала») — ровно эти 5.
+// Короче — не кусок. Тем же номером 0x6F плагин VDAC4 Cores с октября 2026 отвечает слою ядра (C64,
+// NES, MD, AMIGA; диапазон команд слоёв 6E..7E) итогом запроса к карте Evo — ровно один байт [код].
+// С 0.1.166 по 0.1.195 прошивка забирала себе любой 0x6F, и этот ответ до слоя не доходил (C64:
+// «plugin does not answer SS_GAME», записи дисковода на карту Evo не шли); с 0.1.196 короткий 0x6F
+// идёт приложению обычным путём (ModuleApp::handleCommand → app->command).
+constexpr bool isDataPiece(uint8_t command, size_t length) {
+  return command == kDataPiece && length >= kDataPiecePrefix;
+}
+
 enum OnlineUpdateRelation : uint8_t {
   kOnlineUpdateSame = 0,
   kOnlineUpdateNewer = 1,

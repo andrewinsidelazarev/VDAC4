@@ -20,7 +20,9 @@ tests/app_data_files_host.cpp: «флешка» — временная папк�
 - (0.1.175) поиск на флешке: папка приложения первая, потом все вложенные папки корня по алфавиту на
   любой глубине, имя без учёта регистра; первая папка с файлом — «домашняя», файлы из разных папок не
   смешиваются; ненайденное помнится до closeAll; том 0 (флешки нет) — не ищется; папка с именем файла
-  — не файл; в журнал — одна строка на файл.
+  — не файл; в журнал — одна строка на файл;
+- (0.1.196) 0x6F короче 5 байтов — не кусок (protocol.hpp isDataPiece): это ответ плагина VDAC4 Cores
+  слою ядра, он идёт приложению; ожидающий запрос его не берёт.
 Без Visual Studio Build Tools тест пропускается.
 """
 import shutil
@@ -37,6 +39,7 @@ SCENARIOS = [
     'newer_card_file_is_sent_again', 'room_counts_the_old_copy', 'bad_names_are_refused',
     'interleaved_handles_read_their_files', 'handles_run_out',
     'remote_reads_match_the_card', 'remote_registry', 'remote_request_pieces', 'drive_search',
+    'short_6f_is_not_a_piece',
 ]
 
 

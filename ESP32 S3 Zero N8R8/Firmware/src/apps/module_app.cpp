@@ -450,8 +450,13 @@ bool ModuleApp::handleCommand(const PacketView& packet) {
       handleCommit();
       return true;
     case kDataPiece:
-      handleDataPiece(packet);
-      return true;
+      // кусок файла данных (5 байтов и больше) — прошивке; короче — ответ плагина VDAC4 Cores слою
+      // ядра [код] (0.1.196, protocol.hpp isDataPiece): дальше, к приложению
+      if (isDataPiece(packet.command, packet.length)) {
+        handleDataPiece(packet);
+        return true;
+      }
+      break;
     case kAppStart:
       handleStart(packet);
       return true;

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "zifi/app_data_files.hpp"
+#include "zifi/protocol.hpp"
 
 using zifi::AppDataFiles;
 
@@ -724,6 +725,33 @@ bool driveSearch() {
   return true;
 }
 
+// 0.1.196: 0x6F короче 5 байтов — не кусок файла данных. Им плагин VDAC4 Cores отвечает слою ядра
+// итогом запроса к карте Evo (ровно один байт): ModuleApp отдаёт его приложению, а не AppDataRequest.
+bool short6fIsNotAPiece() {
+  using zifi::isDataPiece;
+  for (size_t length = 0; length < zifi::kDataPiecePrefix; ++length) {
+    if (isDataPiece(zifi::kDataPiece, length)) {
+      return fail("short_6f_is_not_a_piece", "a short 0x6F is taken as a data piece");
+    }
+  }
+  if (!isDataPiece(zifi::kDataPiece, 5) || !isDataPiece(zifi::kDataPiece, 5 + 512) ||
+      !isDataPiece(zifi::kDataPiece, zifi::kMaxMediaPayload)) {
+    return fail("short_6f_is_not_a_piece", "a data piece (empty or with data) is not recognised");
+  }
+  if (isDataPiece(zifi::kEventDataRead, 5) || isDataPiece(0x70, 9)) {
+    return fail("short_6f_is_not_a_piece", "another command is taken as a data piece");
+  }
+  // и сам запрос такой байт не берёт: ожидание куска не сбивается
+  zifi::AppDataRequest request;
+  uint8_t buffer[16] = {};
+  request.begin(3, 0, sizeof buffer, buffer);
+  const uint8_t status[1] = {3};               // «код 3» плагина совпал с номером запроса
+  if (request.piece(status, sizeof status) != zifi::AppDataRequest::kIgnored) {
+    return fail("short_6f_is_not_a_piece", "a one-byte answer changed the pending request");
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -749,6 +777,7 @@ int main(int argc, char** argv) {
       {"remote_registry", remoteRegistry},
       {"remote_request_pieces", remoteRequestPieces},
       {"drive_search", driveSearch},
+      {"short_6f_is_not_a_piece", short6fIsNotAPiece},
   };
   for (const Scenario& scenario : scenarios) {
     if (!scenario.run()) {

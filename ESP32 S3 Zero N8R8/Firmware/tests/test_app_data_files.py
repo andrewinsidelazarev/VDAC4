@@ -145,6 +145,13 @@ class AppDataFilesTest(unittest.TestCase):
         command = function_body(self.modules, "bool ModuleApp::handleCommand(const PacketView& packet)")
         self.assertLess(command.index("case kDataPiece:"), command.index("app_->command_first"),
                         "кусок — прошивке, не приложению")
+        # 0.1.196: короткий 0x6F (ответ плагина VDAC4 Cores слою ядра, 1 байт) — приложению
+        case = command[command.index("case kDataPiece:"):command.index("case kAppStart:")]
+        self.assertIn("if (isDataPiece(packet.command, packet.length)) {", case)
+        self.assertIn("handleDataPiece(packet);", case)
+        self.assertTrue(case.rstrip().endswith("break;"), "не кусок — дальше, к app_->command")
+        self.assertIn("return command == kDataPiece && length >= kDataPiecePrefix;",
+                      read("include", "zifi", "protocol.hpp"))
 
     def test_remote_fetch_waits_and_repeats(self) -> None:
         fetch = function_body(self.modules, "bool ModuleApp::remoteFetch(")
