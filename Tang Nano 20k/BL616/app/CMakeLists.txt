@@ -11,6 +11,11 @@ target_sources(app PRIVATE
     fw_commit.c
     sha256.c
 )
+# VDAC4_TANG_3921 в окружении — сборка для Tang Nano 20K rev 3920/3921: MOSI и MISO на других
+# выводах BL616, по сети принимается только образ той же ревизии (board_rev.h). Без неё — 3923.
+if(DEFINED ENV{VDAC4_TANG_3921})
+    sdk_add_compile_definitions(-DVDAC4_TANG_3921)
+endif()
 # VDAC4_COPRO_BRIDGE в окружении — прошивка 10, мост: только обновление по сети и перезагрузка
 # ПЛИС, без сопроцессора (FTC_BRIDGE) — маленький образ, который прошивка 9 принимает (её куча
 # мала); с моста ставится полная

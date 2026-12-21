@@ -227,7 +227,17 @@ bool bflb_dma_channel_isbusy(struct bflb_device_s *d) { (void)d; return false; }
 void bflb_spi_link_txdma(struct bflb_device_s *d, bool e) { (void)d; (void)e; }
 void bflb_spi_link_rxdma(struct bflb_device_s *d, bool e) { (void)d; (void)e; }
 void bflb_l1c_dcache_clean_range(void *a, uint32_t n) { (void)a; (void)n; }
-void bflb_gpio_init(struct bflb_device_s *d, uint8_t pin, uint32_t cfg) { (void)d; (void)pin; (void)cfg; }
+/* Какие выводы fpga_link.c отдал SPI0 и у каких подтяжка вниз: update_test.cpp сверяет их с
+   ревизией платы, под которую собран fpga_link.c (board_rev.h: 3923 или 3920/3921). */
+uint32_t model_spi_pins, model_pulldown_pins;
+void bflb_gpio_init(struct bflb_device_s *d, uint8_t pin, uint32_t cfg)
+{
+    (void)d;
+    if (cfg & GPIO_FUNC_SPI0)
+        model_spi_pins |= 1u << pin;
+    if (cfg & GPIO_PULLDOWN)
+        model_pulldown_pins |= 1u << pin;
+}
 void bflb_gpio_reset(struct bflb_device_s *d, uint8_t pin)
 {
     (void)d;

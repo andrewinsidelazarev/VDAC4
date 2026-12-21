@@ -40,7 +40,12 @@ namespace Vdac4Flasher
         Button main, skip, back, stop, fetchAgain;
         TextBox log;
         System.Windows.Forms.Timer timer;
-        CheckBox tangSlot0, tangSlot1, tangSlot3;
+        CheckBox tangSlot0, tangSlot1, tangSlot3, tangSlot4;
+        // Ревизия платы Tang Nano 20K для шага 2 (21.12.2026, пользователь: «чтобы пользователь в прошивальнике
+        // флажками выбирал бы свою ревизию»): 3923 или 3921 (так же 3920); 0 — ещё не выбрана, и «Прошить» не
+        // включится. Сама программа ревизию не узнаёт: по USB у BL616 обеих ревизий видно одно и то же.
+        int tangRev;
+        RadioButton rev3923, rev3921;
         bool busy, detecting, found;
         UiReport report;
 
@@ -100,6 +105,7 @@ namespace Vdac4Flasher
         void ShowSnapshotPage(int p)
         {
             for (int i = 0; i < p; i++) { marks[i] = Mark.Done; results[i] = Written(i); }
+            if (p == StepBl616 && fw.Bl616 != null) tangRev = 3923;     // картинка шага 2 — с выбранной ревизией
             ShowPage(p);
             if (p >= StepEsp && p <= StepFonts) {
                 string[] dev = { "", Lang.T("Найден ESP32-S3: COM5", "ESP32-S3 found: COM5"),
@@ -302,7 +308,9 @@ namespace Vdac4Flasher
                                      "Firmware from the firmware folder next to the program (not downloaded from GitHub)."));
             sb.AppendLine();
             sb.AppendLine(Line("1. ESP32-S3 Zero", fw.Esp, fw.EspVersion));
-            sb.AppendLine(Line(Lang.T("2. BL616 модуля Tang", "2. Tang BL616"), fw.Bl616, fw.Bl616Version));
+            sb.AppendLine(Line(Lang.T("2. BL616 модуля Tang", "2. Tang BL616"), fw.Bl616, fw.Bl616Version) +
+                          (fw.Bl616 != null ? Lang.T(" — плата rev 3923", " — board rev 3923") : ""));
+            sb.AppendLine(Line(Lang.T("    для плат rev 3920 и 3921", "    for boards rev 3920 and 3921"), fw.Bl616For3921, ""));
             var tang = new StringBuilder();
             long bytes = 0;
             foreach (var t in fw.Tang) bytes += t.Data.Length;
@@ -351,7 +359,13 @@ namespace Vdac4Flasher
             }
         }
 
-        bool HasAnyImage() { return fw.Esp != null || fw.Bl616 != null || fw.Tang.Count > 0 || fw.Fonts.Count > 0; }
+        bool HasAnyImage() { return fw.Esp != null || fw.Bl616 != null || fw.Bl616For3921 != null || fw.Tang.Count > 0 || fw.Fonts.Count > 0; }
+
+        /// <summary>Образ BL616 для выбранной ревизии платы (null — ревизия не выбрана или образа нет).</summary>
+        FlashPart Bl616ForRev()
+        {
+            return tangRev == 3923 ? fw.Bl616 : tangRev == 3921 ? fw.Bl616For3921 : null;
+        }
 
         int FontBytes()
         {
@@ -431,11 +445,11 @@ namespace Vdac4Flasher
             pageText.Text = Lang.T(
                 "1. Отключите USB от ESP32-S3.\n" +
                 "2. Нажмите и держите кнопку UPDATE на модуле Tang Nano 20K, подключите USB-кабель к разъёму USB-C модуля Tang и отпустите кнопку.\n" +
-                "3. Когда программа найдёт BL616 в режиме прошивки (COM-порт), нажмите «Прошить».\n" +
+                "3. Ниже выберите ревизию своей платы. Когда программа найдёт BL616 в режиме прошивки (COM-порт), нажмите «Прошить».\n" +
                 "Заводская прошивка Sipeed (USB-JTAG для ПЛИС) в начале памяти BL616 остаётся — она нужна для шага 3.",
                 "1. Unplug USB from the ESP32-S3.\n" +
                 "2. Hold the UPDATE button on the Tang Nano 20K, plug a USB cable into the Tang USB-C socket and release the button.\n" +
-                "3. When the program finds the BL616 in flashing mode (a COM port), press “Flash”.\n" +
+                "3. Choose your board revision below. When the program finds the BL616 in flashing mode (a COM port), press “Flash”.\n" +
                 "The Sipeed factory firmware (USB-JTAG for the FPGA) at the start of the BL616 memory stays — step 3 needs it.");
             warn.Visible = true;
             warn.Text = Lang.T(
@@ -445,7 +459,39 @@ namespace Vdac4Flasher
                 "Before writing, the program saves the whole BL616 memory (4 MB) into the Backup folder and erases everything except this USB-JTAG firmware " +
                 "(FPGA Partner): the old VDAC4 firmware, the core cache and any foreign data. Cores go into the cache again by themselves on their first start. " +
                 "The step takes about a minute.");
-            if (fw.Bl616 == null) { message.ForeColor = Bad; message.Text = Lang.T("Нет образа BL616 в папке firmware.", "No BL616 image in the firmware folder."); }
+            // Ревизия платы: у rev 3920/3921 и rev 3923 провода между BL616 и ПЛИС идут на разные выводы BL616
+            // (схема Sipeed, лист USB_JTAG), поэтому и образ BL616 у каждой свой. Номер ревизии напечатан на
+            // обратной стороне модуля Tang Nano 20K («V3923» у края с выводами).
+            options.Controls.Add(new Label { AutoSize = true, Margin = new Padding(0, 2, 0, 4),
+                Text = Lang.T("Ревизия платы Tang Nano 20K — номер напечатан на обратной стороне модуля (например, «V3923»):",
+                              "Tang Nano 20K board revision — the number is printed on the back of the module (for example, “V3923”):") });
+            rev3923 = RevButton(3923, Lang.T("3923", "3923"), fw.Bl616);
+            rev3921 = RevButton(3921, Lang.T("3920 или 3921", "3920 or 3921"), fw.Bl616For3921);
+            if (fw.Bl616 == null && fw.Bl616For3921 == null) {
+                message.ForeColor = Bad;
+                message.Text = Lang.T("Нет образа BL616 в папке firmware.", "No BL616 image in the firmware folder.");
+            } else if (tangRev == 0) {
+                message.ForeColor = Muted;
+                message.Text = Lang.T("Выберите ревизию платы — от неё зависит образ BL616.", "Choose the board revision — the BL616 image depends on it.");
+            }
+        }
+
+        /// <summary>Кнопка выбора ревизии платы на шаге 2: подпись — номер и файл образа; образа нет — кнопка недоступна.</summary>
+        RadioButton RevButton(int rev, string title, FlashPart part)
+        {
+            var rb = new RadioButton { AutoSize = true, Margin = new Padding(12, 1, 0, 1), Tag = rev,
+                Text = "rev " + title + " — " + (part != null ? Path.GetFileName(part.File) + ", " + Util.Size(part.Data.Length)
+                                                              : Lang.T("нет файла образа", "no image file")) };
+            rb.Enabled = part != null;
+            rb.Checked = part != null && tangRev == rev;
+            rb.CheckedChanged += (s, e) => {
+                if (!rb.Checked) return;
+                tangRev = rev;
+                if (message.ForeColor == Muted) message.Text = "";
+                UpdateButtons();
+            };
+            options.Controls.Add(rb);
+            return rb;
         }
 
         void PageTang()
@@ -462,7 +508,7 @@ namespace Vdac4Flasher
             warn.Text = Lang.T(
                 "Перед записью программа сохраняет отмеченные слоты flash целиком (по 1 МБ) в папку Backup и стирает их. Прочие слоты не трогаются.",
                 "Before writing, the program saves the checked flash slots whole (1 MB each) into the Backup folder and erases them. Other slots stay.");
-            tangSlot0 = tangSlot1 = tangSlot3 = null;
+            tangSlot0 = tangSlot1 = tangSlot3 = tangSlot4 = null;
             foreach (var t in fw.Tang) {
                 var cb = new CheckBox { AutoSize = true, Checked = true, Tag = t,
                                         Text = t.Name + " — " + Path.GetFileName(t.File) + ", " + Util.Size(t.Data.Length) + ", 0x" + t.Address.ToString("X6") };
@@ -476,9 +522,17 @@ namespace Vdac4Flasher
                 } else if (t.Address == 3 * FirmwareSet.TangSlotBytes) {
                     tangSlot3 = cb;
                     cb.Text += Lang.T(" (ядро видео)", " (video core)");
+                } else if (t.Address == 4 * FirmwareSet.TangSlotBytes) {
+                    tangSlot4 = cb;
+                    cb.Text += Lang.T(" (ядро ОС: 2D-ускоритель)", " (OS core: 2D accelerator)");
                 }
                 options.Controls.Add(cb);
             }
+            // Слот 2 в списке ядер не стоит: его пишет шаг 4. Строка — чтобы было видно, что слот 2 занят
+            // шрифтами FT812 и куда он делся (пользователь, 21.12.2026: «а чего не пишет, что слот2 — шрифты FT812?»).
+            options.Controls.Add(new Label { AutoSize = true, ForeColor = Muted, Margin = new Padding(3, 4, 0, 2),
+                Text = Lang.T("Слот 2 (0x200000) — шрифты FT812: их пишет шаг 4, этот шаг слот 2 не трогает.",
+                              "Slot 2 (0x200000) — FT812 fonts: step 4 writes them, this step leaves slot 2 alone.") });
             if (fw.Tang.Count == 0) { message.ForeColor = Bad; message.Text = Lang.T("Нет образов ПЛИС в папке firmware.", "No FPGA images in the firmware folder."); }
         }
 
@@ -556,7 +610,7 @@ namespace Vdac4Flasher
         bool HasImage(int p)
         {
             if (p == StepEsp) return fw.Esp != null;
-            if (p == StepBl616) return fw.Bl616 != null;
+            if (p == StepBl616) return Bl616ForRev() != null;
             if (p == StepTang) return SelectedTang().Count > 0;
             if (p == StepFonts) return fw.Fonts.Count > 0;
             return true;
@@ -716,8 +770,12 @@ namespace Vdac4Flasher
             var port = Ports.FindBl616();
             if (port == null) throw new FlashException(Lang.T("BL616 в режиме прошивки не найден", "BL616 in flashing mode not found"));
             report.Log(Lang.T("Порт ", "Port ") + port);
+            var image = Bl616ForRev();
+            if (image == null) throw new FlashException(Lang.T("не выбрана ревизия платы Tang", "the Tang board revision is not chosen"));
+            report.Log(string.Format(Lang.T("Плата Tang Nano 20K rev {0}: образ {1}", "Tang Nano 20K board rev {0}: image {1}"),
+                                     tangRev == 3921 ? "3920/3921" : "3923", Path.GetFileName(image.File)));
             using (var link = new SerialLink(port.Com, 2000000))
-                new Bl616Isp(link, report).Flash(fw.Bl616.Data, fw.Bl616.Address, FirmwareSet.Bl616PartEnd, backup);
+                new Bl616Isp(link, report).Flash(image.Data, image.Address, FirmwareSet.Bl616PartEnd, backup);
         }
 
         void FlashTang(List<FlashPart> parts)

@@ -4,8 +4,10 @@
 // firmware.ini (пути file/slotN — от папки firmware, repo — путь файла в репозитории VDAC4 на GitHub):
 //   [esp]    file = esp\firmware.factory.bin   repo = …   address = 0x0   flash_size = 8M   version = …   sha256 = …
 //   [bl616]  file = bl616\vdac4_copro_bl616.bin repo = …  address = 0x40000  version = …   sha256 = …
+//            file_3921 = bl616\vdac4_copro_bl616_3921.bin   repo_3921 = …   sha256_3921 = …  — для rev 3920/3921
 //   [tang]   slot0 = tang\ts_fb_hdmi_top.fs   slot1 = tang\ts_fb_slot1.fs   slot3 = tang\ts_fb_video.bin
-//            repo_slot0 / 1 / 3 = …   version = …   sha256_slot0 / 1 / 3 = …
+//            slot4 = tang\os_core.bin (ядро ОС, 2D-ускоритель)
+//            repo_slot0 / 1 / 3 / 4 = …   version = …   sha256_slot0 / 1 / 3 / 4 = …
 //            fonts = tang\romfonts.bin   repo_fonts = …   sha256_fonts = …   — шрифты ПЗУ FT812, слот 2
 //   [source] commit = …   downloaded = …  — откуда скачан комплект
 // Опись пишет сама программа, скачав комплект с GitHub (Manifest.Make, Downloader); в выпуске — по рабочей копии.
@@ -35,9 +37,10 @@ namespace Vdac4Flasher
         public FlashPart Esp;            // образ ESP32-S3 целиком (загрузчик, разделы, приложение)
         public uint EspFlashSize = 8u << 20;
         public string EspVersion = "";
-        public FlashPart Bl616;          // прошивка BL616 модуля Tang (с 0x40000; FPGA Partner с 0x0 не трогается, всё за ним стирается)
+        public FlashPart Bl616;          // прошивка BL616 модуля Tang rev 3923 (с 0x40000; FPGA Partner с 0x0 не трогается, всё за ним стирается)
+        public FlashPart Bl616For3921;   // та же прошивка для плат rev 3920/3921 (другие выводы SPI BL616 ↔ ПЛИС)
         public string Bl616Version = "";
-        public List<FlashPart> Tang = new List<FlashPart>();   // ядра в слотах flash ПЛИС 0, 1, 3 (шаг 3)
+        public List<FlashPart> Tang = new List<FlashPart>();   // ядра в слотах flash ПЛИС 0, 1, 3, 4 (шаг 3)
         public List<FlashPart> Fonts = new List<FlashPart>();  // образ шрифтов FT812 целиком с 0x200000, слот 2 (шаг 4)
         public string TangVersion = "";
         public List<string> Problems = new List<string>();     // что не так с файлами (окно покажет)
@@ -52,8 +55,14 @@ namespace Vdac4Flasher
 
         static string DefaultSlotFile(int slot)
         {
-            return slot == 0 ? @"tang\ts_fb_hdmi_top.fs" : slot == 1 ? @"tang\ts_fb_slot1.fs" : @"tang\ts_fb_video.bin";
+            return slot == 0 ? @"tang\ts_fb_hdmi_top.fs" : slot == 1 ? @"tang\ts_fb_slot1.fs" :
+                   slot == 3 ? @"tang\ts_fb_video.bin" : @"tang\os_core.bin";
         }
+
+        /// <summary>Строка, которую сборка BL616 для rev 3920/3921 кладёт в образ (VDAC4_BOARD_MARK в
+        /// Tang Nano 20k/BL616/app/board_rev.h — менять вместе). По ней и прошивка BL616 при обновлении по сети
+        /// отличает свой образ, и эта программа проверяет, что файлы двух ревизий не перепутаны.</summary>
+        public const string Bl616Mark3921 = "VDAC4 BL616 for Tang Nano 20K rev 3920/3921";
 
         /// <summary>Сумма для описи: у .fs — по байтам битстрима, у прочих — по файлу как есть.</summary>
         public static string ContentSha256(string name, byte[] file)
@@ -76,12 +85,16 @@ namespace Vdac4Flasher
                                    CheckEsp);
 
             set.Bl616Version = ini.Get("bl616", "version", "");
-            set.Bl616 = set.LoadPart("BL616", ini.Get("bl616", "file", @"bl616\vdac4_copro_bl616.bin"),
-                                     ini.Get("bl616", "address", "0x40000"), ini.Get("bl616", "sha256", ""), CheckBl616);
+            set.Bl616 = set.LoadPart("BL616", ini.Get("bl616", "file", Manifest.Bl616Local),
+                                     ini.Get("bl616", "address", "0x40000"), ini.Get("bl616", "sha256", ""),
+                                     d => CheckBl616Board(d, 3923));
+            set.Bl616For3921 = set.LoadPart("BL616 3920/3921", ini.Get("bl616", "file_3921", Manifest.Bl616Local3921),
+                                            ini.Get("bl616", "address", "0x40000"), ini.Get("bl616", "sha256_3921", ""),
+                                            d => CheckBl616Board(d, 3921));
 
             set.TangVersion = ini.Get("tang", "version", "");
-            // Постоянные ядра: слот 0 — TS-Config, 1 — FT812, 3 — видео; слот 2 — шрифты (ниже)
-            foreach (int slot in new[] { 0, 1, 3 }) {
+            // Постоянные ядра: слот 0 — TS-Config, 1 — FT812, 3 — видео, 4 — ядро ОС; слот 2 — шрифты (ниже)
+            foreach (int slot in Manifest.Slots) {
                 var part = set.LoadPart(Lang.T("ПЛИС, слот ", "FPGA, slot ") + slot,
                                         ini.Get("tang", "slot" + slot, DefaultSlotFile(slot)), "0x" + (slot * TangSlotBytes).ToString("X"),
                                         ini.Get("tang", "sha256_slot" + slot, ""), CheckGowin);
@@ -191,6 +204,20 @@ namespace Vdac4Flasher
                 throw new FlashException(Lang.T("это не образ BL616 (нет заголовка BFNP)", "not a BL616 image (no BFNP header)"));
             if (d.Length > 0x40000)
                 throw new FlashException(Lang.T("образ BL616 длиннее 256 КБ", "BL616 image is longer than 256 KB"));
+        }
+
+        /// <summary>Образ BL616 и его ревизия платы: у образа для rev 3920/3921 внутри строка Bl616Mark3921,
+        /// у образа для rev 3923 её нет. Перепутанные файлы иначе дали бы плату без связи BL616 с ПЛИС.</summary>
+        internal static void CheckBl616Board(byte[] d, int rev)
+        {
+            CheckBl616(d);
+            bool has = IndexOf(d, Encoding.ASCII.GetBytes(Bl616Mark3921), d.Length) >= 0;
+            if (rev == 3921 && !has)
+                throw new FlashException(Lang.T("образ BL616 не для платы rev 3920/3921 (нет строки ревизии)",
+                                                "the BL616 image is not for board rev 3920/3921 (no revision string)"));
+            if (rev != 3921 && has)
+                throw new FlashException(Lang.T("образ BL616 для платы rev 3920/3921, а не 3923",
+                                                "the BL616 image is for board rev 3920/3921, not 3923"));
         }
 
         static readonly byte[] IdcodeCheck = { 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x1B };

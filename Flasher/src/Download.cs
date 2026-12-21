@@ -244,14 +244,11 @@ namespace Vdac4Flasher
                     try {
                         e.Sha256 = FirmwareSet.ContentSha256(e.Local, data);
                         byte[] content = e.Local.EndsWith(".fs", StringComparison.OrdinalIgnoreCase) ? FirmwareSet.ParseFs(data, name) : data;
-                        if (i == 0) FirmwareSet.CheckEsp(content);
-                        else if (i == 1) FirmwareSet.CheckBl616(content);
-                        else if (e.Repo == Manifest.FontsRepo) FirmwareSet.FontSpans(content, name);   // заголовок и куски VD4FONT1
-                        else FirmwareSet.CheckGowin(content);
+                        Manifest.CheckContent(e.Repo, content, name);   // ESP, BL616 своей ревизии, шрифты, ядро ПЛИС
                     } catch (FlashException ex) {
                         throw new FlashException(Lang.T("файл с GitHub испорчен: ", "the file from GitHub is damaged: ") + ex.Message);
                     }
-                    if (i == 0 && !e.Sha256.Equals(versions.EspFactorySha256, StringComparison.OrdinalIgnoreCase))
+                    if (e.Repo == Manifest.EspRepo && !e.Sha256.Equals(versions.EspFactorySha256, StringComparison.OrdinalIgnoreCase))
                         throw new FlashException(string.Format(Lang.T(
                             "{0} с GitHub не совпадает с firmware.sha256 (SHA-256 {1}, там {2}) — повторите загрузку позже.",
                             "{0} from GitHub does not match firmware.sha256 (SHA-256 {1}, listed {2}) — retry later."),

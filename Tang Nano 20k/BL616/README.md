@@ -70,9 +70,9 @@ FTVIEW4, 3D; ROOMTEST с SSAA 256×192 — 16 кадров/с, 54 мс на ка
 | [`copro`](copro) | ядро сопроцессора на C: команды FT812 (`ft_copro.c`), картинки (`ft_image.c`), inflate (`ft_inflate.c`, tinfl из miniz 3.1.2), 3D (`ft_3d.c`); декодер WebP — libwebp 1.5.0 в [`copro/third_party/libwebp`](copro/third_party/libwebp) (правки VDAC4 — [`README.VDAC4.md`](copro/third_party/libwebp/README.VDAC4.md)) |
 | [`copro/test`](copro/test) | проверка ядра на ПК против bt8xxemu: поток Weather 2, CMD_GRADIENT, CMD_TEXT, CMD_NUMBER, CMD_PROGRESS, JPEG/PNG; картинки (JPEG, PNG, WebP) против Pillow (`test_task_images.py`, `data/task`) |
 | [`docs`](docs) | 3D API ([`3d-api-v3.md`](docs/3d-api-v3.md)), картинки: возможности и пределы ([`images.md`](docs/images.md)) |
-| [`app`](app) | прошивка (bouffalo_sdk): связь с ПЛИС (`fpga_link.c`), главный цикл (`main.c`), кэш ядер (`core_cache.c`, `core_jtag.c`), обновление по сети (`fw_update.c`) |
+| [`app`](app) | прошивка (bouffalo_sdk): связь с ПЛИС (`fpga_link.c`), главный цикл (`main.c`), кэш ядер (`core_cache.c`, `core_jtag.c`), обновление по сети (`fw_update.c`), ревизия платы Tang (`board_rev.h`) |
 | [`app/test`](app/test) | проверка на ПК: связь поверх модели ПЛИС, JTAG, кэш ядер, обновление по сети вместе с кодом ESP |
-| [`firmware`](firmware) | готовый образ и файл для первой установки по USB |
+| [`firmware`](firmware) | готовые образы (rev 3923 и rev 3920/3921) и файл для первой установки по USB |
 
 ## Картинки
 
@@ -109,6 +109,30 @@ FTVIEW4, 3D; ROOMTEST с SSAA 256×192 — 16 кадров/с, 54 мс на ка
 «только DC»: хост сообщает длину файла, копия файла ложится в память BL616 или в RAM_G за холстом
 (см. «JPEG прогрессивный» в [`docs/images.md`](docs/images.md)).
 
+## Платы Tang Nano 20K rev 3920 и 3921
+
+Основной образ — для платы **rev 3923** (номер ревизии напечатан на обратной стороне модуля, «V3923»). У rev 3920
+и 3921 (схема Sipeed `Tang_Nano_20K_3921.pdf`, лист USB_JTAG) провода SPI между BL616 и ПЛИС идут на другие
+выводы BL616: данные к ПЛИС (MOSI, вывод ПЛИС 76) — GPIO3 вместо GPIO27, от ПЛИС (MISO, вывод 75) — GPIO2 вместо
+GPIO30. CS (GPIO0), SCK (GPIO1), IRQ (GPIO13), JTAG и консоль — те же, битстримы ПЛИС одни на все ревизии. GPIO2
+на rev 3921 — ещё и вывод BOOT BL616 (10 кОм на землю, кнопка UPDATE к 3,3 В), поэтому MISO там с подтяжкой вниз;
+ПЛИС держит эту линию в 0, пока CS не выбран (`rtl/cp_spi.sv`).
+
+Для них — свой образ [`firmware/vdac4_copro_bl616_3921.bin`](firmware/vdac4_copro_bl616_3921.bin): та же прошивка
+44 (259 696 байтов, SHA-256 `2ca91d953f5338c700876022513a14b748dcf52c280a21bbb9e3b6c3547ec1a6`), собранная с
+`VDAC4_TANG_3921` ([`app/board_rev.h`](app/board_rev.h)). Отличия — только выводы и строка ревизии
+«VDAC4 BL616 for Tang Nano 20K rev 3920/3921» в образе. По этой строке такой BL616 при обновлении по сети принимает
+только образ своей ревизии: образ без неё (основной, для 3923) он отвергает ответом `FWU_BAD_BOARD` (0x06) до
+записи во flash, и плата остаётся на прежней прошивке. Прошивка ESP 0.1.194 кода 0x06 ещё не знает и пишет
+«BL616: unexpected answer»; онлайн-обновление ставит только основной образ. Первая прошивка VDAC4
+([`Flasher`](../../Flasher/README.md)) даёт выбрать ревизию на шаге 2 и пишет образ этой ревизии.
+
+Проверено на ПК (21.12.2026): `app/test/run_update.sh` гоняет обе сборки — выводы SPI и подтяжку MISO, отказ
+чужому образу без записи во flash; в образе 3921 `fpga_link_init` настраивает GPIO2 (подтяжка вниз) и GPIO3.
+Основной образ из этих исходников совпадает с выпущенным 44 побайтно, кроме даты сборки и пути каталога сборки в
+строках `__FILE__`. На плате rev 3920/3921 образ не проверялся: у нас плата 3923. Не проверен на 3921 и вывод
+HDMI ядер (`DRIVE=4`): нагрузка линий TMDS там другая (49,9 Ом на 3,3 В вместо 499 Ом на землю).
+
 ## Установка
 
 **Обновление по сети** — Evo включена, USB не нужен (`tang_tool.py` — в
@@ -119,7 +143,8 @@ python tang_tool.py bl616 <IP ESP> vdac4_copro_bl616.bin
 ```
 
 ESP проверяет SHA-256 и передаёт образ BL616 через ядро Tang. BL616 собирает его в памяти,
-проверяет ещё раз, пишет во flash и перезапускается; `tang_tool` печатает новую версию.
+проверяет ещё раз, пишет во flash и перезапускается; `tang_tool` печатает новую версию. Для платы rev 3920/3921 —
+`vdac4_copro_bl616_3921.bin`.
 
 **Первая установка по USB** — только на столе: Evo выключена, USB и Evo вместе не включать.
 Образ ставится с адреса 0x40000 на место FPGA Companion; FPGA Partner Sipeed с 0x0 (USB-JTAG для
@@ -130,6 +155,7 @@ ESP проверяет SHA-256 и передаёт образ BL616 через �
 BLFlashCommand.exe --interface=uart --baudrate=2000000 --port=COMn --chipname=bl616 --cpu_id= --config=flash_vdac4_copro.ini
 ```
 
+Для платы rev 3920/3921 — `--config=flash_vdac4_copro_3921.ini` (образ `vdac4_copro_bl616_3921.bin`).
 `BLFlashCommand.exe` — из bouffalo_sdk (`tools/bflb_tools/bouffalo_flash_cube`). После записи
 переподключить USB без кнопки. USB-клавиатура NextNano через FPGA Companion после этого не
 работает: на VDAC4 клавиатура идёт от Evo через ESP.
@@ -141,7 +167,8 @@ BLFlashCommand.exe --interface=uart --baudrate=2000000 --port=COMn --chipname=bl
 ```sh
 export BL_SDK_BASE=<путь к bouffalo_sdk>
 export PATH=<xuantie-gcc>/bin:$BL_SDK_BASE/tools/make:$BL_SDK_BASE/tools/ninja:$BL_SDK_BASE/tools/cmake/bin:$PATH
-sh app/build.sh                 # → app/out/vdac4_copro_bl616.bin
+sh app/build.sh                 # → app/out/vdac4_copro_bl616.bin       (Tang rev 3923)
+VDAC4_TANG_3921=1 sh app/build.sh   # → app/out/vdac4_copro_bl616_3921.bin  (Tang rev 3920/3921)
 ```
 
 bouffalo_sdk не собирает проект из пути с пробелами, поэтому `build.sh` копирует исходники в

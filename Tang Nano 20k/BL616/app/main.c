@@ -30,6 +30,7 @@
 #include "core_jtag.h"
 #include "core_mailbox.h"
 #endif
+#include "board_rev.h"
 #include "fpga_jtag.h"
 #include "fpga_link.h"
 #include "ft_copro.h"
@@ -120,6 +121,10 @@ int main(void)
 {
     board_init();
     printf("VDAC4: сопроцессор FT812, версия %d\r\n", FW_VERSION);
+#ifdef VDAC4_TANG_3921
+    /* сборка для другой ревизии платы (board_rev.h): видно в консоли BL616 по USB */
+    printf("сборка для Tang Nano 20K rev 3920/3921: MOSI GPIO3, MISO GPIO2\r\n");
+#endif
 
     while (fpga_link_init() != 0)
         bflb_mtimer_delay_ms(100);          /* ядро VDAC4 ещё не загружено */

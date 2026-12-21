@@ -196,7 +196,7 @@ namespace FlasherTests
                                     .First(l => l.StartsWith("VERSION ")).Substring(8).Trim();
             var vers = Ini.Parse(made);
             Check(vers.Get("esp", "version", "") == espVersion && System.Text.RegularExpressions.Regex.IsMatch(vers.Get("bl616", "version", ""), @"^\d+$") &&
-                  System.Text.RegularExpressions.Regex.IsMatch(vers.Get("tang", "version", ""), @"^\d+\.\d+ / \d+\.\d+ / \d+\.\d+$"),
+                  System.Text.RegularExpressions.Regex.IsMatch(vers.Get("tang", "version", ""), @"^\d+\.\d+ / \d+\.\d+ / \d+\.\d+ / \d+\.\d+$"),
                   "версии из репозитория: ESP " + vers.Get("esp", "version", "") + ", BL616 " + vers.Get("bl616", "version", "") +
                   ", ПЛИС " + vers.Get("tang", "version", ""));
             Check(Github.GitBlobSha1(Encoding.ASCII.GetBytes("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a",
@@ -217,6 +217,8 @@ namespace FlasherTests
             File.Copy(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\ts_fb_hdmi_top.fs"), Path.Combine(folder, @"tang\ts_fb_hdmi_top.fs"));
             File.Copy(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\ts_fb_slot1.fs"), Path.Combine(folder, @"tang\ts_fb_slot1.fs"));
             File.Copy(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\ts_fb_video.bin"), Path.Combine(folder, @"tang\ts_fb_video.bin"));
+            File.Copy(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\os_core.bin"), Path.Combine(folder, @"tang\os_core.bin"));
+            File.Copy(Path.Combine(v4, @"Tang Nano 20k\BL616\firmware\vdac4_copro_bl616_3921.bin"), Path.Combine(folder, @"bl616\vdac4_copro_bl616_3921.bin"));
             File.Copy(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\romfonts.bin"), Path.Combine(folder, @"tang\romfonts.bin"));
             File.WriteAllText(Path.Combine(folder, "firmware.ini"), made, new UTF8Encoding(false));
             Check(Ini.Parse(made).Get("tang", "sha256_fonts", "").Length == 64 &&
@@ -225,8 +227,27 @@ namespace FlasherTests
             Check(set.Problems.Count == 0, "комплект из репозитория без замечаний" + (set.Problems.Count > 0 ? ": " + string.Join("; ", set.Problems) : ""));
             Check(set.Esp != null && set.Esp.Address == 0 && set.Esp.Data[0] == 0xE9 && set.EspFlashSize == 8u << 20, "ESP: образ с 0x0, flash 8 МБ");
             Check(set.Bl616 != null && set.Bl616.Address == 0x40000, "BL616: с 0x40000");
-            Check(set.Tang.Count == 3 && set.Tang[0].Address == 0 && set.Tang[1].Address == 0x100000 && set.Tang[2].Address == 0x300000,
-                  "ПЛИС: слоты 0, 1 и 3");
+            Check(set.Tang.Count == 4 && set.Tang[0].Address == 0 && set.Tang[1].Address == 0x100000 && set.Tang[2].Address == 0x300000 &&
+                  set.Tang[3].Address == 0x400000 && Path.GetFileName(set.Tang[3].File) == "os_core.bin",
+                  "ПЛИС: слоты 0, 1, 3 и 4 (ядро ОС, os_core.bin)");
+            Check(FirmwareSet.JumpAddress(set.Tang[3].Data) == 0, "ядро ОС (слот 4) переходит в слот 0");
+            // BL616 двух ревизий платы (21.12.2026): у образа 3920/3921 внутри строка ревизии, у 3923 её нет
+            Check(set.Bl616For3921 != null && set.Bl616For3921.Address == 0x40000 && !set.Bl616For3921.Data.SequenceEqual(set.Bl616.Data),
+                  "BL616 для rev 3920/3921: свой образ, тоже с 0x40000");
+            Check(Ini.Parse(made).Get("bl616", "sha256_3921", "").Length == 64 &&
+                  Ini.Parse(made).Get("bl616", "repo_3921", "") == Manifest.Bl616Repo3921, "опись: образ 3921 с путём в репозитории и суммой");
+            Throws(() => FirmwareSet.CheckBl616Board(set.Bl616For3921.Data, 3923), "rev 3920/3921, а не 3923", "образ 3921 вместо 3923");
+            Throws(() => FirmwareSet.CheckBl616Board(set.Bl616.Data, 3921), "не для платы rev 3920/3921", "образ 3923 вместо 3921");
+            {
+                // файлы двух ревизий перепутаны местами (суммы описи сходятся — опись пишется по тем же файлам)
+                string swap = Path.Combine(tmp, "swap");
+                Directory.CreateDirectory(Path.Combine(swap, "bl616"));
+                File.Copy(Path.Combine(folder, @"bl616\vdac4_copro_bl616_3921.bin"), Path.Combine(swap, @"bl616\vdac4_copro_bl616.bin"));
+                File.Copy(Path.Combine(folder, @"bl616\vdac4_copro_bl616.bin"), Path.Combine(swap, @"bl616\vdac4_copro_bl616_3921.bin"));
+                var sw = FirmwareSet.Load(swap);
+                Check(sw.Bl616 == null && sw.Bl616For3921 == null && sw.Problems.Count(x => x.Contains("3920/3921")) == 2,
+                      "образы ревизий перепутаны — оба не приняты");
+            }
             byte[] fontFile = File.ReadAllBytes(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\romfonts.bin"));
             Check(set.Fonts.Count == 1 && set.Fonts[0].Address == 0x200000 && set.Fonts[0].Data.SequenceEqual(fontFile),
                   "шрифты FT812 (свой шаг): файл romfonts.bin целиком с 0x200000 — как tang_tool.py update --slot 2");
@@ -240,11 +261,11 @@ namespace FlasherTests
             rf[rf.Length / 2] ^= 1;
             File.WriteAllBytes(Path.Combine(folder, @"tang\romfonts.bin"), rf);
             var badF = FirmwareSet.Load(folder);
-            Check(badF.Fonts.Count == 0 && badF.Tang.Count == 3 && badF.Problems.Any(p => p.Contains("romfonts.bin") && p.Contains("SHA-256")),
+            Check(badF.Fonts.Count == 0 && badF.Tang.Count == 4 && badF.Problems.Any(p => p.Contains("romfonts.bin") && p.Contains("SHA-256")),
                   "испорченные шрифты не приняты (SHA-256), ядра — на месте");
             File.Delete(Path.Combine(folder, @"tang\romfonts.bin"));
             var noF = FirmwareSet.Load(folder);
-            Check(noF.Fonts.Count == 0 && noF.Tang.Count == 3 && noF.Problems.Any(p => p.Contains("нет файла") && p.Contains("romfonts.bin")),
+            Check(noF.Fonts.Count == 0 && noF.Tang.Count == 4 && noF.Problems.Any(p => p.Contains("нет файла") && p.Contains("romfonts.bin")),
                   "нет шрифтов — замечание");
             rf[rf.Length / 2] ^= 1;
             File.WriteAllBytes(Path.Combine(folder, @"tang\romfonts.bin"), rf);
@@ -299,15 +320,16 @@ namespace FlasherTests
             var res = Downloader.Download(gh, folder, r);
             var set = FirmwareSet.Load(folder);
             var repoIni = Ini.Parse(Manifest.MakeFromRepo(v4));
-            Check(res.Commit == FakeGithub.Commit && res.GitChecked && res.Files == 6,
-                  "скачано 6 образов (с шрифтами) с одного коммита " + res.Commit.Substring(0, 7) + ", каждый сверен с хэшем git (" + Util.Size(res.Bytes) + ")");
+            Check(res.Commit == FakeGithub.Commit && res.GitChecked && res.Files == 8,
+                  "скачано 8 образов (ESP, BL616 двух ревизий, ядра слотов 0, 1, 3, 4, шрифты) с одного коммита " + res.Commit.Substring(0, 7) + ", каждый сверен с хэшем git (" + Util.Size(res.Bytes) + ")");
             Check(gh.Urls.Skip(1).All(u => u.Contains("/" + FakeGithub.Commit + "/") || u.EndsWith("?ref=" + FakeGithub.Commit)),
                   "списки каталогов, версии и образы — по номеру коммита, не по ветке");
             Check(gh.Urls.Count(u => u.Contains("/contents/")) == 3, "три списка каталогов (ESP, BL616, ПЛИС)");
             Check(!gh.Urls.Any(u => u.Contains("Flasher/")), "описи с GitHub не берётся");
             Check(gh.Urls.Any(u => u.Contains("ESP32%20S3%20Zero%20N8R8/Firmware/firmware/vdac4/firmware.factory.bin")), "пробелы в пути — %20");
-            Check(set.Problems.Count == 0 && set.Esp != null && set.Bl616 != null && set.Tang.Count == 3 && set.Fonts.Count == 1,
-                  "скачанный комплект без замечаний: слоты 0, 1, 3 и шрифты" + (set.Problems.Count > 0 ? ": " + string.Join("; ", set.Problems) : ""));
+            Check(set.Problems.Count == 0 && set.Esp != null && set.Bl616 != null && set.Bl616For3921 != null && set.Tang.Count == 4 &&
+                  set.Fonts.Count == 1,
+                  "скачанный комплект без замечаний: BL616 двух ревизий, слоты 0, 1, 3, 4 и шрифты" + (set.Problems.Count > 0 ? ": " + string.Join("; ", set.Problems) : ""));
             Check(set.EspVersion == repoIni.Get("esp", "version", "-") && set.Bl616Version == repoIni.Get("bl616", "version", "-") &&
                   set.TangVersion == repoIni.Get("tang", "version", "-"), "версии — те же, что в файлах репозитория");
             Check(set.Commit == FakeGithub.Commit && set.Downloaded.Length > 0, "в описи отмечено, откуда и когда скачано");
@@ -331,6 +353,10 @@ namespace FlasherTests
             Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "образа нет в коммите");
             gh = new FakeGithub(v4) { CorruptRepo = Manifest.FontsRepo };
             Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с git", "испорченные шрифты с GitHub");
+            gh = new FakeGithub(v4) { MissingRepo = Manifest.Bl616Repo3921 };
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "образа BL616 3921 нет в коммите");
+            gh = new FakeGithub(v4) { MissingRepo = Manifest.SlotRepo[4] };
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "ядра ОС нет в коммите");
             gh = new FakeGithub(v4) { MissingRepo = Manifest.FontsRepo };
             Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "шрифтов нет в коммите");
 
@@ -338,7 +364,7 @@ namespace FlasherTests
             gh = new FakeGithub(v4) { ListingDown = true };
             r = new ConsoleReport { Quiet = true };
             res = Downloader.Download(gh, folder, r);
-            Check(res.Commit == FakeGithub.Commit && !res.GitChecked && res.Files == 6 && r.Lines.Any(l => l.Contains("хэши git не получены")),
+            Check(res.Commit == FakeGithub.Commit && !res.GitChecked && res.Files == 8 && r.Lines.Any(l => l.Contains("хэши git не получены")),
                   "без списков каталогов — скачано, в журнале: хэши git не получены");
             gh = new FakeGithub(v4) { ListingDown = true, CorruptRepo = Manifest.EspRepo };
             Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с firmware.sha256",
@@ -514,20 +540,20 @@ namespace FlasherTests
             var t0 = DateTime.Now;
             g.Program(fw.Tang, bk);
             Console.WriteLine("    модель: " + (DateTime.Now - t0).TotalSeconds.ToString("0.0") + " с");
-            foreach (int s in new[] { 0, 1, 3 }) {
+            foreach (int s in new[] { 0, 1, 3, 4 }) {
                 string file = bk.Files.FirstOrDefault(f => f.EndsWith("_tang_slot" + s + ".bin")) ?? "";
                 Check(file.Length > 0 && File.ReadAllBytes(file).SequenceEqual(old.Skip(s << 20).Take(1 << 20)), "бэкап слота " + s + " (1 МБ) байт в байт");
             }
-            Check(bk.Files.Count == 3, "шаг 3: бэкапов три, слот 2 (шрифты — свой шаг) без бэкапа");
+            Check(bk.Files.Count == 4, "шаг 3: бэкапов четыре, слот 2 (шрифты — свой шаг) без бэкапа");
             Check(g.FlashId == 0x0B4017, "JEDEC flash 0B4017 через мост 0x16 (MISO на бит позже)");
-            int[] slotOf = { 0, 1, 3 };
-            for (int i = 0; i < 3; i++) {
+            int[] slotOf = { 0, 1, 3, 4 };
+            for (int i = 0; i < 4; i++) {
                 int s = slotOf[i], len = fw.Tang[i].Data.Length;
                 Check(m.Flash.Mem.Skip(s << 20).Take(len).SequenceEqual(fw.Tang[i].Data), "слот " + s + " лёг с 0x" + (s << 20).ToString("X6"));
                 Check(m.Flash.Mem.Skip((s << 20) + len).Take((1 << 20) - len).All(x => x == 0xFF), "  …за образом до конца слота — стёрто");
             }
             Check(m.Flash.Mem.Skip(0x200000).Take(0x100000).SequenceEqual(old.Skip(0x200000).Take(0x100000)), "шаг 3: слот 2 не тронут");
-            Check(m.Flash.Mem.Skip(0x400000).SequenceEqual(old.Skip(0x400000)), "с 0x400000 до конца (слоты 4–6, настройки Tang) не тронуто");
+            Check(m.Flash.Mem.Skip(0x500000).SequenceEqual(old.Skip(0x500000)), "с 0x500000 до конца (слоты 5–6, настройки Tang) не тронуто");
             Check((m.Flash.Sr & 0x7C) == 0, "защита flash снята");
             Check(m.Reloads == 1 && (m.Status & 1u << 13) != 0, "RELOAD — ПЛИС загрузилась (Done)");
             Check(m.Divisor == 4, "после записи JTAG снова 6 МГц (делитель 4)");

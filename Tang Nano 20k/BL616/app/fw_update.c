@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "board_rev.h"
 #include "fw_mailbox.h"
 #include "fw_update.h"
 #include "sha256.h"
@@ -32,6 +33,20 @@ static uint32_t payload[FWU_PAYLOAD_MAX / 4];
 static uint8_t *fixed_buf;
 static uint32_t fixed_size;
 static int clobbered;
+
+#ifdef VDAC4_BOARD_MARK
+/* Есть ли в образе строка своей ревизии платы (board_rev.h). Образ BL616 не сжат, строка
+   лежит в его данных как есть; поиск по 256 КБ — около миллисекунды. */
+static int board_mark_found(const uint8_t *img, uint32_t size)
+{
+    static const char mark[] = VDAC4_BOARD_MARK;
+    const uint32_t n = (uint32_t)sizeof mark - 1u;
+    for (uint32_t i = 0; i + n <= size; i++)
+        if (img[i] == (uint8_t)mark[0] && memcmp(img + i, mark, n) == 0)
+            return 1;
+    return 0;
+}
+#endif
 
 static uint32_t mb_word(uint32_t i)
 {
@@ -157,6 +172,14 @@ int fw_update_poll(uint32_t now)
             ack(seq, FWU_BAD_IMAGE, now);
             break;
         }
+#ifdef VDAC4_BOARD_MARK
+        /* сборка для rev 3920/3921: образ без её строки — для другой ревизии (на GitHub
+           основной образ — для 3923). Записать его — оборвать связь с ПЛИС до прошивки по USB. */
+        if (!board_mark_found(u.buf, u.size)) {
+            ack(seq, FWU_BAD_BOARD, now);
+            break;
+        }
+#endif
         ack(seq, FWU_WRITING, now);
         fw_update_commit(u.buf, u.size);   /* на BL616 не возвращается: перезагрузка */
         drop();

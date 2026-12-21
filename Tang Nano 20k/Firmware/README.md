@@ -3,13 +3,14 @@
 Видеотракт платы: штатное видео ZX Evolution в режиме TS-Config (`M_SEL=0`) приходит на плату
 двумя фазами мультиплексоров 2×8 и выводится по HDMI. Устройство — GW2AR-LV18QN88C8/I7.
 
-Во flash Tang три ядра (multiboot; слот 2 — шрифты ПЗУ FT812):
+Во flash Tang четыре ядра (multiboot; слот 2 — шрифты ПЗУ FT812):
 
 | Слот flash | Ядро | Файл | Версия |
 |---|---|---|---|
 | 0 (0x000000) — при включении | **кадровый буфер TS-Config** `ts_fb_hdmi_top` | [`firmware/ts_fb_hdmi_top.fs`](firmware/ts_fb_hdmi_top.fs) | 1.46, выводы TMDS `DRIVE=4` (`0x0101012E`) |
 | 1 (0x100000) | **FT812** (то же ядро с видеоконтроллером FT812), вывод 1366×768 | [`firmware/ts_fb_slot1.fs`](firmware/ts_fb_slot1.fs) | 1.45, выводы TMDS `DRIVE=4` (`0x0201012D`) |
 | 3 (0x300000) | **видео**: аппаратный декодер MJPEG для FTVIEW4 | [`firmware/ts_fb_video.bin`](firmware/ts_fb_video.bin) | 1.47, выводы TMDS `DRIVE=4` (`0x0501012F`): мост microSD Tang в медиа-FIFO — видео с SD2 |
+| 4 (0x400000) | **ОС**: 2D-ускоритель и вывод 1280×720 (ядро ОС; грузит ESP 0.1.194+ по `tang core load OS`) | [`firmware/os_core.bin`](firmware/os_core.bin) | 0.10, выводы TMDS `DRIVE=4` (`0x1001000A`) |
 
 Исходники здесь — дерево 1.47: 1.45 и мост microSD в ядре видео (`fb_sdspi` с потоком в медиа-FIFO, второй вход
 `vp_core`; видео с SD2 WC, 12.11.2026). Образ видео (1.47) собран из него; образ слота 1 (1.45) — из дерева 1.45 (коммит `090e13b`).
@@ -20,6 +21,11 @@
 то, что пишется во flash, как `.bin` Gowin). По `.bin` всех трёх слотов сверяет flash Tang и ставит ядра плагин
 [VDAC4 Online Update 2](../../ESP32%20S3%20Zero%20N8R8/Network/Online%20Update/README.md), а версию слота он берёт
 из таблицы выше: при новом выпуске ядра обновлять `.fs`, `.bin` и строку таблицы вместе.
+
+Ядро ОС (слот 4, `firmware/os_core.bin`, 21.12.2026 добавлено в комплект первой прошивки по слову пользователя) —
+только образ: его исходники пока не в этом репозитории. Онлайн-обновление слот 4 не ставит; его пишут
+[первая прошивка VDAC4](../../Flasher/README.md) (шаг 3) и `tang_tool.py update --slot 4`. На плате ядро 0.10
+работает с 19.12.2026: грузится из слота 4 за 0,7 с, F12 (сброс Evo) возвращает ПЛИС в слот 0.
 
 `firmware/romfonts.bin` — шрифты ПЗУ FT812 для слота 2 (образ VD4FONT1, 285 992 байта, SHA-256 `0bfd543a…`):
 заголовок, таблица кусков и сами куски ПЗУ FT812 (таблица шрифтов для адреса 0x201EE0, глифы для
@@ -65,6 +71,7 @@ Tang, мост к microSD Tang для ESP. **FRAME BLEND** (с 1.32, пункт 
 python tools/tang_tool.py update <IP ESP> "../../Tang Nano 20k/Firmware/firmware/ts_fb_hdmi_top.fs"
 python tools/tang_tool.py update --slot 1 <IP ESP> "../../Tang Nano 20k/Firmware/firmware/ts_fb_slot1.fs"
 python tools/tang_tool.py update --slot 3 <IP ESP> "../../Tang Nano 20k/Firmware/firmware/ts_fb_video.bin"
+python tools/tang_tool.py update --slot 4 <IP ESP> "../../Tang Nano 20k/Firmware/firmware/os_core.bin"
 ```
 
 ESP проверяет образ, пишет его во flash Tang и сверяет чтением; новое ядро загружается при

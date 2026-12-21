@@ -6,6 +6,9 @@
 // читает его через модель SPI. Запись во flash и перезагрузка — заглушка: образ копируется
 // в «flash», затем BL616 начинает заново, как после сброса, с другой версией в CP_INFO.
 //
+// С -DVDAC4_TANG_3921 — то же для сборки под Tang Nano 20K rev 3920/3921 (app/board_rev.h):
+// SPI на GPIO2/GPIO3 с подтяжкой MISO вниз, образ без строки своей ревизии BL616 не пишет.
+//
 //   update_test
 #include <stdint.h>
 #include <stdio.h>
@@ -16,9 +19,11 @@
 #include "zifi/bl616_push.hpp"
 
 extern "C" {
+#include "board_rev.h"
 #include "fpga_link.h"
 #include "fw_update.h"
 #include "sha256.h"
+extern uint32_t model_spi_pins, model_pulldown_pins;
 uint32_t model_link_read(uint32_t a);
 void model_link_write(uint32_t a, uint32_t v);
 void model_set_version(uint32_t v);
@@ -103,6 +108,11 @@ std::vector<uint8_t> make_image(size_t size, uint32_t seed)
         b = static_cast<uint8_t>(x >> 16);
     }
     memcpy(img.data(), "BFNP", 4);
+#ifdef VDAC4_BOARD_MARK
+    // образ для своей ревизии: строка board_rev.h где-то в данных, как в настоящем образе
+    static const char mark[] = VDAC4_BOARD_MARK;
+    memcpy(img.data() + img.size() / 2, mark, sizeof mark - 1);
+#endif
     return img;
 }
 
@@ -129,10 +139,19 @@ extern "C" void fw_update_commit(const uint8_t* img, uint32_t size)
 
 int main()
 {
+    printf("сборка для Tang Nano 20K rev %d\n", BOARD_REV);
     if (fpga_link_init() != 0) {
         printf("модель ПЛИС не ответила\n");
         return 1;
     }
+    // 0. выводы SPI — по ревизии платы (board_rev.h; схема 3921, лист USB_JTAG)
+#ifdef VDAC4_TANG_3921
+    expect(model_spi_pins == ((1u << 1) | (1u << 2) | (1u << 3)), "SPI: SCK GPIO1, MISO GPIO2, MOSI GPIO3");
+    expect(model_pulldown_pins == (1u << 2), "MISO (он же BOOT) — подтяжка вниз, больше нигде");
+#else
+    expect(model_spi_pins == ((1u << 1) | (1u << 27) | (1u << 30)), "SPI: SCK GPIO1, MISO GPIO30, MOSI GPIO27");
+    expect(model_pulldown_pins == 0, "подтяжек вниз нет");
+#endif
     bl_boot();
     settle(1200);
 
@@ -199,6 +218,31 @@ int main()
         expect(e != nullptr && strstr(e, "256 KB") != nullptr, "больше 256 КБ — отказ ESP");
     }
 
+    // 3б. образ без строки ревизии — для сборки 3921 это образ другой платы (основной образ на
+    //     GitHub — для 3923): BL616 отвечает FWU_BAD_BOARD и flash не трогает. Сборка 3923 такой
+    //     образ принимает — как и все образы до появления board_rev.h.
+    {
+        auto img = make_image(9000, 9);
+#ifdef VDAC4_BOARD_MARK
+        memset(img.data() + img.size() / 2, 0, sizeof VDAC4_BOARD_MARK - 1);
+#endif
+        uint8_t digest[32];
+        sha256(img.data(), img.size(), digest);
+        uint32_t info = 0;
+        const int before = commits;
+        const char* e = zifi::bl616::push(io, img.data(), img.size(), digest, 0x2500, &info);
+        printf("образ без строки ревизии: %s\n", e ? e : "OK");
+#ifdef VDAC4_BOARD_MARK
+        expect(e != nullptr && commits == before, "сборка 3921: образ без своей строки — отказ, flash не тронут");
+        expect(((model_link_read(0x30) >> 16) & 0xFF) == 0x06, "ответ BL616 — FWU_BAD_BOARD (0x06)");
+#else
+        expect(e == nullptr && commits == before + 1 && flash == img, "сборка 3923: образ принят, как раньше");
+#endif
+        // на ПК запись во «flash» возвращается; буфер (сборка 3923) отмечен испорченным
+        fw_update_clobbered();
+    }
+    settle(4000);
+
     // 4. ядро Tang 1.7 — ящика нет
     {
         model_set_version(0x01010107);
@@ -217,6 +261,7 @@ int main()
         fw_version = 1;
         bl_boot();
         settle(1200);
+        const int before = commits;    // сколько записей было до сих пор (3б в сборке 3923 — тоже)
         auto img = make_image(9000, 6);
         uint8_t digest[32];
         sha256(img.data(), img.size(), digest);
@@ -224,7 +269,7 @@ int main()
         const char* e = zifi::bl616::push(io, img.data(), img.size(), digest, 0x3000, &info);
         printf("прошивка без обновления: %s\n", e ? e : "OK");
         expect(e != nullptr && strstr(e, "does not answer") != nullptr, "нет ответа — понятная ошибка");
-        expect(commits == 2, "flash не тронут");
+        expect(commits == before, "flash не тронут");
     }
 
     // 6. старый заголовок BEGIN в ящике при загрузке BL616 — не срабатывает

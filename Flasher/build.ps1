@@ -38,9 +38,11 @@ if ($Release) {
     $v4 = Split-Path -Parent $here
     Copy-Item "$v4\ESP32 S3 Zero N8R8\Firmware\firmware\vdac4\firmware.factory.bin" "$rel\firmware\esp\"
     Copy-Item "$v4\Tang Nano 20k\BL616\firmware\vdac4_copro_bl616.bin" "$rel\firmware\bl616\"
+    Copy-Item "$v4\Tang Nano 20k\BL616\firmware\vdac4_copro_bl616_3921.bin" "$rel\firmware\bl616\"   # BL616 for Tang rev 3920/3921
     Copy-Item "$v4\Tang Nano 20k\Firmware\firmware\ts_fb_hdmi_top.fs" "$rel\firmware\tang\"
     Copy-Item "$v4\Tang Nano 20k\Firmware\firmware\ts_fb_slot1.fs" "$rel\firmware\tang\"
     Copy-Item "$v4\Tang Nano 20k\Firmware\firmware\ts_fb_video.bin" "$rel\firmware\tang\"
+    Copy-Item "$v4\Tang Nano 20k\Firmware\firmware\os_core.bin" "$rel\firmware\tang\"   # OS core (2D accelerator), slot 4
     Copy-Item "$v4\Tang Nano 20k\Firmware\firmware\romfonts.bin" "$rel\firmware\tang\"   # FT812 ROM fonts, slot 2
     # copies keep the read-only flag of the working copy (ts_fb_video.bin has it): the download must be able to replace them
     Get-ChildItem "$rel\firmware" -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }

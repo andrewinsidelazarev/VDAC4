@@ -40,7 +40,8 @@
  *
  * Выводы BL616 (Tang Nano 20K rev 3923, как в FPGA Companion): CS GPIO0, SCK GPIO1,
  * MOSI GPIO27, MISO GPIO30, IRQ GPIO13 (низкий — есть работа). JTAG (GPIO 10, 12, 14, 16) —
- * FPGA Partner, на время перезагрузки ПЛИС — fpga_jtag.c.
+ * FPGA Partner, на время перезагрузки ПЛИС — fpga_jtag.c. Сборка для rev 3920/3921
+ * (VDAC4_TANG_3921, board_rev.h): MOSI GPIO3, MISO GPIO2, остальное то же.
  */
 #include "bflb_dma.h"
 #include "bflb_gpio.h"
@@ -48,14 +49,26 @@
 #include "bflb_mtimer.h"
 #include "bflb_spi.h"
 
+#include "board_rev.h"
 #include "fpga_link.h"
 
 #include <string.h>
 
 #define PIN_CS   GPIO_PIN_0
 #define PIN_SCK  GPIO_PIN_1
+#ifdef VDAC4_TANG_3921
+/* rev 3920/3921: MISO — тот же GPIO2, что и вывод BOOT BL616 (на плате 10 кОм к земле и кнопка
+   к 3,3 В). При сбросе BL616 смотрит на него: единица — остаться в загрузчике по USB вместо
+   прошивки. Поэтому подтяжка у MISO здесь вниз, как у самой платы: линию и так всё время ведёт
+   ПЛИС (в простое — нулём, fpga/vdac2/rtl/cp_spi.sv), а без ПЛИС BOOT не поднимется. */
+#define PIN_MOSI GPIO_PIN_3
+#define PIN_MISO GPIO_PIN_2
+#define MISO_PULL GPIO_PULLDOWN
+#else
 #define PIN_MOSI GPIO_PIN_27
 #define PIN_MISO GPIO_PIN_30
+#define MISO_PULL GPIO_PULLUP
+#endif
 #define PIN_IRQ  GPIO_PIN_13
 
 #define OP_WRITE  0xC1
@@ -574,7 +587,7 @@ static void dma_init(void)
 int fpga_link_init(void)
 {
     gpio = bflb_device_get_by_name("gpio");
-    bflb_gpio_init(gpio, PIN_MISO, GPIO_FUNC_SPI0 | GPIO_ALTERNATE | GPIO_PULLUP | GPIO_SMT_EN | GPIO_DRV_3);
+    bflb_gpio_init(gpio, PIN_MISO, GPIO_FUNC_SPI0 | GPIO_ALTERNATE | MISO_PULL | GPIO_SMT_EN | GPIO_DRV_3);
     bflb_gpio_init(gpio, PIN_MOSI, GPIO_FUNC_SPI0 | GPIO_ALTERNATE | GPIO_PULLUP | GPIO_SMT_EN | GPIO_DRV_3);
     bflb_gpio_init(gpio, PIN_SCK, GPIO_FUNC_SPI0 | GPIO_ALTERNATE | GPIO_PULLUP | GPIO_SMT_EN | GPIO_DRV_3);
     bflb_gpio_init(gpio, PIN_CS, GPIO_OUTPUT | GPIO_PULLUP | GPIO_SMT_EN | GPIO_DRV_3);
