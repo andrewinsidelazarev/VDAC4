@@ -25,6 +25,17 @@ struct PushIo {
 
 constexpr size_t kMaxImage = 256 * 1024;
 
+// Ревизия платы Tang Nano 20K (bl616/app/board_rev.h). У плат 3920/3921 другие выводы SPI BL616,
+// и прошивка для них — свой образ (vdac4_copro_bl616_3921.bin). Сборка 3921 ставит разряд 15 в
+// обычном CP_INFO {C0, …}; сборки 3923 его не ставят никогда (там старший разряд кода ошибки,
+// а кодов всего 0…5).
+constexpr uint32_t kInfoBoard3921 = 1u << 15;
+
+// Ответ BL616 0x06 (FWU_BAD_BOARD): образ для другой ревизии платы, во flash ничего не записано.
+// Так отвечает только сборка 3921 на образ без её строки ревизии. Обновлятор (vdac4_updater.cpp)
+// по этому тексту повторяет установку образом 3921.
+constexpr char kBadBoardText[] = "BL616: image for another Tang board revision, not written";
+
 // Проверка образа до передачи: nullptr — годится (заголовок BFNP, размер 4 КБ…256 КБ).
 const char* checkImage(const uint8_t* image, size_t size);
 

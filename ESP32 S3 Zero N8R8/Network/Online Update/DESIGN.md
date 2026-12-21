@@ -36,7 +36,7 @@
 | Вид | Путь в репозитории | Цель | «Что стоит сейчас» | Версии для показа |
 |---|---|---|---|---|
 | 1 ESP | `ESP32 S3 Zero N8R8/Firmware/firmware/vdac4/firmware.bin` | раздел OTA ESP | SHA-256 первых `size` байтов работающего раздела приложения против SHA-256 `firmware.bin` из `firmware.sha256` | текущая — версия сборки (`vdac4-X.Y.Z`); доступная — строка `VERSION` из `firmware.sha256` |
-| 2 BL616 | `Tang Nano 20k/BL616/firmware/vdac4_copro_bl616.bin` | flash BL616 с 0x40000 (`bl616::push`) | номер прошивки из `CP_INFO` (регистр LINK 0x30, биты 23:16) против последнего `#define FW_VERSION` в `Tang Nano 20k/BL616/app/main.c` | номера |
+| 2 BL616 | `Tang Nano 20k/BL616/firmware/vdac4_copro_bl616.bin`; плате Tang rev 3920/3921 — `vdac4_copro_bl616_3921.bin` (0.1.195: по разряду 15 `CP_INFO` или после отказа BL616 0x06; строка тогда — «BL616 firmware rev 3920/3921») | flash BL616 с 0x40000 (`bl616::push`) | номер прошивки из `CP_INFO` (регистр LINK 0x30, биты 23:16) против последнего `#define FW_VERSION` в `Tang Nano 20k/BL616/app/main.c` | номера |
 | 3 Слот ПЛИС | `Tang Nano 20k/Firmware/firmware/ts_fb_hdmi_top.bin` → слот 0; `ts_fb_slot1.bin` → слот 1; `ts_fb_video.bin` → слот 3 | flash Tang `slot × 0x100000` | git-SHA-1 первых `size` байтов слота (`tang_flash::read`) против SHA из дерева | доступная — колонка версии таблицы слотов `Tang Nano 20k/Firmware/README.md` (как `Flasher/src/Manifest.cs`); текущая — у слота 0 из `VERSION` (LINK 0x04, работает TS-Config), у прочих — доступная, если совпало, иначе `?` |
 | 4 Карта Tang | каждый файл прямо в `Tang Nano 20k/Cores/SD/CORES/` | `/CORES/<имя>` на microSD Tang | git-SHA-1 файла на карте | размер, КБ |
 | 5 Карта Evo | `ESP32 S3 Zero N8R8/Network/*/build/vdac4/*.WMF`, `ESP32 S3 Zero N8R8/Network/VDAC4 VFS/build/*.WMF`, `ESP32 S3 Zero N8R8/Sound/MP3 Player/build/VDAC4MP3.WMF`, `Tang Nano 20k/FTVIEW4/build/FTVIEW4.WMF`, `ESP32 S3 Zero N8R8/WC/*/build/vdac4/*.WMF` (0.1.189) | `/WC/<имя>` | git-SHA-1 файла на карте (VFS через Z80, как WC Update) | размер, КБ |
@@ -96,7 +96,10 @@ FT812 (слот 2), раздел настроек Tang (0x7F0000), ROM Kickstart
 2. Карта Tang — `/CORES/<имя>.tmp`, обратное чтение и SHA, затем замена (как `SDPUT`). Только при
    TS-Config 1.30+ и карте, не отданной WC (SD2).
 3. BL616 — скачать, сверить git-SHA, `bl616::checkImage`, `bl616::push` (ядро Tang 1.8+); новый
-   `CP_INFO` → текущая версия строки.
+   `CP_INFO` → текущая версия строки. Образ — по ревизии платы (0.1.195): разряд 15 `CP_INFO` ставит
+   только BL616 сборки 3920/3921 — строка сразу на её образе; первая сборка 3921 (133adc9) разряда не
+   ставит и отвергает образ 3923 ответом 0x06 до записи во flash — тогда один повтор образом 3921. Образ
+   3921 на плату без этих знаков не уходит никогда: BL616 3923 его не проверяет, а связь с ПЛИС оборвётся.
 4. Слоты ПЛИС 1, 3, затем 0 — скачать в PSRAM, сверить git-SHA, проверка A5C3 и IDCODE 081B, стереть
    блоки слота, записать, прочитать обратно и сравнить (как `BEGIN` службы 8268). Только когда работает
    TS-Config (личность 01) и мост flash отвечает. Слот 0 — последним из слотов: новый TS-Config

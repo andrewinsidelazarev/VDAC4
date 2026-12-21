@@ -17,6 +17,8 @@ namespace zifi {
 // к API. Каждая строка списка — часть платы:
 //   1 ESP     — прошивка ESP (раздел OTA), версия и SHA-256 из firmware.sha256;
 //   2 BL616   — прошивка BL616 модуля Tang, номер из CP_INFO против FW_VERSION в app/main.c;
+//               образ — по ревизии платы Tang: 3923 — vdac4_copro_bl616.bin, 3920/3921 (разряд
+//               15 CP_INFO или отказ BL616 0x06) — vdac4_copro_bl616_3921.bin (0.1.195);
 //   3 слот    — слоты 0/1/3 flash ПЛИС Tang, git-SHA содержимого слота против .bin в репозитории;
 //   4 Tang SD — файлы CORES на microSD Tang;
 //   5 Evo SD  — плагины VDAC4 в /WC и модули ESP в /WC/ESP на карте Evo (VFS через Z80, как WC Update).
@@ -200,6 +202,9 @@ class Vdac4Updater {
   bool installEvo(VupRow& row);
   bool installTang(VupRow& row);
   bool installBl616(VupRow& row);
+  // Строку BL616 — на образ для плат rev 3920/3921 (путь, SHA, размер, имя); false — его нет в
+  // дереве коммита.
+  bool useBl616For3921(VupRow& row);
   bool installSlot(VupRow& row);
   bool installEsp(VupRow& row);
 

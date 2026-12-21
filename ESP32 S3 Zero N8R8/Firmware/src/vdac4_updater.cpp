@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "zifi/bl616_push.hpp"
 #include "zifi/protocol.hpp"
 
 #if defined(ESP_PLATFORM)
@@ -25,6 +26,9 @@ constexpr uint32_t kSlotBytes = 0x100000;
 constexpr const char* kEspRepo = "ESP32 S3 Zero N8R8/Firmware/firmware/vdac4/firmware.bin";
 constexpr const char* kEspSums = "ESP32 S3 Zero N8R8/Firmware/firmware/vdac4/firmware.sha256";
 constexpr const char* kBl616Repo = "Tang Nano 20k/BL616/firmware/vdac4_copro_bl616.bin";
+// Образ BL616 для плат Tang Nano 20K rev 3920/3921 (другие выводы SPI, bl616/app/board_rev.h).
+// Строки своей у него нет: строка BL616 переходит на него, когда плата — 3920/3921 (0.1.195).
+constexpr const char* kBl616Repo3921 = "Tang Nano 20k/BL616/firmware/vdac4_copro_bl616_3921.bin";
 constexpr const char* kBl616Main = "Tang Nano 20k/BL616/app/main.c";
 constexpr const char* kTangReadme = "Tang Nano 20k/Firmware/README.md";
 
@@ -283,8 +287,8 @@ bool Vdac4Updater::classify(const char* repoPath, VupKind& kind, char* target,
     kind = VupKind::kEsp;
     return true;
   }
-  if (strcmp(repoPath, kBl616Repo) == 0) {
-    kind = VupKind::kBl616;
+  if (strcmp(repoPath, kBl616Repo) == 0 || strcmp(repoPath, kBl616Repo3921) == 0) {
+    kind = VupKind::kBl616;            // оба образа — в дерево; строка — по образу 3923
     return true;
   }
   for (const SlotRule& rule : kSlots) {
@@ -744,7 +748,10 @@ bool Vdac4Updater::buildRows() {
       VupKind kind;
       char target[GitTreeEntry::kPathSize];
       uint8_t slot = 0;
-      if (classify(tree_[index].path, kind, target, sizeof(target), slot) && kind == want) {
+      // строка BL616 — всегда с образа 3923: образ 3921 на плате 3923 оборвал бы связь с ПЛИС, на
+      // него строка переходит только по знаку самой платы (checkBl616, installBl616)
+      if (classify(tree_[index].path, kind, target, sizeof(target), slot) && kind == want &&
+          (want != VupKind::kBl616 || strcmp(tree_[index].path, kBl616Repo) == 0)) {
         found = addRow(tree_[index], kind, target, slot);
       }
     }
@@ -868,6 +875,13 @@ void Vdac4Updater::checkBl616(VupRow& row) {
   const unsigned current = (info >> 16) & 0xFF;
   row.local = true;
   snprintf(row.current, sizeof(row.current), "%u", current);
+  // Плата rev 3920/3921: её BL616 (сборка 3921) ставит в CP_INFO разряд 15 — образ ей нужен свой.
+  // Нет его в репозитории — не ставить ничего: образ 3923 такая плата всё равно отвергнет.
+  if ((info & bl616::kInfoBoard3921) != 0 && !useBl616For3921(row)) {
+    row.status = VupStatus::kReadError;
+    setReason(row, "no BL616 image for rev 3920/3921");
+    return;
+  }
   if (current == row.bl616Version) {
     row.status = VupStatus::kSame;
   } else if (row.bl616Version > current) {
@@ -1171,21 +1185,49 @@ bool Vdac4Updater::installTang(VupRow& row) {
   return true;
 }
 
-bool Vdac4Updater::installBl616(VupRow& row) {
-  if (!download(row, buffer_)) {
-    setReason(row, "%s", error_);
-    return false;
+bool Vdac4Updater::useBl616For3921(VupRow& row) {
+  for (size_t index = 0; index < treeCount_; ++index) {
+    const GitTreeEntry& entry = tree_[index];
+    if (strcmp(entry.path, kBl616Repo3921) == 0) {
+      row.size = entry.size;
+      memcpy(row.sha, entry.sha, sizeof(row.sha));
+      snprintf(row.repo, sizeof(row.repo), "%s", entry.path);
+      snprintf(row.name, sizeof(row.name), "BL616 firmware rev 3920/3921");
+      return true;
+    }
   }
-  uint32_t info = 0;
-  char reason[64] = {};
-  if (!board_.bl616Push(buffer_, row.size, info, reason, sizeof(reason))) {
+  return false;
+}
+
+bool Vdac4Updater::installBl616(VupRow& row) {
+  for (;;) {
+    if (!download(row, buffer_)) {
+      setReason(row, "%s", error_);
+      return false;
+    }
+    uint32_t info = 0;
+    char reason[64] = {};
+    if (board_.bl616Push(buffer_, row.size, info, reason, sizeof(reason))) {
+      addProgress(row.size);
+      snprintf(row.current, sizeof(row.current), "%lu",
+               static_cast<unsigned long>((info >> 16) & 0xFF));
+      row.local = true;
+      return true;
+    }
+    // Ответ 0x06 «образ для другой ревизии» даёт только BL616 сборки 3920/3921, и до записи во
+    // flash. Первая такая сборка (44, коммит 133adc9) ещё не ставила разряд ревизии в CP_INFO, и
+    // сверка приняла плату за 3923. Теперь ревизия известна точно: повторить образом 3921, один
+    // раз (у строки 3921 путь уже другой, и второго круга не будет).
+    if (strcmp(reason, bl616::kBadBoardText) == 0 && strcmp(row.repo, kBl616Repo) == 0) {
+      if (useBl616For3921(row)) {
+        continue;
+      }
+      setReason(row, "no BL616 image for rev 3920/3921");
+      return false;
+    }
     setReason(row, "%s", reason);
     return false;
   }
-  addProgress(row.size);
-  snprintf(row.current, sizeof(row.current), "%lu", static_cast<unsigned long>((info >> 16) & 0xFF));
-  row.local = true;
-  return true;
 }
 
 bool Vdac4Updater::installSlot(VupRow& row) {

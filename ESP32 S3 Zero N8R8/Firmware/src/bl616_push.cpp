@@ -34,6 +34,7 @@ const char* statusText(uint32_t status) {
     case 0x03: return "BL616: chunk outside the image";
     case 0x04: return "BL616: SHA-256 of the assembled image does not match";
     case 0x05: return "BL616: not a BL616 image (no BFNP header)";
+    case 0x06: return kBadBoardText;   // FWU_BAD_BOARD (0.1.195): сборка 3921, чужой образ
     default: return "BL616: unexpected answer";
   }
 }

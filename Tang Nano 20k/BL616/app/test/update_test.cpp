@@ -152,6 +152,12 @@ int main()
     expect(model_spi_pins == ((1u << 1) | (1u << 27) | (1u << 30)), "SPI: SCK GPIO1, MISO GPIO30, MOSI GPIO27");
     expect(model_pulldown_pins == 0, "подтяжек вниз нет");
 #endif
+    // 0б. отметка ревизии в CP_INFO (main.c) — тот разряд, который ищет ESP 0.1.195+
+#ifdef VDAC4_TANG_3921
+    expect(BOARD_INFO_BITS == zifi::bl616::kInfoBoard3921, "CP_INFO: разряд ревизии 3921 — как у ESP");
+#else
+    expect(BOARD_INFO_BITS == 0, "CP_INFO сборки 3923: без отметки ревизии");
+#endif
     bl_boot();
     settle(1200);
 
@@ -235,6 +241,8 @@ int main()
 #ifdef VDAC4_BOARD_MARK
         expect(e != nullptr && commits == before, "сборка 3921: образ без своей строки — отказ, flash не тронут");
         expect(((model_link_read(0x30) >> 16) & 0xFF) == 0x06, "ответ BL616 — FWU_BAD_BOARD (0x06)");
+        expect(e != nullptr && strcmp(e, zifi::bl616::kBadBoardText) == 0,
+               "ESP знает этот ответ: образ для другой ревизии (по нему обновлятор берёт образ 3921)");
 #else
         expect(e == nullptr && commits == before + 1 && flash == img, "сборка 3923: образ принят, как раньше");
 #endif

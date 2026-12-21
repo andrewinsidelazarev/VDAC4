@@ -12,13 +12,16 @@
 // Папка tang:
 //   board.ini — строки ключ=значение: version (VERSION, hex), cpinfo (CP_INFO, hex), esp (версия
 //               прошивки ESP), link (0 — LINK не работает), flash (0 — моста flash нет),
-//               sd (0 — карта Tang не готова), held (1 — карта отдана WC);
+//               sd (0 — карта Tang не готова), held (1 — карта отдана WC), rev (3921 — плата
+//               Tang Nano 20K rev 3920/3921, иначе 3923);
 //   esp.bin   — работающий раздел приложения ESP; flash.bin — flash Tang (слоты по 1 МБ);
 //   sd/       — карта Tang.
 // Итоги установки: esp_ota.bin (новый образ ESP), flash.bin, sd/, bl616.bin; печатаются строки
 //   STATE <этап> <текущий> <всего> <процент> <текст>
 //   ENTRY <номер> <состояние> <флаги> <вид>\t<текущее>\t<доступное>\t<имя>
-//   HTTP <узел> <путь>, ESPINSTALL, ESPRESTART, BL616 <CP_INFO>, FLASH <адрес> <длина>,
+//   HTTP <узел> <путь>, ESPINSTALL, ESPRESTART, BL616 <CP_INFO>, BL616REFUSED (плата 3921 отвергла
+//   образ без своей строки, 0x06), BL616WRONGBOARD (образ 3921 записан в плату 3923 — так быть не
+//   должно: связь BL616 с ПЛИС оборвана), FLASH <адрес> <длина>,
 //   TANGSD <путь> <длина>, RESULT <0|1> <ошибка>.
 // Помехи (переменные среды):
 //   ZIFI_VUP_CORRUPT=<подстрока пути> — первое скачивание испорчено (ZIFI_VUP_CORRUPT_TIMES=N);
@@ -27,6 +30,7 @@
 //   ZIFI_VUP_FAIL_SD=<подстрока> — запись на карту Tang не проходит;
 //   ZIFI_VUP_STOP_AFTER=<N> — STOP после N-го события строки.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +50,7 @@
 #include <timeapi.h>
 
 #include "host_serial_link.hpp"
+#include "zifi/bl616_push.hpp"
 #include "zifi/vdac4_updater.hpp"
 #include "zifi/vfs_bridge.hpp"
 #include "zifi/z80_transport.hpp"
@@ -362,6 +367,7 @@ class FolderBoard : public zifi::Vdac4Board {
     flash_ = value("flash", "1") != "0";
     sd_ = value("sd", "1") != "0";
     held_ = value("held", "0") == "1";
+    rev3921_ = value("rev", "3923") == "3921";
     readFile(root_ / "flash.bin", flashImage_);
     const char* slot = std::getenv("ZIFI_VUP_FAIL_SLOT");
     failSlot_ = slot == nullptr ? -1 : std::atoi(slot);
@@ -481,8 +487,27 @@ class FolderBoard : public zifi::Vdac4Board {
       std::snprintf(error, errorSize, "bad BL616 image");
       return false;
     }
+    // Строка ревизии сборки 3921 (bl616/app/board_rev.h, VDAC4_BOARD_MARK) — где-то в образе
+    static const char kMark[] = "VDAC4 BL616 for Tang Nano 20K rev 3920/3921";
+    const bool marked = std::search(image, image + size, kMark, kMark + sizeof(kMark) - 1) != image + size;
+    if (rev3921_ && !marked) {
+      // BL616 сборки 3921 (fw_update.c): чужой образ — FWU_BAD_BOARD, flash не тронута
+      printLine("BL616REFUSED");
+      std::snprintf(error, errorSize, "%s", zifi::bl616::kBadBoardText);
+      return false;
+    }
+    if (!rev3921_ && marked) {
+      // BL616 сборки 3923 ничего не проверяет: записал бы и потерял связь с ПЛИС
+      printLine("BL616WRONGBOARD");
+      writeFile(root_ / "bl616.bin", image, size);
+      cpInfo_ = 0;
+      std::snprintf(error, errorSize, "BL616 did not come back after writing the image");
+      return false;
+    }
     writeFile(root_ / "bl616.bin", image, size);
-    cpInfo_ = 0xC0000000U | (static_cast<uint32_t>(image[4]) << 16);
+    // новая прошивка пишет обычное CP_INFO; сборка 3921 из этого образа — с разрядом ревизии
+    cpInfo_ = 0xC0000000U | (static_cast<uint32_t>(image[4]) << 16) |
+              (marked ? zifi::bl616::kInfoBoard3921 : 0U);
     newInfo = cpInfo_;
     char line[32];
     std::snprintf(line, sizeof(line), "BL616 %08lX", static_cast<unsigned long>(newInfo));
@@ -540,6 +565,7 @@ class FolderBoard : public zifi::Vdac4Board {
   std::string espVersion_;
   uint32_t version_ = 0;
   uint32_t cpInfo_ = 0;
+  bool rev3921_ = false;
   bool link_ = true;
   bool flash_ = true;
   bool sd_ = true;

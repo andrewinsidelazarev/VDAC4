@@ -5,6 +5,8 @@ tools/host_vup собирает НАСТОЯЩИЕ Vdac4Updater, VfsFileStore, V
 (раздел ESP, flash Tang, CP_INFO, VERSION, карта Tang), вместо Z80 — эмулятор WC поверх папки
 карты Evo. Проверяется (Network/Online Update/DESIGN.md, раздел 7):
 - строки всех видов и их порядок: ESP, BL616, слоты 0/1/3, карта Tang, карта Evo (по имени);
+- образ BL616 по ревизии платы Tang (0.1.195): 3923 — основной, 3920/3921 — свой, по разряду 15
+  CP_INFO или после отказа BL616 0x06; образ 3921 на плату 3923 не уходит никогда;
 - состояние каждой: совпало, отличается, новый, понижение запрещено (OLDER), не прочиталось;
 - текущее и доступное: версии ESP, BL616, слотов из README, размеры файлов;
 - правила отбора: дискета Amiga и чужие файлы не попадают, '*' не переходит в подкаталог;
@@ -35,6 +37,8 @@ ESP, BL616, SLOT, TANG, EVO = 1, 2, 3, 4, 5
 ESP_BIN = 'ESP32 S3 Zero N8R8/Firmware/firmware/vdac4/firmware.bin'
 ESP_SUMS = 'ESP32 S3 Zero N8R8/Firmware/firmware/vdac4/firmware.sha256'
 BL616_BIN = 'Tang Nano 20k/BL616/firmware/vdac4_copro_bl616.bin'
+BL616_3921 = 'Tang Nano 20k/BL616/firmware/vdac4_copro_bl616_3921.bin'
+BL616_MARK = b'VDAC4 BL616 for Tang Nano 20K rev 3920/3921'     # bl616/app/board_rev.h
 BL616_MAIN = 'Tang Nano 20k/BL616/app/main.c'
 TANG_README = 'Tang Nano 20k/Firmware/README.md'
 SLOTS = {0: 'Tang Nano 20k/Firmware/firmware/ts_fb_hdmi_top.bin',
@@ -60,6 +64,13 @@ def bitstream(seed: int, size: int) -> bytes:
 
 def bl616_image(version: int, size: int = 20000) -> bytes:
     return b'BFNP' + bytes([version]) + payload(version, size - 5)
+
+
+def bl616_image_3921(version: int, size: int = 20100) -> bytes:
+    """Образ сборки 3921: строка ревизии посреди образа, как у настоящего."""
+    image = bytearray(bl616_image(version, size))
+    image[size // 2:size // 2 + len(BL616_MARK)] = BL616_MARK
+    return bytes(image)
 
 
 MAIN_C = """/* прошивка BL616 */
@@ -256,6 +267,7 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         s.esp_release('vdac4-0.1.124', ESP_NEW)
         s.esp_running(ESP_OLD)
         s.remote(BL616_BIN, bl616_image(42))
+        s.remote(BL616_3921, bl616_image_3921(42))
         s.remote(BL616_MAIN, MAIN_C.format(version=42).encode())
         s.remote(TANG_README, README.format(v0='1.46').encode('utf-8'))
         s.slot(0, s.remote(SLOTS[0], bitstream(10, 200000)))       # совпадает
@@ -411,6 +423,9 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         # итог на плате и картах — байт в байт
         self.assertEqual((s.tang / 'esp_ota.bin').read_bytes(), ESP_NEW)
         self.assertEqual((s.tang / 'bl616.bin').read_bytes(), s.remote_bytes(BL616_BIN))
+        self.assertNotIn('BL616WRONGBOARD', run.output)     # плата 3923: только свой образ
+        self.assertFalse([line for line in run.lines
+                          if line.startswith('HTTP ') and 'bl616_3921' in line])
         for number in (0, 1, 3):
             data = s.remote_bytes(SLOTS[number])
             self.assertEqual(s.slot_bytes(number, len(data)), data, number)
@@ -570,7 +585,7 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         source = (ROOT / 'src' / 'vdac4_updater.cpp').read_text(encoding='utf-8')
         block = source[source.index('constexpr const char* kTreeDirs[] = {'):]
         dirs = [line.strip().strip(',').strip('"') for line in block[:block.index('};')].splitlines()[1:]]
-        rules = [ESP_BIN, BL616_BIN, *SLOTS.values()]
+        rules = [ESP_BIN, BL616_BIN, BL616_3921, *SLOTS.values()]
         start = source.index('constexpr FileRule kFileRules[] = {')
         for line in source[start:source.index('};', start)].splitlines()[1:]:
             rules.append(line.strip().split('"')[1])
@@ -632,6 +647,83 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         self.assertEqual(run.row('FPGA slot 1 FT812')['available'], '?')
         self.assertEqual(run.row('FPGA slot 1 FT812')['status'], DIFFERENT)
         self.assertEqual(run.row('BL616 firmware')['status'], READ_ERROR)
+
+    # --- ревизия платы Tang Nano 20K (0.1.195) ---
+    def bl616_downloads(self, run: Run) -> list[str]:
+        return [line.rsplit('/', 1)[-1] for line in run.lines
+                if line.startswith('HTTP ') and 'vdac4_copro_bl616' in line]
+
+    def test_rev3921_by_cpinfo_bit(self) -> None:
+        # BL616 сборки 3921 ставит разряд 15 CP_INFO: строка сразу на её образе, 3923 не качается
+        self.scenario()
+        s = self.stand
+        s.board.update(rev='3921', cpinfo='C0298000')       # BL616 41 для 3920/3921
+        run = s.run('check')
+        self.assertEqual(run.code, 0, run.output)
+        self.assertNotIn('BL616 firmware', run.rows)
+        row = run.row('BL616 firmware rev 3920/3921')
+        self.assertEqual(run.order[1], 'BL616 firmware rev 3920/3921')
+        self.assertEqual((row['status'], row['current'], row['available']), (DIFFERENT, '41', '42'))
+        self.assertTrue(row['flags'] & AUTO)
+        run = s.run('auto')
+        self.assertEqual(run.code, 0, run.output)
+        self.assert_no_long_events(run)
+        self.assertIn('Installing BL616 firmware rev 3920/3921', [state[4] for state in run.states])
+        self.assertEqual(run.row('BL616 firmware rev 3920/3921')['status'], UPDATED)
+        self.assertEqual(run.row('BL616 firmware rev 3920/3921')['current'], '42')
+        self.assertEqual((s.tang / 'bl616.bin').read_bytes(), s.remote_bytes(BL616_3921))
+        self.assertIn('BL616 C02A8000', run.output)
+        self.assertNotIn('BL616REFUSED', run.output)
+        self.assertEqual(self.bl616_downloads(run), ['vdac4_copro_bl616_3921.bin'])
+
+    def test_rev3921_first_build_without_bit(self) -> None:
+        # первая сборка 3921 (44, 133adc9) разряда не ставит: сверка видит плату как 3923, BL616
+        # отвергает образ 3923 (0x06) — обновлятор ставит образ 3921
+        self.scenario()
+        s = self.stand
+        s.board.update(rev='3921', cpinfo='C0290000')
+        run = s.run('check')
+        self.assertEqual(run.row('BL616 firmware')['status'], DIFFERENT)
+        run = s.run('auto')
+        self.assertEqual(run.code, 0, run.output)
+        self.assertLess(run.output.index('BL616REFUSED'), run.output.index('BL616 C02A8000'))
+        self.assertEqual(self.bl616_downloads(run),
+                         ['vdac4_copro_bl616.bin', 'vdac4_copro_bl616_3921.bin'])
+        self.assertEqual((s.tang / 'bl616.bin').read_bytes(), s.remote_bytes(BL616_3921))
+        row = run.row('BL616 firmware rev 3920/3921')
+        self.assertEqual((row['status'], row['current']), (UPDATED, '42'))
+        # остальное поставлено как обычно, ESP — последней
+        self.assertEqual(run.row('FPGA slot 1 FT812')['status'], UPDATED)
+        self.assertIn('ESPINSTALL', run.output)
+
+    def test_rev3921_image_not_published(self) -> None:
+        # образа 3921 на GitHub нет: плате с разрядом ревизии не ставится ничего
+        self.scenario()
+        s = self.stand
+        (s.repo / BL616_3921).unlink()
+        s.publish()
+        s.board.update(rev='3921', cpinfo='C0298000')
+        run = s.run('apply')
+        self.assertEqual(run.code, 0, run.output)
+        row = run.row('BL616 firmware')
+        self.assertEqual((row['status'], row['current']), (READ_ERROR, '41'))
+        self.assertFalse(row['flags'] & CAN)
+        self.assertEqual(self.bl616_downloads(run), [])
+        self.assertFalse((s.tang / 'bl616.bin').exists())
+
+    def test_rev3921_without_bit_and_image(self) -> None:
+        # плата без разряда отвергла образ 3923, а образа 3921 нет: отказ строки, flash BL616 не тронута
+        self.scenario()
+        s = self.stand
+        (s.repo / BL616_3921).unlink()
+        s.publish()
+        s.board.update(rev='3921', cpinfo='C0290000')
+        run = s.run('auto')
+        self.assertEqual(run.code, 0, run.output)
+        self.assertIn('BL616REFUSED', run.output)
+        self.assertEqual(run.row('BL616 firmware')['status'], FAILED)
+        self.assertFalse((s.tang / 'bl616.bin').exists())
+        self.assertEqual(run.row('FPGA slot 1 FT812')['status'], UPDATED)
 
 
 if __name__ == '__main__':
