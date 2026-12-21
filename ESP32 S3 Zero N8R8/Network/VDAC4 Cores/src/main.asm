@@ -116,6 +116,15 @@ VfsRefuseText:                         ; #0E — строка по центру 
         db #0E,"then start VDAC4 Cores again.",#0D
         db #0E,"Any key - return to WC",0
 VfsRefuseEnd:
+        ; 0.26: тексты, которые читает только Ui_CopyField (он и подключает страницу 1). Экрану Tang они
+        ; уходят номером (ScrErrMap): строку, чей адрес получает Scr_Set, сюда класть нельзя.
+UiErrNoAnswer:  db "ERROR: the ESP does not answer (0.1.84+)",0
+UiErrNoCores:   db "ERROR: no cores in \\CORES on the Tang SD",0
+UiErrApp:       db "ERROR: the ESP layer did not start",0
+UiErrTimeout:   db "ERROR: the core did not start in 180 s",0
+UiErrCore:      db "ERROR: the core did not start",0
+UiErrLost:      db "ERROR: the ESP stopped answering",0
+NesErrMenu:     db "ERROR: update CORES/NES.ELF to 0.7+",0
 page1End:
         ASSERT page1End <= RAW_BUF, "page 1 tables overlap the DMA portion buffer"
         ENT

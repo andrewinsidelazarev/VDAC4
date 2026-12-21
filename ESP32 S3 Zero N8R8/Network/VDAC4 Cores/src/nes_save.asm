@@ -2,8 +2,7 @@
 Nes_SaveTrack:
         ld hl,CrName
         ld de,NesName
-        ld bc,4
-        call Ns_Compare
+        call Ns_Compare4
         ret c
         ld a,1
         ld (NsStarted),a
@@ -108,8 +107,7 @@ Nes_SavePrepare:
         ld (NsFoundSize+2),de
         ld hl,NsFoundSize
         ld de,NsSize
-        ld bc,4
-        call Ns_Compare
+        call Ns_Compare4
         ld hl,NsErrRead
         ret c
         xor a
@@ -210,8 +208,11 @@ Ns_Filex:
         call WC_API
         or a
         ret
-; A — READ_AT/WRITE_AT, общий буфер NsSector, позиция NsOffset.
+; A — READ_AT/WRITE_AT, общий буфер NsSector, позиция NsOffset. Ns_PartIo (0.25) — то же, длина в HL (до 512).
 Ns_SectorIo:
+        ld hl,512
+Ns_PartIo:
+        ld (NsIoLen),hl
         push af
         call Ns_FilexReset
         pop af
@@ -222,12 +223,12 @@ Ns_SectorIo:
         ldir
         ld hl,NsSector
         ld (NsFx+8),hl
-        ld hl,512
+        ld hl,(NsIoLen)
         ld (NsFx+10),hl
         call Ns_Filex
         ret nz
         ld hl,(NsFx+24)
-        ld de,512
+        ld de,(NsIoLen)
         or a
         sbc hl,de
         ret nz
@@ -251,9 +252,10 @@ Ns_OffsetNext:
         ld (NsOffset+2),hl
         ld hl,NsOffset
         ld de,NsSize
+        jp Ns_Compare4
+; CF=1/NZ — различаются; CF=0/Z — равны. HL,DE,BC разрушены. Ns_Compare4 (0.25) — четыре байта (LE32).
+Ns_Compare4:
         ld bc,4
-        jp Ns_Compare
-; CF=1/NZ — различаются; CF=0/Z — равны. HL,DE,BC разрушены.
 Ns_Compare:
         ld a,(de)
         cp (hl)
@@ -317,6 +319,7 @@ Ns_WriteOnce:
 .create:
         xor a
         ld (NsTempOwned),a
+        ld (NsCreate),a                 ; атрибут: обычный файл (0.24: NsCreate делит память с NsVerify)
         ld hl,NsSize
         ld de,NsCreate+1
         ld bc,4
@@ -358,8 +361,7 @@ Ns_WriteOnce:
         ret nz
         ld hl,ProtoBuf+1
         ld de,NsOffset
-        ld bc,4
-        call Ns_Compare
+        call Ns_Compare4
         ret c
         ld hl,ProtoBuf+1
         ld bc,516
@@ -481,12 +483,15 @@ Ns_AskRetry:
 NsSize:         ds 4
 NsFoundSize:    ds 4
 NsOffset:       ds 4
+NsIoLen:        dw 0                    ; 0.25: длина обращения Ns_PartIo
 NsNameLen:      dw 0
 NsTempOwned:    db 0
 NsStarted:      db 0
 NsEntry:        ds 257
 NsTemp:         ds 257
-NsCreate:       ds 261
+; 0.24: запрос MKFILE ([атрибут][размер 4][имя, 0], до 261 байта) нужен только до создания файла, проверка сектора —
+; только после: один буфер на оба (страница #8000 была полна, а SS_GAME нужно место).
+NsCreate        equ NsVerify
 NsFx:           ds 32
 NsPacket:       ds 519
 NsSector:       ds 512

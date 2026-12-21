@@ -330,6 +330,30 @@ AMIGA_CORE = 0x0501000B                  # VERSION ядра Amiga 0.11 (личн
 CMD_SYS_CLOCK, CMD_EV_LIST = 0x29, 0x6E
 
 
+class LinkStartEsp(CoresEsp):
+    """ESP сразу после сброса Evo: LINK поднимется на кадре link_at (None — никогда). До этого карта Tang
+    недоступна: CORE_LIST и CORE_APP — отказ с текстом прошивки (tang_sd.cpp, mount)."""
+
+    TEXT = "LINK is not ready"
+
+    def __init__(self, link_at: int | None = 300, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.link_at = link_at
+        self.asked: list[int] = []            # кадры запросов CORE_LIST до готовности
+
+    def __call__(self, command: int, payload: bytes) -> bytes:
+        if self.link_at is None or self.harness.interrupts < self.link_at:
+            if command == CMD_CORE_LIST:
+                self.commands.append(command)
+                self.asked.append(self.harness.interrupts)
+                return frame(0xAC, b"\0" + self.TEXT.encode() + b"\0")
+            if command == CMD_CORE_APP:
+                self.commands.append(command)
+                self.app_cores.append("-" + payload[:payload.index(0)].decode())
+                return frame(0xAD, b"\xff\0" + self.TEXT.encode() + b"\0")
+        return super().__call__(command, payload)
+
+
 class AmigaEsp(CoresEsp):
     """Слой AMIGA.ELF 0.18: карта Evo — том EVO в Workbench, только чтение. В ответе INPUT — по одному
     запросу из очереди: ("sd", номер, LBA, число) — [1][7][номер][LBA LE32][число], на каждый сектор
@@ -662,6 +686,298 @@ class CoresHarness(spi.SpiHarness):
 F12 = b"\x07"
 
 
+def crc16_ccitt_false(data: bytes) -> int:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+class SsHarness(CoresHarness):
+    """0.24: снимки и образы на карте Evo без канала. Каталог игры — имена и байты (порядок записей — как у FINDNEXT:
+    новый файл — в конец, MOVE — на место источника); FENTRY, MKFILE, DELETE и FILEX READ_AT / WRITE_AT / SET_EOF32 /
+    MOVE_RENAME — над ним. Ev_Status — точка наблюдения с RET: итог запроса (A) записывается вместо кадра #6F."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.disk: dict[bytes, bytearray] = {}
+        self.order: list[bytes] = []
+        self.context: bytes | None = None    # файл последнего удачного FENTRY
+        self.created_attrs: list[int] = []
+        self.statuses: list[int] = []
+        self.read_only = False               # WRITE_AT — отказ FILEX_STATUS_READ_ONLY
+        self.written: list[tuple[int, int]] = []   # WRITE_AT: смещение и длина
+        status = self.symbol("Ev_Status")
+        self.machine.set_memory_block(status, b"\xC9")
+        self.machine.set_breakpoint(status)
+        self.hooks[status] = lambda: self.statuses.append(self.machine.a)
+
+    def add(self, name: bytes, data: bytes) -> None:
+        self.disk[name] = bytearray(data)
+        self.order.append(name)
+
+    def game(self, name: bytes) -> None:
+        """«Игра» плагина — файл последнего удачного READ меню F1 (GameKind 1, корень тома)."""
+        self.memory[self.symbol("GameName"):self.symbol("GameName") + len(name) + 1] = name + b"\0"
+        self.memory[self.symbol("GamePath")] = 0
+        self.memory[self.symbol("GameKind")] = 1
+
+    def cstr(self, address: int) -> bytes:
+        return bytes(self.memory[address:address + 257]).split(b"\0", 1)[0]
+
+    def request(self, operation: int, payload: bytes = b"") -> int:
+        """Запрос в ответе на ВВОД ([ok][операция]…) — Ev_Service; итог — код #6F."""
+        frame = bytes([1, operation]) + payload
+        buffer = self.symbol("ProtoBuf")
+        self.memory[buffer:buffer + len(frame)] = frame
+        length = self.symbol("ProtoRxLen")
+        self.memory[length:length + 2] = len(frame).to_bytes(2, "little")
+        before = len(self.statuses)
+        self.call("Ev_Service")
+        assert len(self.statuses) == before + 1, "один итог #6F на запрос"
+        return self.statuses[-1]
+
+    def put(self, offset: int, chunk: bytes) -> int:
+        body = offset.to_bytes(4, "little") + bytes([len(chunk)]) + chunk
+        return self.request(4, body + crc16_ccitt_false(body).to_bytes(2, "little"))
+
+    def handle_api(self) -> None:
+        m = self.machine
+        if m.a not in (base.FN_MKFILE, base.FN_DELETE):
+            super().handle_api()
+            return
+        if self.c000 != WC_C000_PAGE:
+            self.map_c000(WC_C000_PAGE)
+        self.calls.append(m.a)
+        if m.a == base.FN_MKFILE:            # [атрибут][размер LE32][имя, 0] -> Z: создан
+            name = self.cstr(m.hl + 5)
+            ok = name not in self.disk
+            if ok:
+                self.created_attrs.append(self.memory[m.hl])
+                self.add(name, bytes(int.from_bytes(self.memory[m.hl + 1:m.hl + 5], "little")))
+            m.a = 0 if ok else 3
+            self.flags(zero=ok)
+        else:                                # [тип][имя, 0] -> NZ: удалён
+            name = self.cstr(m.hl + 1)
+            ok = name in self.disk
+            if ok:
+                del self.disk[name]
+                self.order.remove(name)
+            self.flags(zero=not ok)
+        self.ret()
+
+    def fentry(self, m) -> None:
+        name = self.cstr(m.hl + 1)
+        if self.memory[m.hl] != 0 or name not in self.disk:
+            self.flags(zero=True)
+            return
+        self.context = name
+        size = len(self.disk[name])
+        m.hl, m.de = size & 0xFFFF, size >> 16
+        self.flags()
+
+    def filex(self, m) -> None:
+        block = m.hl
+        operation = self.memory[block + 2]
+        self.filex_ops.append(operation)
+        offset = int.from_bytes(self.memory[block + 4:block + 8], "little")
+        buffer, length = self.word(block + 8), self.word(block + 10)
+        status, count = 0, 0
+        if operation == 0:                   # QUERY_CAPS: всё, что есть у WC Improved
+            count = 0xFF
+        elif operation in (1, 2, 3):
+            data = self.disk[self.context]
+            if operation == 1:               # READ_AT
+                chunk = bytes(data[offset:offset + length])
+                self.memory[buffer:buffer + len(chunk)] = chunk
+                count, status = len(chunk), 0 if len(chunk) == length else 1
+            elif operation == 2 and self.read_only:
+                status = 0x18
+            elif operation == 2:             # WRITE_AT: разрыв — нулями, файл растёт
+                self.written.append((offset, length))
+                if offset > len(data):
+                    data.extend(bytes(offset - len(data)))
+                data[offset:offset + length] = self.memory[buffer:buffer + length]
+                count = length
+            else:                            # SET_EOF32
+                del data[offset:]
+                data.extend(bytes(offset - len(data)))
+                count = offset
+        elif operation == 5:                 # MOVE_RENAME в текущем каталоге
+            if self.memory[block + 3] & 2 == 0:
+                raise AssertionError("MOVE без CURRENT_DIR")
+            source, dest = self.cstr(buffer + 1), self.cstr(self.word(block + 12) + 1)
+            if source not in self.disk or (dest in self.disk and not self.memory[block + 3] & 1):
+                status = 0x10
+            else:
+                if dest in self.disk:
+                    del self.disk[dest]
+                    self.order.remove(dest)
+                self.disk[dest] = self.disk.pop(source)
+                self.order[self.order.index(source)] = dest
+        else:
+            raise AssertionError(f"неожиданная операция FILEX {operation}")
+        self.memory[block + 24:block + 28] = count.to_bytes(4, "little")
+        self.memory[block + 28] = status
+        m.a = status
+        self.flags(zero=status == 0)
+
+
+class SsGameTest(unittest.TestCase):
+    """0.24: записи дисковода C64 — в сам образ на карте Evo (SS_GAME [длина] … SS_COMMIT [размер])."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        spi.need(CORES_WMF, CORES_SYM)
+
+    def write(self, h: SsHarness, opener: int, data: bytes, commit: bytes) -> list[int]:
+        padded = (len(data) + 511) & ~511
+        payload = data + bytes(padded - len(data))
+        codes = [h.request(opener, padded.to_bytes(4, "little"))]
+        codes += sorted({h.put(at, payload[at:at + 128]) for at in range(0, padded, 128)})
+        codes.append(h.request(5, commit))
+        return codes
+
+    def test_game_image_replaced(self) -> None:
+        """D64 35 дорожек (174 848, не кратно 512): .sts в 1368 пакетов, урезан SET_EOF32 и заменил disk1.d64 —
+        байт в байт; ни .sts, ни .sst; запись образа в каталоге — на месте временной (номера за ней сдвинулись);
+        атрибут MKFILE — 0, хотя буфер проверки, с которым он теперь делит память, им не занят."""
+        import random
+        rnd = random.Random(64)
+        h = SsHarness()
+        old = bytes([0xAA]) * 174848
+        new = bytes(rnd.randrange(256) for _ in range(174848))
+        for name, data in ((b"a.prg", b"PRG"), (b"disk1.d64", old), (b"z.t64", b"T64")):
+            h.add(name, data)
+        h.game(b"disk1.d64")
+        verify = h.symbol("NsVerify")
+        h.memory[verify:verify + 512] = bytes([0x10]) * 512
+        self.assertEqual(self.write(h, 9, new, len(new).to_bytes(4, "little")), [0, 0, 0])
+        self.assertEqual(h.created_attrs, [0])
+        self.assertEqual(len(h.disk[b"disk1.d64"]), len(new))
+        self.assertTrue(h.disk[b"disk1.d64"] == new, "образ — новые байты")
+        self.assertEqual(h.order, [b"a.prg", b"z.t64", b"disk1.d64"])
+        self.assertIn(3, h.filex_ops, "SET_EOF32")
+
+    def test_commit_without_size_keeps_image(self) -> None:
+        """SS_GAME, а SS_COMMIT без размера ([ok][5]) — отказ 2, образ прежний (временный остаётся до следующего
+        открытия); SS_COMMIT раньше последнего пакета — тоже 2."""
+        h = SsHarness()
+        old = bytes(range(256)) * 4 + b"tail"
+        h.add(b"disk1.d64", old)
+        h.game(b"disk1.d64")
+        self.assertEqual(self.write(h, 9, bytes(1028), b""), [0, 0, 2])
+        self.assertEqual(bytes(h.disk[b"disk1.d64"]), old)
+        self.assertEqual(h.request(9, (1536).to_bytes(4, "little")), 0)
+        self.assertEqual(h.put(0, bytes(128)), 0)
+        self.assertEqual(h.request(5, (1028).to_bytes(4, "little")), 2)
+        self.assertEqual(bytes(h.disk[b"disk1.d64"]), old)
+
+    def test_ss_open_still_writes_sst(self) -> None:
+        """Снимки NES/MD как прежде: SS_OPEN … SS_COMMIT [ok][5] — <игра>.sst рядом, сама игра цела, без SET_EOF32;
+        после SS_GAME следующий SS_OPEN снова пишет .sst."""
+        h = SsHarness()
+        h.add(b"mario.nes", b"N" * 1000)
+        h.game(b"mario.nes")
+        snap = bytes(range(256)) * 4
+        self.assertEqual(self.write(h, 3, snap, b""), [0, 0, 0])
+        self.assertEqual(bytes(h.disk[b"mario.sst"]), snap)
+        self.assertEqual(bytes(h.disk[b"mario.nes"]), b"N" * 1000)
+        self.assertNotIn(3, h.filex_ops)
+        self.assertEqual(self.write(h, 9, bytes(512), (512).to_bytes(4, "little")), [0, 0, 0])
+        self.assertEqual(bytes(h.disk[b"mario.nes"]), bytes(512))
+        self.assertEqual(self.write(h, 3, snap[::-1], b""), [0, 0, 0])
+        self.assertEqual(bytes(h.disk[b"mario.sst"]), snap[::-1])
+        self.assertEqual(bytes(h.disk[b"mario.nes"]), bytes(512))
+        self.assertNotIn(b"mario.sts", h.disk)
+
+
+class SsEditTest(unittest.TestCase):
+    """0.25: SS_EDIT [размер] — записи дисковода прямо в образ на карте Evo, только изменённые секторы."""
+
+    SIZE = 174848                            # D64, 35 дорожек: 341,5 сектора по 512
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        spi.need(CORES_WMF, CORES_SYM)
+
+    def harness(self, size: int = SIZE) -> tuple[SsHarness, bytes]:
+        h = SsHarness()
+        old = bytes((i * 7 + (i >> 9)) & 0xFF for i in range(size))
+        for name, data in ((b"a.prg", b"PRG"), (b"disk1.d64", old), (b"z.t64", b"T64")):
+            h.add(name, data)
+        h.game(b"disk1.d64")
+        return h, old
+
+    def edit(self, h: SsHarness, size: int) -> int:
+        return h.request(10, size.to_bytes(4, "little"))
+
+    def sector(self, h: SsHarness, number: int, data: bytes) -> list[int]:
+        return [h.put(number * 512 + at, data[at:at + 128]) for at in range(0, 512, 128)]
+
+    def test_only_changed_sectors(self) -> None:
+        """Секторы вразбивку, назад и подряд, последний — половинный (256 байт до конца файла): образ — старый с этими
+        секторами, длина прежняя; каталог не тронут — ни .sts, ни MKFILE, ни MOVE, запись на своём месте."""
+        h, old = self.harness()
+        want = bytearray(old)
+        self.assertEqual(self.edit(h, self.SIZE), 0)
+        for number in (300, 5, 6, 341, 178):
+            data = bytes((number + i * 3) & 0xFF for i in range(512))
+            self.assertEqual(self.sector(h, number, data), [0, 0, 0, 0])
+            want[number * 512:number * 512 + 512] = data
+        del want[self.SIZE:]
+        self.assertEqual(h.request(5, self.SIZE.to_bytes(4, "little")), 0)
+        self.assertEqual(len(h.disk[b"disk1.d64"]), self.SIZE)
+        self.assertTrue(h.disk[b"disk1.d64"] == want, "образ — старый с новыми секторами")
+        self.assertEqual(h.written, [(300 * 512, 512), (5 * 512, 512), (6 * 512, 512), (341 * 512, 256), (178 * 512, 512)])
+        self.assertEqual(h.order, [b"a.prg", b"disk1.d64", b"z.t64"])
+        self.assertEqual((h.created_attrs, set(h.filex_ops)), ([], {0, 1, 2}))
+
+    def test_refusals(self) -> None:
+        """Размер не тот — 5, нет файла — 1, карта не пишет — 2 (дальше SS_PUT — 4), прыжок посреди сектора и смещение
+        не с границы — 4, сектор за концом файла — 2; образ при этом прежний."""
+        h, old = self.harness()
+        self.assertEqual(self.edit(h, self.SIZE + 256), 5)
+        self.assertEqual(h.put(0, bytes(128)), 4, "после отказа открытия писать некуда")
+        self.assertEqual(self.edit(h, self.SIZE), 0)
+        self.assertEqual(h.put(1024 + 128, bytes(128)), 4)
+        self.assertEqual(h.put(1024, bytes(128)), 0)
+        self.assertEqual(h.put(4096, bytes(128)), 4, "сектор 2 не дописан")
+        self.assertEqual(self.edit(h, self.SIZE), 0)
+        self.assertEqual(self.sector(h, 342, bytes(512)), [0, 0, 0, 2])
+        h.read_only = True
+        self.assertEqual(self.edit(h, self.SIZE), 0)
+        self.assertEqual(self.sector(h, 7, bytes(512)), [0, 0, 0, 2])
+        self.assertEqual(h.put(0, bytes(128)), 4)
+        self.assertTrue(h.disk[b"disk1.d64"] == old)
+        h.game(b"gone.d64")
+        self.assertEqual(self.edit(h, self.SIZE), 1)
+
+    def test_size_multiple_of_sector(self) -> None:
+        """Образ, кратный 512, и остаток файла больше 64 КБ: последний сектор — целиком, сразу за ним — уже отказ."""
+        for sectors in (1, 128, 129, 400):
+            with self.subTest(sectors=sectors):
+                h, old = self.harness(sectors * 512)
+                self.assertEqual(self.edit(h, sectors * 512), 0)
+                self.assertEqual(self.sector(h, sectors - 1, b"\x5A" * 512), [0, 0, 0, 0])
+                self.assertTrue(h.disk[b"disk1.d64"] == old[:-512] + b"\x5A" * 512)
+                self.assertEqual(self.sector(h, sectors, bytes(512)), [0, 0, 0, 2])
+
+    def test_full_write_after_edit(self) -> None:
+        """После SS_EDIT прежние пути целы: SS_GAME заменяет образ целиком, SS_OPEN пишет .sst рядом."""
+        h, _ = self.harness(1280)
+        self.assertEqual(self.edit(h, 1280), 0)
+        self.assertEqual(self.sector(h, 0, bytes(512)), [0, 0, 0, 0])
+        new = bytes(range(256)) * 5
+        self.assertEqual(SsGameTest.write(self, h, 9, new, (1280).to_bytes(4, "little")), [0, 0, 0])
+        self.assertTrue(h.disk[b"disk1.d64"] == new)
+        self.assertEqual(self.edit(h, 1280), 0)
+        self.assertEqual(SsGameTest.write(self, h, 3, new[:1024], b""), [0, 0, 0])
+        self.assertTrue(h.disk[b"disk1.sst"] == new[:1024] and h.disk[b"disk1.d64"] == new)
+
+
 class CoresPluginTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -669,7 +985,7 @@ class CoresPluginTest(unittest.TestCase):
 
     def test_header_names_the_plugin(self) -> None:
         data = CORES_WMF.read_bytes()
-        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 Cores v0.22")
+        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 Cores v0.27")
         self.assertEqual(data[34], 2, "две страницы: код и (0.20) таблицы с буфером порции")
         self.assertEqual((data[36], data[38], data[39]), (0, 1, 2),
                          "страница 1 — таблицы CRC16 и (0.22) окно отказа при VDAC4 VFS")
@@ -943,6 +1259,63 @@ class CoresPluginTest(unittest.TestCase):
         esp = CoresEsp(list_error="the Tang core has no SD bridge")
         self.fatal(esp, "ERR: the Tang core has no SD bridge", esc=5)
         self.assertEqual(esp.app_cores, ["COREMENU"], "слоя ядра нет")
+
+    # --- 0.26: LINK после сброса Evo ещё поднимается; 0.27 — ждать без окна ---
+
+    def test_link_wait_then_screen(self) -> None:
+        """LINK готов на 300-м кадре: ожидание без окна WC, затем обычный экран и ядро."""
+        h = CoresHarness()
+        esp = LinkStartEsp(link_at=300, screen=True)
+        h.start(esp, keys={420: FN_ENTER}, ps2={600: F12})
+        self.assertEqual(h.prwow_windows, [], "окна WC нет ни во время ожидания, ни после")
+        self.assertEqual(h.text_history, [])
+        self.assertEqual(esp.app_cores, ["-COREMENU", "COREMENU", "NEXT"])
+        self.assertEqual((esp.core, esp.state), ("NEXT", 3))
+        # вопрос — раз в 32 кадра, а не подряд; первый STATE — не раньше паузы после готовности
+        gaps = [b - a for a, b in zip(esp.asked[1:], esp.asked[2:])]
+        self.assertTrue(gaps and all(28 <= g <= 40 for g in gaps), gaps)
+
+    def test_link_wait_then_window_menu(self) -> None:
+        """COREMENU.ELF на карте нет: после ожидания — окно WC со списком ядер."""
+        h = CoresHarness()
+        esp = LinkStartEsp(link_at=100)
+        h.start(esp, keys={260: FN_ENTER}, ps2={500: F12})
+        self.assertNotIn("ERR", "\n".join(h.text_history))
+        self.assertEqual(esp.app_cores, ["-COREMENU", "COREMENU", "NEXT"])
+        self.assertEqual(esp.core, "NEXT")
+        menu = [t for t in h.text_history if "Choose a core" in t]
+        self.assertTrue(menu and all("> NEXT" in t for t in menu))
+        self.assertEqual(len(h.prwow_windows), 1)
+        self.assertIn("Up/Down, Enter - run, ESC - back", menu[0])
+
+    def test_link_wait_esc(self) -> None:
+        h = CoresHarness()
+        esp = LinkStartEsp(link_at=None, screen=True)
+        h.start(esp, esc=80)
+        self.assertLess(h.interrupts, 90, "Esc — сразу назад в WC")
+        self.assertEqual(esp.app_cores, ["-COREMENU"])
+        self.assertEqual(h.prwow_windows, [], "окна не было")
+
+    def test_link_never_ready_shows_error(self) -> None:
+        """Tang нет: 25 с молча, затем окно — сразу с ошибкой ESP."""
+        h = CoresHarness()
+        esp = LinkStartEsp(link_at=None)
+        h.start(esp, esc=1300)
+        self.assertIn("ERR: LINK is not ready", h.text())
+        self.assertGreaterEqual(esp.asked[-1], 1240)
+        self.assertEqual(len(h.prwow_windows), 1)
+        self.assertEqual(h.calls.count(base.FN_RRESB), 1)
+
+    def test_link_wait_panel_file(self) -> None:
+        """Файл с панели WC сразу после сброса: ожидание, затем экран принимает образ."""
+        class Esp(LinkStartEsp, FileLayerEsp):
+            pass
+        h = CoresHarness()
+        esp = Esp(link_at=200, screen=True)
+        h.start(esp, file_name=b"Aladdin (Europe).gen", file=self.ROM, ps2={900: F12})
+        self.assertEqual(h.prwow_windows, [])
+        self.assertEqual(esp.app_cores, ["-COREMENU", "COREMENU", "MD"])
+        self.assertEqual(bytes(esp.scr_file_data), self.ROM)
 
     def test_no_cores(self) -> None:
         esp = CoresEsp(cores=())
@@ -1332,6 +1705,22 @@ class CoresPluginTest(unittest.TestCase):
             h.machine.b = len(name)
             h.call("Ext_IsMd", hl=0xC000 + len(name), bc=len(name) << 8)
             self.assertEqual(not h.carry, ok, name)
+
+    def test_evo_list_by_personality(self) -> None:
+        """0.23: на карте Evo ядру C64 (личность 07) — все файлы (программы отбирает C64.ELF: страница #8000 полна),
+        ядру NES — .nes, Amiga — .adf, MD — .md .bin .gen .smd (ветка Ev_Next.ext; отказ ушёл бы за следующей
+        записью FINDNEXT, здесь проверяются только принятые)."""
+        h = CoresHarness()
+        name_at = h.symbol("EvDir") + 5                       # EV_ENAME
+        version = h.symbol("NxVersion") + 3
+        cases = [(7, b"GIANA.PRG"), (7, b"disk1.d64"), (7, b"readme.txt"), (7, b"a"), (4, b"Mario.nes"),
+                 (5, b"Workbench.ADF"), (6, b"Sonic.gen")]
+        for personality, name in cases:
+            h.memory[version] = personality
+            h.memory[name_at:name_at + len(name) + 1] = name + b"\0"
+            h.call("Ev_Next.ext", hl=name_at + len(name), bc=len(name) << 8)
+            self.assertFalse(h.zero, (personality, name))
+            self.assertNotEqual(h.machine.a, 0, (personality, name))   # NES, Amiga: A = ".", C64, MD: 1
 
     def test_no_esp(self) -> None:
         h = CoresHarness()

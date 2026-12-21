@@ -445,4 +445,3 @@ NesCancelled:   db "Loading cancelled",0
 NesErrRead:     db "ERROR: could not read the file",0
 NesErrTransfer: db "ERROR: file transfer failed",0
 NesErrVersion:  db "ERROR: update CORES/NES.ELF to 0.2+",0
-NesErrMenu:     db "ERROR: update CORES/NES.ELF to 0.7+",0

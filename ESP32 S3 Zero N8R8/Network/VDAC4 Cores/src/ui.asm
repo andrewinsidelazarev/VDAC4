@@ -178,8 +178,11 @@ Ui_Append:
         jr Ui_Append
 
 ; Скопировать строку HL с нулём в поле DE шириной B, остаток — пробелы; управляющие коды
-; заменяются точкой.
+; заменяются точкой. 0.26: часть строк — в странице 1 (окно #C000, main.asm): она подключается здесь.
 Ui_CopyField:
+        ld a,h
+        cp #C0
+        call nc,Page1_Map
         push hl
         push de
         push bc
@@ -259,12 +262,6 @@ UiStEsc:        db "ESC - return to Wild Commander",0
 UiHintMenu:     db "Up/Down, Enter - run, ESC - back",0
 UiHintLoad:     db "F12 - back to Wild Commander",0
 UiErrNoEsp:     db "ERROR: no ESP on the SPI",0
-UiErrNoAnswer:  db "ERROR: the ESP does not answer (0.1.84+)",0
-UiErrNoCores:   db "ERROR: no cores in \\CORES on the Tang SD",0
-UiErrApp:       db "ERROR: the ESP layer did not start",0
-UiErrTimeout:   db "ERROR: the core did not start in 180 s",0
-UiErrCore:      db "ERROR: the core did not start",0
-UiErrLost:      db "ERROR: the ESP stopped answering",0
 UiErrEsp:       db "ERR: "
 NxErrField:     ds UI_STATUS_WIDTH-5,' '
                 db 0

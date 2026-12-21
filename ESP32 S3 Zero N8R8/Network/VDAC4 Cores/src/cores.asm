@@ -2,6 +2,8 @@
 ;
 ; Порядок:
 ;   1. связь с ESP (ZiFi_Init);
+;      Сразу после сброса Evo связь ESP с Tang (LINK) ещё поднимается — плагин ждёт её до 25 с
+;      (0.26, Scr_Begin в screen.asm), Esc — назад в WC;
 ;   2. CORE_LIST (#2C): ядра на microSD Tang (\CORES\ИМЯ.BIN) и есть ли у ядра свой слой ESP
 ;      (ИМЯ.ELF); меню: ↑/↓, Enter — выбрать, Esc — назад в WC. С 0.16 меню, загрузку и ошибки
 ;      рисует экран на HDMI Tang — COREMENU.ELF из \CORES\ (screen.asm); нет его — окно WC;
@@ -133,7 +135,7 @@ PLUGIN:
         ld a,(NesCall)
         cp 3
         jr nz,.nes_file
-        call Scr_Start                   ; экран на HDMI Tang (COREMENU.ELF); нет — окно WC
+        call Scr_Begin                   ; экран на HDMI Tang (COREMENU.ELF); нет — окно WC
         call c,Ui_Open
         ld hl,UiStList
         call Ui_Status
@@ -184,7 +186,7 @@ PLUGIN:
         ; 0.18: и файл с панели — экраном на HDMI Tang (COREMENU.ELF), как меню F10: «Loading» с
         ; карточкой ядра файла. Экрана нет (нет COREMENU.ELF, Tang без оверлеев, CORE_LIST не
         ; ответил) — окно WC, как прежде.
-        call Scr_Start
+        call Scr_Begin
         jr c,.file_window
         call Cr_List                     ; карточка ядра — из списка
         jr c,.file_no_screen

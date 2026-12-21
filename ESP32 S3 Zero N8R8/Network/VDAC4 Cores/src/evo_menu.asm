@@ -1,4 +1,7 @@
-; Меню F1 и снимки F5/F6 ядра NES (NES.ELF 0.5+/0.6+): карта Evo во время игры. ESP кладёт запрос в ответ на ВВОД
+; Меню F1 и снимки F5/F6 ядра NES (NES.ELF 0.5+/0.6+): карта Evo во время игры. Тот же LIST/READ — меню
+; ядер MD (.md .bin .gen .smd), Amiga (.adf) и Commodore 64 (0.23: все файлы, программы отбирает C64.ELF 0.2+;
+; 0.24: записи дисковода — в сам образ, SS_GAME; 0.25: только изменённые секторы, SS_EDIT). ESP кладёт запрос в
+; ответ на ВВОД
 ; (RESP_NX_INPUT: [ok][операция]…), плагин его исполняет здесь же, между кадрами Nx_Run.
 ; Поток 1 — клон активной панели WC (как у сохранений, Nes_SavePrepare): каждый запрос идёт от
 ; корня его тома, панель WC и её поток 0 не трогаются. Имена и путь — байты WC как есть.
@@ -12,6 +15,16 @@
 ;   4 SS_PUT [смещение LE32][128][данные][CRC16] -> #6F [0; 2 — запись или проверка; 4 — не тот пакет]
 ;   5 SS_COMMIT -> #6F [0 — .sts заменил .sst; 2 — нет]
 ;   6 SS_READ -> .sst прежними #77/#78/#79 (Nes_Send) или #6F [1 — нет файла; 2 — чтение]
+; 0.24: образ дискеты C64 (C64.ELF 0.10) — сама «игра», без .sst:
+;   9 SS_GAME [длина LE32] -> как SS_OPEN (временный <игра>.sts); SS_PUT — те же, целыми секторами по 512;
+;   5 SS_COMMIT [размер LE32] -> .sts урезается до размера образа (FILEX SET_EOF32) и заменяет саму игру
+;          (MOVE | REPLACE): прежний образ цел до замены. Запись образа в каталоге при этом другая — номера
+;          записей LIST/READ за ней сдвигаются (C64.ELF ищет файлы по имени).
+;  10 SS_EDIT [размер LE32] -> 0.25, C64.ELF 0.11: правка самой «игры» на месте — #6F [0 — открыта; 1 — нет игры;
+;          3 — WC без FILEX; 5 — размер файла не тот]. Дальше SS_PUT — целыми секторами по 512, но с любого сектора:
+;          на границе сектора смещение берётся из пакета. Последний сектор образа, не кратного 512, пишется до конца
+;          файла: его размер, место на карте и запись в каталоге не меняются. SS_COMMIT только закрывает правку.
+;          Зачем: образ целиком (342 сектора) шёл на плате до 28 с, а игра меняет единицы секторов.
 ; Игра: GameKind 0 — каталог панели WC (запуск по ассоциации, имя — NesNamePtr), 1 — путь
 ; GamePath (образ из меню F1). После OPEN/PUT следующий ВВОД — сразу, без кадра (EvFast).
 EV_LIST         equ 1
@@ -20,6 +33,8 @@ EV_SS_OPEN      equ 3
 EV_SS_PUT       equ 4
 EV_SS_COMMIT    equ 5
 EV_SS_READ      equ 6
+EV_SS_GAME      equ 9                   ; 0.24 (7 и 8 — сектора карты Evo, evo_sd.asm)
+EV_SS_EDIT      equ 10                  ; 0.25
 EV_SS_CHUNK     equ 128
 EV_MAX          equ 8
 EV_NAME         equ 52
@@ -94,6 +109,10 @@ Ev_Service:
         jp z,Ev_Read
         cp EV_SS_OPEN
         jp z,Ev_SsOpen
+        cp EV_SS_GAME
+        jp z,Ev_SsGame
+        cp EV_SS_EDIT
+        jp z,Ev_SsEdit
         cp EV_SS_PUT
         jp z,Ev_SsPut
         cp SD_OP_READ
@@ -247,15 +266,19 @@ Ev_Next:
         jr nz,.not_md
         call Ext_IsMd                   ; ядро Mega Drive (0.17): .md .bin .gen .smd
         jp c,Ev_Next
+.any:
         ld a,1
         or a                            ; NZ
         ret
 .not_md:
+        cp 7                            ; ядро Commodore 64 (0.23): все файлы, .prg .t64 .d64 отбирает C64.ELF
+        jr z,.any                       ; (страница #8000 полна — проверка расширений здесь не помещается)
+        ld c,a                          ; личность
         ld a,b
         cp 5
-        jp c,Ev_Next                    ; короче "x.nes"
+        jr c,Ev_Next                    ; короче "x.nes"
         ld de,EvExtNes
-        ld a,(NxVersion+3)
+        ld a,c
         cp 5
         jr nz,.check
         ld de,EvExtAdf                  ; у ядра Amiga — дискеты
@@ -535,7 +558,54 @@ Ev_SsName:
         or a
         ret
 
+; Поток 1 и возможности WC: Z — FILEX есть и умеет READ_AT, WRITE_AT, MOVE, CURRENT_DIR; NZ — нет. A = 3 (код отказа).
+Ev_Caps:
+        call Ns_Select
+        call Ns_FilexReset
+        call Ns_Filex
+        ld a,3
+        ret nz
+        ld a,(NsFx+24)
+        and #53
+        cp #53
+        ld a,3
+        ret
+
+; 0.25: SS_EDIT — открыть саму игру (EvSsGame = 2). Имя для FENTRY — GameEntry: [0 — искать файл][GameName, 0].
+; Размер из запроса сверяется с размером файла: другой — файл на карте уже не тот, что открыл слой.
+Ev_SsEdit:
+        xor a
+        ld (EvSsOpen),a
+        call Ev_GameDir
+        ld a,1
+        jp c,Ev_Status
+        call Ev_Caps
+        jp nz,Ev_Status
+        call Ns_Select
+        ld hl,GameEntry
+        ld a,FN_FENTRY
+        call WC_API
+        ld a,1
+        jp z,Ev_Status
+        ld (NsSize),hl
+        ld (NsSize+2),de
+        ld hl,ProtoBuf+2
+        ld de,NsSize
+        call Ns_Compare4
+        ld a,5
+        jp c,Ev_Status
+        ld a,2
+        ld (EvSsGame),a
+        jp Ev_SsBegin
+
+; 0.24: SS_GAME — то же открытие, но SS_COMMIT заменит временным файлом саму игру (EvSsGame = 1)
+Ev_SsGame:
+        ld a,1
+        jr Ev_SsOpen.mode
 Ev_SsOpen:
+        xor a
+.mode:
+        ld (EvSsGame),a
         xor a
         ld (EvSsOpen),a
         call Ev_GameDir
@@ -544,15 +614,7 @@ Ev_SsOpen:
         call Ev_SsName
         ld a,1
         jp c,Ev_Status
-        call Ns_Select
-        call Ns_FilexReset
-        call Ns_Filex
-        ld a,3
-        jp nz,Ev_Status
-        ld a,(NsFx+24)
-        and #53                         ; READ_AT, WRITE_AT, MOVE, CURRENT_DIR
-        cp #53
-        ld a,3
+        call Ev_Caps
         jp nz,Ev_Status
         ld hl,ProtoBuf+2
         ld de,NsSize
@@ -570,6 +632,8 @@ Ev_SsOpen:
         ld a,2
         jp z,Ev_Status
 .create:
+        xor a
+        ld (NsCreate),a                 ; атрибут: обычный файл (0.24: NsCreate делит память с NsVerify)
         ld hl,NsSize
         ld de,NsCreate+1
         ld bc,4
@@ -591,6 +655,7 @@ Ev_SsOpen:
         call WC_API
         ld a,2
         jp z,Ev_Status
+Ev_SsBegin:                             ; файл выбран (FENTRY) — принимать SS_PUT с начала
         call Ns_OffsetZero
         ld hl,0
         ld (EvSsAt),hl
@@ -625,10 +690,27 @@ Ev_SsPut:
         cp d
         ld a,4
         jp nz,Ev_Status
+        ; 0.25, правка на месте: прежний сектор дописан и новый начинается с границы — перейти на него
+        ld a,(EvSsGame)
+        cp 2
+        jr nz,.order
+        ld hl,(EvSsAt)
+        ld de,(ProtoBuf+2)
+        ld a,h
+        or d
+        and 1                           ; бит 8 обоих смещений
+        or l
+        or e                            ; и биты 0…7
+        jr nz,.order                    ; кто-то из них — внутри сектора: только по порядку
+        ld (EvSsAt),de
+        ld (NsOffset),de
+        ld de,(ProtoBuf+4)
+        ld (EvSsAt+2),de
+        ld (NsOffset+2),de
+.order:
         ld hl,ProtoBuf+2
         ld de,EvSsAt
-        ld bc,4
-        call Ns_Compare
+        call Ns_Compare4
         ld a,4
         jp c,Ev_Status                  ; не следующая часть
         ld hl,(EvSsAt)
@@ -660,13 +742,16 @@ Ev_SsPut:
         ld bc,512
         ldir
         call Ns_Select
-        ld a,2                          ; WRITE_AT, ровно 512 байтов
-        call Ns_SectorIo
+        call Ev_SsLen                   ; HL — длина: 512, у последнего сектора образа — до конца файла
+        ld a,2
+        jp c,Ev_SsFail
+        call Ns_PartIo                  ; A = 2 — WRITE_AT
         ld a,2
         jp nz,Ev_SsFail
         call Ns_Select
+        ld hl,(NsIoLen)
         ld a,1                          ; чтение обратно
-        call Ns_SectorIo
+        call Ns_PartIo
         ld a,2
         jp nz,Ev_SsFail
         ld hl,NsSector
@@ -677,6 +762,35 @@ Ev_SsPut:
         jp c,Ev_SsFail
         call Ns_OffsetNext
         jp Ev_SsOk
+
+; HL — сколько байтов сектора NsOffset лежит в файле NsSize: 512 либо остаток (образ D64 512 не кратен).
+; CF=1 — сектор за концом файла.
+Ev_SsLen:
+        ld hl,(NsSize)
+        ld de,(NsOffset)
+        or a
+        sbc hl,de
+        ex de,hl                        ; DE — младшее слово остатка
+        ld hl,(NsSize+2)
+        ld bc,(NsOffset+2)
+        sbc hl,bc
+        ret c
+        ld a,h
+        or l
+        ld hl,512
+        ret nz                          ; остаток от 64 КБ (CF=0 после OR)
+        ex de,hl                        ; HL — остаток, DE = 512
+        ld a,h
+        or l
+        scf
+        ret z                           ; ровно конец файла
+        ld a,h
+        cp 2
+        ccf
+        ret nc                          ; остаток меньше 512
+        ex de,hl
+        or a
+        ret
 Ev_SsFail:
         push af
         xor a
@@ -684,7 +798,9 @@ Ev_SsFail:
         pop af
         jp Ev_Status
 
-; Весь файл записан — .sts заменяет .sst (FILEX MOVE | REPLACE в каталоге игры).
+; Весь файл записан — .sts заменяет .sst (FILEX MOVE | REPLACE в каталоге игры). 0.24, после SS_GAME: .sts
+; сначала урезается до размера из запроса (SS_PUT пишут целыми секторами, а D64 им не кратен), затем заменяет
+; саму игру — имя назначения GameName той же длины, что и .sst.
 Ev_SsCommit:
         ld a,(EvSsOpen)
         or a
@@ -692,12 +808,44 @@ Ev_SsCommit:
         jp z,Ev_Status
         xor a
         ld (EvSsOpen),a
+        ld a,(EvSsGame)
+        cp 2
+        ld a,0
+        jp z,Ev_Status                  ; 0.25: правка на месте — всё уже в файле
         ld hl,EvSsAt
         ld de,NsSize
-        ld bc,4
-        call Ns_Compare
+        call Ns_Compare4
         ld a,2
         jp c,Ev_Status
+        ld a,(EvSsGame)
+        or a
+        jr z,.move
+        ld a,(ProtoRxLen)
+        cp 6
+        ld a,2
+        jp c,Ev_Status                  ; [ok][5] без размера
+        call Ns_Select
+        ld hl,NsTemp
+        ld a,FN_FENTRY
+        call WC_API
+        ld a,2
+        jp z,Ev_Status
+        call Ns_FilexReset
+        ld a,3                          ; SET_EOF32: offset — новый размер
+        ld (NsFx+2),a
+        ld hl,ProtoBuf+2
+        ld de,NsFx+4
+        ld bc,4
+        ldir
+        call Ns_Select
+        call Ev_Filex
+        jp nz,Ev_Status
+        ld hl,GameName
+        ld de,NsEntry+1
+        ld bc,(NsNameLen)
+        dec bc
+        ldir
+.move:
         call Ns_Select
         call Ns_FilexReset
         ld a,5
@@ -711,14 +859,18 @@ Ev_SsCommit:
         ld hl,(NsNameLen)
         ld (NsFx+10),hl
         ld (NsFx+14),hl
+        call Ev_Filex
+        jp Ev_Status                    ; A: 0 — заменил, 2 — нет
+
+; FILEX блока NsFx. Z, A = 0 — вышло (COMMITTED_CLEANUP — тоже: новое состояние уже действует); NZ, A = 2 — нет.
+Ev_Filex:
         call Ns_Filex
-        jr z,.done
+        ret z
         cp FILEX_STATUS_COMMITTED_CLEANUP
         ld a,2
-        jp nz,Ev_Status
-.done:
+        ret nz
         xor a
-        jp Ev_Status
+        ret
 
 Ev_SsRead:
         call Ev_GameDir
@@ -736,6 +888,7 @@ Ev_SsRead:
 EvCloned:       db 0
 EvFast:         db 0
 EvSsOpen:       db 0
+EvSsGame:       db 0                    ; 0.24: 1 — открыт SS_GAME, COMMIT заменит саму игру; 0.25: 2 — SS_EDIT
 EvSsAt:         ds 4
 GameKind:       db 0
 EvSkip:         dw 0
@@ -749,4 +902,5 @@ EvEnt:          ds 1+256
 EvDir:          ds 9+256+1
 EvOut:          ds 3+EV_MAX*(1+EV_NAME+1)
 GamePath:       ds 256
+GameEntry:      db 0                    ; 0.25: вид записи для FENTRY (файл) — сразу перед именем
 GameName:       ds 256

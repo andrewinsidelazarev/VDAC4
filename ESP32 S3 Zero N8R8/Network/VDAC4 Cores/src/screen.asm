@@ -44,6 +44,66 @@ SCR_ERR_TEXT    equ 6                   ; cui_error_t: текст ошибки E
 SCR_INSTANT     equ #80                 ; картинка уже на экране: сразу непрозрачный
 SCR_WAIT        equ 50                  ; кадров на появление и уход
 
+; 0.26 (22.12.2026, пользователь: «после сброса Evo плагин ядер ждал дольше»): Scr_Start с ожиданием LINK.
+; Сброс Evo перезапускает и ESP, а связь ESP с Tang (LINK) поднимается только через 11–14 с после её старта.
+; До этого ESP карту Tang прочесть не может и на CORE_APP и CORE_LIST отвечает отказом «LINK is not ready».
+; Раньше это сразу было окном ошибки. Теперь плагин ждёт молча, без окна (0.27, пользователь: «Не выводи
+; текстовое окно»): раз в LINK_EVERY кадров тот же вопрос (CORE_LIST), пока отказ не пропадёт; затем
+; LINK_SETTLE кадров — ESP доделывает запуск связи (настройки, шрифты, оверлеи) — и экран запускается как
+; обычно. Esc — назад в WC. Не поднялась за LINK_FRAMES кадров (Tang нет или связь выключена) — окно с
+; ошибкой ESP, как прежде: его откроет тот, кто звал.
+; Выход: как у Scr_Start: CF=0 — экран запущен; CF=1 — нет.
+LINK_FRAMES     equ 1250                ; 25 с по 50 кадров
+LINK_EVERY      equ 32                  ; степень двойки: счёт — по младшим битам
+LINK_SETTLE     equ 50
+Scr_Begin:
+        call Scr_Start
+        ret nc                           ; экран работает — LINK есть
+        call Scr_LinkDown
+        scf
+        ret nz                           ; причина другая: дальше — окно WC, как прежде
+        ld hl,LINK_FRAMES
+.wait:
+        push hl
+        ei
+        halt
+        call WC_ESC
+        pop hl
+        jr nz,.esc
+        dec hl
+        ld a,h
+        or l
+        scf
+        ret z                            ; срок вышел: ошибку покажет CORE_LIST или CORE_APP
+        ld a,l
+        and LINK_EVERY-1
+        jr nz,.wait
+        push hl
+        call Scr_LinkDown
+        pop hl
+        jr z,.wait
+        ld b,LINK_SETTLE
+.settle:
+        ei
+        halt
+        djnz .settle
+        jr Scr_Begin
+.esc:
+        pop hl                           ; адрес возврата: выходим прямо из PLUGIN
+        jp PLUGIN.done
+
+; LINK ещё поднимается? Выход: Z — да (ESP отказала текстом «LINK…»); NZ — список есть, отказ другой
+; или ответа нет. В ответе CORE_LIST за первым байтом — текст отказа либо число ядер (не больше 16).
+Scr_LinkDown:
+        ld hl,0
+        ld (ProtoBuf+1),hl               ; ответа нет — в буфере не останется текст прошлого отказа
+        call Cr_List
+        ld hl,(ProtoBuf+1)
+        ld de,"L"+"I"*256
+        or a
+        sbc hl,de
+        ret
+
 ; CORE_APP COREMENU. Выход: CF=0 — экран запущен (ScrOn = 1); CF=1 — нет.
 Scr_Start:
         ld hl,ScrAppName
