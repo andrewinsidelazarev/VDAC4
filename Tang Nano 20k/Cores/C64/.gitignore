@@ -1,0 +1,23 @@
+# ПЗУ C64 и дисковода 1541 защищены авторским правом (Commodore, DolphinDOS) и не публикуются. Файлы создаёт
+# prepare.py: ПЗУ C64 — из копии репозитория C64Nano, ПЗУ 1541 — из файла VICE (README, «Сборка»).
+upstream/src/gowin_prom/gowin_prom_basic.vhd
+upstream/src/gowin_prom/gowin_prom_chargen.vhd
+upstream/src/gowin_sdpb/gowin_sdpb_kernal_8k.vhd
+upstream/src/gowin_sdpb/gowin_sdpb_kernal_8k_gw5a.vhd
+fpga/core/c1541_rom.v
+fpga/core/c64_osd_chargen.v
+# Готовое ядро содержит те же ПЗУ
+*.BIN
+*.bin
+*.fs
+!esp/card/card.bin
+# Чужая программа из C64Nano, сборке не нужна
+upstream/src/misc/xxd.exe
+# Сборка C64.ELF
+esp/build/
+esp/sdkconfig
+esp/dependencies.lock
+# Образы игр; своя дискета для проверки записи хранится
+*.d64
+*.D64
+!tests/savetest/SAVETEST.D64

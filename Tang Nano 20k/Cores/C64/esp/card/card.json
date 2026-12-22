@@ -1,0 +1,11 @@
+{
+  "title": "C64",
+  "full_name": "Commodore 64",
+  "year": "1982",
+  "manufacturer": "Commodore",
+  "line1": "8-bit",
+  "line2": "home computer",
+  "category": "COMPUTER",
+  "manage_key": "F11",
+  "accent": "#d8c098"
+}
