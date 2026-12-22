@@ -1,0 +1,11 @@
+{
+  "title": "I386",
+  "full_name": "PC 386",
+  "year": "1989",
+  "manufacturer": "IBM PC compatible",
+  "line1": "32-bit",
+  "line2": "DOS computer",
+  "category": "COMPUTER",
+  "manage_key": "F11",
+  "accent": "#ff9484"
+}

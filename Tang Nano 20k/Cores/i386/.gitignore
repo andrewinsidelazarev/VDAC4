@@ -1,0 +1,23 @@
+# Чужое, что публиковать нельзя (README, «Чего нет в репозитории»).
+# Процессор z386 с микрокодом Intel и блоки автора Nano386: папку создаёт tools/prepare.py
+fpga/gen/
+# Архив автора Nano386 и его описание: лицензия не указана
+Nano386_*.zip
+README_Nano386_Pipe.md
+# Готовое ядро содержит тот же микрокод; BIOS, диски и игры каждый берёт сам
+*.BIN
+*.bin
+*.fs
+*.ROM
+*.IMG
+*.img
+*.iso
+*.ISO
+release/PC/
+!esp/card/card.bin
+# Сборка I386.ELF и временное
+esp/build/
+esp/dist/
+esp/sdkconfig
+esp/dependencies.lock
+__pycache__/
