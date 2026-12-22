@@ -1,8 +1,9 @@
 // Проверка драйвера microSD Tang (src/sd_bridge_card.cpp) на ПК: модель моста ядра TS-Config 1.30
 // (fpga/vdac2/rtl/fb_sdspi.sv — регистры, буферы TX/RX, операции XFER, FILL, WAIT, READ, BUSY) и
-// модель карты в режиме SPI (как tb/sd_card_model.sv: CMD0/8/9/16/17/24/55/58, ACMD41; SDHC —
-// адрес блоками, SDSC — байтами). Помехи: искажённый байт в блоке (CRC16 не сходится), отказ записи,
-// долгий ACMD41, карты нет, ядро без моста.
+// модель карты в режиме SPI (как tb/sd_card_model.sv: CMD0/8/9/12/16/17/18/24/25/55/58, ACMD41;
+// SDHC — адрес блоками, SDSC — байтами). Помехи: искажённый байт в блоке (CRC16 не сходится), отказ
+// записи, долгий ACMD41, карты нет, ядро без моста; запись регистра моста, пропавшая на LINK, и
+// задача ESP, вытесненная сразу за командой моста (0.1.197, серия чтения CMD18).
 // Печатает итоги сценариев и «ТЕСТ ПРОЙДЕН».
 #include <stdint.h>
 #include <stdio.h>
@@ -10,7 +11,6 @@
 
 #include <deque>
 #include <map>
-#include <vector>
 #include <vector>
 
 #include "zifi/fat32_map.hpp"
@@ -60,6 +60,12 @@ struct Card {
   bool streaming = false;      // CMD18: блоки подряд, пока не придёт CMD12
   uint32_t sblk = 0;
   uint32_t badCrcBlock = UINT32_MAX;   // этот блок карта отдаёт с неверным CRC16
+  std::vector<uint32_t> seriesAddrs;   // адреса команд CMD18
+  std::map<uint32_t, int> corruptAt;   // блок — сколько раз подряд отдать его искажённым
+  int stops = 0;               // команд CMD12, остановивших серию
+  int deaf = 0;                // команд посреди серии, кроме CMD12: карта их не слышит
+  int pastEnd = 0;             // сколько раз карта успела отдать маркер «блок за концом карты»
+  bool ending = false;         // этот маркер — последний байт очереди
 
   std::vector<uint8_t>& block(uint32_t b) {
     auto& v = blocks[b];
@@ -72,26 +78,35 @@ struct Card {
   void push(uint8_t b) { q.push_back(b); }
   void pushBlock(uint32_t b) {
     for (int k = 0; k < nac; ++k) push(0xFF);
-    if (b >= sectors) { push(0x08); streaming = false; return; }
+    if (b >= sectors) { push(0x08); ending = true; return; }
     push(0xFE);
-    const std::vector<uint8_t>& d = block(b);
+    std::vector<uint8_t> d = block(b);
     uint16_t crc = zifi::sdCrc16(d.data(), 512);
     if (b == badCrcBlock) crc ^= 0x0100;
+    spoil(b, d);
     for (int k = 0; k < 512; ++k) push(d[k]);
     push(crc >> 8); push(crc & 0xFF);
+  }
+  void spoil(uint32_t b, std::vector<uint8_t>& d) {
+    auto it = corruptAt.find(b);
+    if (it != corruptAt.end() && it->second > 0) { --it->second; d[200] ^= 0x04; }
   }
   uint8_t pop() {
     if (q.empty() && streaming) pushBlock(sblk++);
     if (q.empty()) return 0xFF;
     uint8_t b = q.front();
     q.pop_front();
+    if (ending && q.empty()) { ending = streaming = false; ++pastEnd; }
     return b;
   }
   void exec() {
     const uint8_t idx = cmd[0] & 0x3F;
     const uint32_t arg = (uint32_t(cmd[1]) << 24) | (uint32_t(cmd[2]) << 16) | (uint32_t(cmd[3]) << 8) | cmd[4];
     if (zifi::sdCrc7(cmd, 5) != cmd[5]) ++badCrc;
+    if (streaming && idx != 12) { ++deaf; return; }
     if (idx == 12) {                 // стоп потока: что карта не отдала — пропадает; байт мусора
+      if (streaming) ++stops;
+      ending = false;
       streaming = false;
       q.clear();
       push(0x3C);
@@ -142,17 +157,20 @@ struct Card {
         std::vector<uint8_t> d = block(b);
         const uint16_t crc = zifi::sdCrc16(d.data(), 512);
         if (corruptReads > 0) { --corruptReads; d[100] ^= 0x40; }
+        spoil(b, d);
         for (int k = 0; k < 512; ++k) push(d[k]);
         push(crc >> 8); push(crc & 0xFF);
         break;
       }
       case 18:
+        seriesAddrs.push_back(arg);
         push(0x00);
         streaming = true;
         sblk = sdhc ? arg : arg / 512;
         break;
-      case 12:
-        push(0x00);
+      case 12:                       // дошла до конца карты — в ответе «ошибка адреса», но серию закрыла
+        push(sblk > sectors ? 0x40 : 0x00);
+        sblk = 0;
         for (int k = 0; k < 6; ++k) push(0x00);
         break;
       case 24:
@@ -251,11 +269,20 @@ struct Bridge {
   uint32_t blocks = 0;
   bool crcBad = false;
   std::vector<uint8_t> streamed;   // байты потока STREAM — в медиа-FIFO
-  // 0.1.139: операция «идёт» от записи CMD до первого чтения SD_STAT и тогда выполняется — по TX,
-  // каким он стал к этому чтению. PTR и CMD, пока она идёт, мост не принимает (как fb_sdspi), TX —
-  // принимает: кадр, записанный поверх передаваемого, испортил бы блок.
+  // 0.1.139: операция «идёт» от записи CMD и выполняется на втором чтении SD_STAT (0.1.197: первое
+  // застаёт мост занятым) — по TX, каким он стал к этому чтению. PTR и CMD, пока она идёт, мост не
+  // принимает (как fb_sdspi), TX — принимает: кадр, записанный поверх передаваемого, испортил бы
+  // блок. Место приёма блока портится сразу: читать его, пока мост в него пишет, нельзя. Но ESP
+  // забирает блок вдвое быстрее, чем мост его пишет, и может успеть — тогда прежний блок цел (slow).
   bool pending = false;
+  bool polled = false;             // SD_STAT этой операции уже читали: было «занят»
   uint32_t pendingCmd = 0;
+  // Помехи LINK (0.1.197), по счёту: сколько записей PTR и CMD ещё пройдёт до пропавшей; сколько
+  // операций — до той, что кончится раньше первого чтения SD_STAT (задачу ESP вытеснили)
+  int loseWrite = -1, hurry = -1;
+  bool slow = false;
+  int ctrlBusy = 0;                // скорость или CS сменили посреди операции
+  bool lost() { return loseWrite >= 0 && loseWrite-- == 0; }
 
   uint8_t xchg(uint8_t b) {
     card->cs = csOn;
@@ -331,6 +358,12 @@ bool ioRead(void*, uint32_t a, uint32_t* w, size_t n) {
     else if (a == base) w[i] = bridge.exists ? (bridge.clk10k << 16) | (bridge.csOn ? 0x100 : 0) | bridge.div : 0;
     else if (a == base + 4) w[i] = bridge.exists ? (bridge.blkLen << 16) | bridge.ptr : 0;
     else if (a == base + 8) {
+      const bool rush = bridge.pending && !bridge.polled && bridge.hurry >= 0 && bridge.hurry-- == 0;
+      if (bridge.pending && !bridge.polled && !rush) {
+        bridge.polled = true;
+        w[i] = bridge.stat() | 1;
+        continue;
+      }
       if (bridge.pending) { bridge.pending = false; bridge.run(bridge.pendingCmd); }
       w[i] = bridge.stat();
     }
@@ -347,12 +380,19 @@ bool ioWrite(void*, uint32_t a, const uint32_t* w, size_t n) {
   for (size_t i = 0; i < n; ++i, a += 4) {
     if (!bridge.exists) continue;
     if (a >= 0x2000 && a < 0x2800) bridge.tx[((a - 0x2000) / 4) & (bridge.video ? 15 : 511)] = w[i];
-    else if (a == base) { bridge.div = w[i] & 0xFF; bridge.csOn = (w[i] >> 8) & 1; bridge.card->cs = bridge.csOn; }
+    else if (a == base) { bridge.ctrlBusy += bridge.pending; bridge.div = w[i] & 0xFF; bridge.csOn = (w[i] >> 8) & 1; bridge.card->cs = bridge.csOn; }
     else if (a == base + 4) {
-      if (!bridge.pending) { bridge.ptr = w[i] & 0x1FF; bridge.blkLen = (w[i] >> 16) & 0x7FF; }
+      if (!bridge.pending && !bridge.lost()) { bridge.ptr = w[i] & 0x1FF; bridge.blkLen = (w[i] >> 16) & 0x7FF; }
     }
     else if (a == base + 8) {
-      if (!bridge.pending) { bridge.pending = true; bridge.pendingCmd = w[i]; }
+      if (!bridge.pending && !bridge.lost()) {
+        bridge.pending = true;
+        bridge.polled = false;
+        bridge.pendingCmd = w[i];
+        if (((w[i] >> 20) & 7) == 3 && !bridge.slow) {
+          for (uint32_t k = 0; k < (bridge.blkLen + 3) / 4; ++k) bridge.rx[(bridge.ptr + k) & 511] = 0xDEADBEEF;
+        }
+      }
     }
     else if (bridge.video && a == 0x11C) bridge.blocks = w[i] & 0xFFF;
   }
@@ -418,8 +458,8 @@ int main() {
     bool same = true;
     for (int b = 0; b < 4; ++b) same = same && memcmp(buf + 512 * b, card.block(100 + b).data(), 512) == 0;
     CHECK(same, "прочитано не то");
-    CHECK(card.readAddrs.size() >= 4 && card.readAddrs.back() == 103, "SDHC: адрес блоками (%u)",
-          card.readAddrs.empty() ? 0 : card.readAddrs.back());
+    CHECK(card.seriesAddrs.size() == 1 && card.seriesAddrs[0] == 100 && card.readAddrs.empty(),
+          "4 блока — одна серия CMD18 с блока 100 (%zu серий, %zu CMD17)", card.seriesAddrs.size(), card.readAddrs.size());
     pattern(buf, sizeof buf, 1);
     const uint32_t ops0 = bridge.linkOps;
     const uint64_t sck0 = bridge.sckCycles;
@@ -478,6 +518,158 @@ int main() {
     CHECK(!bridge.csOn, "release: CS остался активным");
   }
 
+  // 1б. Серия чтения CMD18 (0.1.197)
+  {
+    Card card;
+    reset(card);
+    SdBridgeCard sd(io);
+    CHECK(sd.init() == nullptr, "init");
+    static uint8_t buf[64 * 512];
+    auto good = [&](uint32_t lba, uint32_t n) {
+      for (uint32_t b = 0; b < n; ++b) if (memcmp(buf + 512 * b, card.block(lba + b).data(), 512) != 0) return false;
+      return true;
+    };
+    auto series = [&] { return card.seriesAddrs.size(); };
+    auto singles = [&] { return card.readAddrs.size(); };
+
+    // по одному блоку подряд: первый — CMD17, со второго — одна серия на все вызовы
+    bool ok = true;
+    for (uint32_t b = 0; b < 40 && ok; ++b) ok = sd.read(200 + b, buf, 1) && good(200 + b, 1);
+    CHECK(ok, "по блоку подряд: данные не те");
+    CHECK(series() == 1 && singles() == 1 && sd.reading(), "по блоку подряд: серий %zu, CMD17 %zu", series(), singles());
+    // вразброс по одному блоку — без серий, прежняя закрыта
+    for (uint32_t b : {900u, 17u, 5000u, 18u}) CHECK(sd.read(b, buf, 1) && good(b, 1), "вразброс: блок %u", b);
+    CHECK(series() == 1 && singles() == 5 && !card.streaming, "вразброс: серий %zu, CMD17 %zu", series(), singles());
+    // несколько блоков за вызов: подряд — одна серия, не подряд — новая
+    CHECK(sd.read(600, buf, 16) && good(600, 16) && sd.read(616, buf, 64) && good(616, 64), "два вызова подряд");
+    CHECK(series() == 2, "два вызова подряд: серий %zu", series());
+    CHECK(sd.read(700, buf, 8) && good(700, 8) && sd.read(300, buf, 8) && good(300, 8), "не подряд");
+    CHECK(series() == 4 && card.stops == 3, "не подряд: серий %zu, остановок %d", series(), card.stops);
+    // блок, который мост принял заранее, тем временем переписали: читается новый
+    CHECK(sd.read(308, buf, 2) && sd.reading(), "подряд перед записью");
+    static uint8_t fresh[512];
+    pattern(fresh, 512, 77);
+    CHECK(sd.write(310, fresh, 1) && !sd.reading(), "запись посреди серии чтения");
+    CHECK(sd.read(310, buf, 1) && memcmp(buf, fresh, 512) == 0, "прочитан старый блок, принятый до записи");
+    CHECK(card.deaf == 0, "посреди серии карте ушло команд, кроме CMD12: %d", card.deaf);
+    CHECK(sd.crcRetries() == 0 && sd.readBreaks() == 0, "без помех: повторов %u, обрывов %u", sd.crcRetries(), sd.readBreaks());
+
+    // искажённый блок посреди серии: он — CMD17, дальше снова серия
+    card.corruptAt[1003] = 1;
+    const size_t s0 = series(), r0 = singles();
+    CHECK(sd.read(1000, buf, 12) && good(1000, 12), "сбой CRC посреди серии: данные не те");
+    CHECK(series() == s0 + 2 && singles() == r0 + 1 && sd.readBreaks() == 1, "сбой CRC: серий %zu, CMD17 %zu, обрывов %u",
+          series() - s0, singles() - r0, sd.readBreaks());
+    card.corruptAt[1012] = 4;                 // подряд, и блок не читается никак: серия и три CMD17
+    CHECK(!sd.read(1012, buf, 4), "четыре сбоя CRC подряд — должна быть ошибка");
+    CHECK(sd.read(1012, buf, 4) && good(1012, 4), "после ошибки чтение снова идёт");
+
+    // конец карты: дальше последнего блока серия не заглядывает
+    CHECK(sd.read(card.sectors - 9, buf, 4) && good(card.sectors - 9, 4), "у конца карты");
+    for (uint32_t b = card.sectors - 5; b < card.sectors; ++b) CHECK(sd.read(b, buf, 1) && good(b, 1), "у конца карты: %u", b);
+    CHECK(card.pastEnd == 0 && !card.streaming, "за концом карты просили блоков: %d", card.pastEnd);
+    CHECK(!sd.read(card.sectors, buf, 1) && !sd.read(card.sectors - 1, buf, 2), "за концом карты — должна быть ошибка");
+    CHECK(sd.read(3, buf, 4) && good(3, 4), "после конца карты чтение идёт");
+
+    // сколько стоит блок подряд: тактов SCK и обменов LINK
+    CHECK(sd.read(20000, buf, 1), "замер");
+    const uint32_t ops = bridge.linkOps;
+    const uint64_t sck = bridge.sckCycles;
+    for (uint32_t i = 0; i < 8; ++i) CHECK(sd.read(20001 + 64 * i, buf, 64), "замер");
+    printf("серия CMD18: блок — %.1f обмена LINK, %.0f тактов SCK\n", (bridge.linkOps - ops) / 512.0,
+           double(bridge.sckCycles - sck) / 512);
+    CHECK(sd.init() == nullptr, "init посреди своей серии");
+    CHECK(sd.read(40, buf, 4) && good(40, 4) && card.streaming, "чтение после init");
+    sd.release();
+    CHECK(!card.streaming && !bridge.csOn, "release не закрыл серию чтения");
+  }
+
+  // 1в. ESP перезапустился посреди серии чтения: мост ещё принимает блок, карта шлёт дальше
+  for (int zero = 0; zero < 2; ++zero) {
+    Card card;
+    reset(card);
+    static uint8_t buf[8 * 512];
+    if (zero) for (uint32_t b = 50; b < 80; ++b) card.block(b).assign(512, 0);   // в данных нет 0xFF
+    SdBridgeCard sd(io);
+    CHECK(sd.init() == nullptr && sd.read(50, buf, 1) && sd.read(51, buf, 4) && card.streaming, "серия перед перезапуском");
+    CHECK(bridge.pending, "мост не принимает следующий блок заранее");
+    bridge.polled = false;                    // он только начал: первое же чтение SD_STAT — «занят»
+    SdBridgeCard again(io);
+    const char* e = again.init();
+    CHECK(e == nullptr, "init посреди серии чтения: %s", e ? e : "");
+    CHECK(bridge.ctrlBusy == 0, "init сменил скорость или CS, пока мост принимал блок");
+    CHECK(card.deaf == 0 && card.stops == 1, "карта посреди серии не слышала команд: %d", card.deaf);
+    CHECK(again.read(60, buf, 8) && memcmp(buf, card.block(60).data(), 512) == 0, "чтение после перезапуска");
+  }
+
+  // 1г. Запись PTR или CMD пропала на LINK, либо задачу вытеснили сразу за командой моста — по
+  // очереди на каждом шаге чтения. Блок может прочитаться не с первого раза, но чужим быть не может.
+  {
+    static uint8_t buf[12 * 512];
+    const char* const names[] = {"пропавшая запись", "вытеснение", "пропавшая запись, мост отстаёт"};
+    int hits = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+      for (int step = 0; step < 90; ++step) {
+        Card card;
+        reset(card);
+        SdBridgeCard sd(io);
+        CHECK(sd.init() == nullptr && sd.read(99, buf, 1), "init");
+        bridge.slow = kind == 2;
+        (kind == 1 ? bridge.hurry : bridge.loseWrite) = step;
+        bool ok = sd.read(100, buf, 5) && sd.read(105, buf + 5 * 512, 1) && sd.read(106, buf + 6 * 512, 6);
+        if ((kind == 1 ? bridge.hurry : bridge.loseWrite) < 0) ++hits;
+        bridge.hurry = bridge.loseWrite = -1;
+        CHECK(ok, "%s, шаг %d: чтение отказало", names[kind], step);
+        for (uint32_t b = 0; ok && b < 12; ++b) {
+          CHECK(memcmp(buf + 512 * b, card.block(100 + b).data(), 512) == 0, "%s, шаг %d: блок %u чужой", names[kind],
+                step, 100 + b);
+        }
+      }
+    }
+    printf("помехи LINK: %d шагов, чужих блоков нет\n", hits);
+    CHECK(hits > 60, "помехи не дошли до чтения: %d", hits);
+  }
+
+  // 1д. Случайные чтения и записи вперемешку, с искажёнными блоками, против образа в памяти
+  {
+    Card card;
+    card.sectors = 1024;
+    reset(card);
+    SdBridgeCard sd(io);
+    CHECK(sd.init() == nullptr, "init");
+    std::vector<uint8_t> image(1024 * 512);
+    for (uint32_t b = 0; b < 1024; ++b) memcpy(&image[512 * b], card.block(b).data(), 512);
+    static uint8_t buf[24 * 512];
+    uint32_t seed = 12345, lba = 0, blocks = 0;
+    auto rnd = [&](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
+    int bad = 0;
+    for (int i = 0; i < 20000 && !bad; ++i) {
+      const uint32_t n = rnd(3) ? 1 : 1 + rnd(24);
+      if (rnd(4) == 0 || lba + n > 1024) lba = rnd(1024 - n);   // чаще — подряд
+      if (rnd(40) == 0) card.corruptAt[lba + rnd(n)] = 1;
+      bridge.hurry = rnd(60) == 0 ? int(rnd(20)) : -1;
+      if (rnd(5) == 0) {
+        bridge.hurry = -1;
+        pattern(buf, n * 512, seed);
+        bad = !sd.write(lba, buf, n);
+        memcpy(&image[512 * lba], buf, n * 512);
+      } else {
+        bad = !sd.read(lba, buf, n) || memcmp(&image[512 * lba], buf, n * 512) != 0;
+      }
+      blocks += n;
+      if (bad) CHECK(false, "случайные обращения: шаг %d, блок %u, всего %u", i, lba, n);
+      lba += n;
+      if (rnd(300) == 0) sd.release(), sd.init();
+    }
+    CHECK(card.deaf == 0 && card.pastEnd == 0 && sd.errors() == 0, "случайные обращения: глухих команд %d, за концом %d, ошибок %u",
+          card.deaf, card.pastEnd, sd.errors());
+    sd.release();
+    for (uint32_t b = 0; b < 1024; ++b) if (memcmp(&image[512 * b], card.block(b).data(), 512) != 0) ++bad;
+    CHECK(!bad, "случайные обращения: на карте не то");
+    printf("случайные обращения: 20000 вызовов, %u блоков, серий CMD18 %zu, CMD17 %zu, обрывов %u\n", blocks,
+           card.seriesAddrs.size(), card.readAddrs.size(), sd.readBreaks());
+  }
+
   // 2. Помехи: один искажённый блок — повтор; три подряд — ошибка
   {
     Card card;
@@ -489,10 +681,10 @@ int main() {
     CHECK(sd.read(7, buf, 1) && memcmp(buf, card.block(7).data(), 512) == 0, "чтение после одного сбоя CRC");
     CHECK(sd.crcRetries() == 1, "повторов %u", sd.crcRetries());
     card.corruptReads = 3;
-    CHECK(!sd.read(8, buf, 1), "три сбоя CRC подряд — должна быть ошибка");
+    CHECK(!sd.read(108, buf, 1), "три сбоя CRC подряд — должна быть ошибка");
     CHECK(sd.errors() == 1, "ошибок %u", sd.errors());
     card.corruptReads = 0;
-    CHECK(sd.read(8, buf, 1), "после сбоев чтение снова идёт");
+    CHECK(sd.read(108, buf, 1), "после сбоев чтение снова идёт");
     // запись: один отказ — повтор; два — ошибка
     pattern(buf, 512, 5);
     card.rejectWrites = 1;
@@ -517,6 +709,9 @@ int main() {
     static uint8_t buf[512];
     CHECK(sd.read(33, buf, 1) && memcmp(buf, card.block(33).data(), 512) == 0, "SDSC чтение");
     CHECK(card.readAddrs.back() == 33 * 512, "SDSC: адрес байтами (%u)", card.readAddrs.back());
+    static uint8_t run[4 * 512];
+    CHECK(sd.read(40, run, 4) && memcmp(run + 1536, card.block(43).data(), 512) == 0, "SDSC серия");
+    CHECK(card.seriesAddrs.back() == 40 * 512, "SDSC: адрес серии байтами (%u)", card.seriesAddrs.back());
   }
 
   // 4. Долгий ACMD41 (готова на 50-й раз), карта не выходит из idle, карты нет, моста нет
@@ -562,8 +757,12 @@ int main() {
     CHECK(sd.read(77, buf, 1) && memcmp(buf, card.block(77).data(), 512) == 0, "ядро видео: чтение (RX 0x3000)");
     CHECK(!sd.write(78, buf, 1), "ядро видео: запись блока должна отказать (TX 16 слов)");
     CHECK(card.writeAddrs.empty(), "ядро видео: CMD24 ушла к карте");
+    static uint8_t run[8 * 512];
+    CHECK(sd.read(78, run, 8) && memcmp(run + 7 * 512, card.block(85).data(), 512) == 0 && sd.reading(),
+          "ядро видео: серия чтения");
     bool crc = true;
     CHECK(sd.stream(300, 5, &crc), "поток 5 блоков");
+    CHECK(card.deaf == 0, "поток не закрыл серию чтения");
     CHECK(!crc, "поток: ложная ошибка CRC");
     bool same = bridge.streamed.size() == 5 * 512;
     for (uint32_t b = 0; same && b < 5; ++b) same = memcmp(bridge.streamed.data() + 512 * b, card.block(300 + b).data(), 512) == 0;

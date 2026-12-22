@@ -179,7 +179,7 @@ module tb_fb_sdspi #(parameter bit VIDEO = 1'b0);
         end
     endtask
 
-    integer   k, bad_bytes, g0;
+    integer   k, bad_bytes, g0, blk, half, idle;
     reg [7:0] r1;
     reg [31:0] v, v2;
 
@@ -314,6 +314,36 @@ module tb_fb_sdspi #(parameter bit VIDEO = 1'b0);
         check("маркер ошибки", status[15:8], 8'h08);
         check("маркер ошибки: не таймаут", status[1], 0);
         rx_rd(2, v); check("после маркера ошибки RX цел", v, {tb[1032], tb[1033], tb[1034], tb[1035]});
+
+        // 7а. Серия CMD18 в две половины RX (ESP 0.1.197): пока ESP забирает блок из одной, мост принимает
+        //     следующий в другую; PTR и CMD занятый мост не слышит — блок ложится, куда просили.
+        sd_cmd(6'd18, 32'd2, 8'hFF, r1); check("CMD18 R1", r1, 8'h00);
+        reg_wr(1, {5'd0, 11'd514, 7'd0, 9'd0});
+        reg_wr(2, {9'd0, 3'd3, 20'd100_000});
+        bad_bytes = 0; idle = 0;
+        for (blk = 2; blk < 14; blk = blk + 1) begin
+            half = blk[0] ? 256 : 0;
+            wait_done();
+            check("CMD18: маркер", status[15:0], 16'hFE00);
+            reg_wr(1, {5'd0, 11'd514, 7'd0, 9'd256 - half[8:0]});
+            reg_wr(2, {9'd0, 3'd3, 20'd100_000});
+            @(posedge clk); @(posedge clk);
+            check("CMD18: мост занят сразу за командой", status[0], 1);
+            reg_wr(1, {5'd0, 11'd100, 7'd0, 9'd77});
+            reg_wr(2, {9'd0, 3'd1, 20'd5});
+            check("CMD18: PTR занятого моста не меняется", ptr_rd, {5'd0, 11'd514, 7'd0, 9'd256 - half[8:0]});
+            for (k = 0; k < 128; k = k + 1) begin
+                if (blk[1]) #1500;             // через раз — не спеша, всё время приёма следующего блока
+                rx_rd(half + k, v);
+                if (v !== {card.mem[512*blk + 4*k], card.mem[512*blk + 1 + 4*k], card.mem[512*blk + 2 + 4*k], card.mem[512*blk + 3 + 4*k]})
+                    bad_bytes = bad_bytes + 1;
+            end
+            if (!status[0]) idle = idle + 1;
+        end
+        check("CMD18 в две половины: слов не тех", bad_bytes, 0);
+        check("CMD18: блок забран раньше, чем принят следующий", idle, 0);
+        wait_done();
+        sd_stop(r1); check("CMD12 R1", r1, 8'h00);
 
         // 8. Ожидание без ответа (CS неактивен) — таймаут; N = 0 — сразу таймаут
         reg_wr(0, {23'd0, 1'b0, 8'd1});

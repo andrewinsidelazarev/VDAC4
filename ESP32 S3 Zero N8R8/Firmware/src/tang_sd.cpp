@@ -257,6 +257,12 @@ const char* mount() {
 void unmount() {
   Session session;
   if (!g_mounted) {
+    // Том не наш (карта у WC), но серия чтения CMD18 могла остаться открытой, а unmount() зовут
+    // перед сменой ядра: новое ядро не должно застать карту посреди передачи (0.1.197)
+    if (g_card.reading() && sameCore()) {
+      tang::LinkGuard guard;
+      g_card.closeRead();
+    }
     return;
   }
   f_mount(nullptr, g_drive, 0);
@@ -503,18 +509,19 @@ uint32_t rawSectors() { return heldByWc() ? g_card.sectors() : 0; }
 
 void describe(char* out, size_t size) {
   if (heldByWc()) {
-    snprintf(out, size, "%u MB held by WC (SD2 = Tang card)%s, CRC retries %u, errors %u",
+    snprintf(out, size, "%u MB held by WC (SD2 = Tang card)%s, CRC retries %u, series breaks %u, errors %u",
              static_cast<unsigned>(g_card.sectors() / 2048), sameCore() ? "" : ", core changed",
-             static_cast<unsigned>(g_card.crcRetries()), static_cast<unsigned>(g_card.errors()));
+             static_cast<unsigned>(g_card.crcRetries()), static_cast<unsigned>(g_card.readBreaks()),
+             static_cast<unsigned>(g_card.errors()));
   } else if (!g_mounted) {
     snprintf(out, size, "not mounted");
   } else if (!sameCore()) {
     snprintf(out, size, "gone (Tang core changed), mount again");
   } else {
-    snprintf(out, size, "%u MB %s at %s, SCK %u kHz, CRC retries %u, errors %u",
+    snprintf(out, size, "%u MB %s at %s, SCK %u kHz, CRC retries %u, series breaks %u, errors %u",
              static_cast<unsigned>(g_card.sectors() / 2048), g_card.highCapacity() ? "SDHC/SDXC" : "SDSC",
              kMountPoint, static_cast<unsigned>(g_card.sckKhz()), static_cast<unsigned>(g_card.crcRetries()),
-             static_cast<unsigned>(g_card.errors()));
+             static_cast<unsigned>(g_card.readBreaks()), static_cast<unsigned>(g_card.errors()));
   }
 }
 

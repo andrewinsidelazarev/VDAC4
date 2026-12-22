@@ -13,9 +13,18 @@ constexpr uint32_t kYieldEveryMs = 50;    // и не реже раза за ст
 constexpr uint32_t kOpMs = 2000;        // одна операция моста (BUSY записи — до 250 мс у SDHC)
 constexpr uint32_t kTokenBytes = 250000;   // ожидание маркера данных (~100 мс на 18,6 МГц)
 constexpr uint32_t kBusyBytes = 1000000;   // ожидание конца записи (~430 мс на 18,6 МГц)
+constexpr uint32_t kSlowBusyBytes = 25000; // то же на 400 кГц (~0,5 с)
 constexpr uint32_t kChunk = 16;            // слов за обмен LINK
 
 uint32_t ceilDiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+// Блок с CRC16, как он пришёл с карты; вызывающие держат LINK, поэтому один на всех
+uint8_t g_raw[SdBridgeCard::kBlock + 2];
+
+bool crcOk() {
+  constexpr uint32_t n = SdBridgeCard::kBlock;
+  return sdCrc16(g_raw, n) == static_cast<uint16_t>((g_raw[n] << 8) | g_raw[n + 1]);
+}
 
 }  // namespace
 
@@ -138,12 +147,12 @@ bool SdBridgeCard::txPut(const uint8_t* bytes, uint32_t count, uint32_t word) {
   return true;
 }
 
-bool SdBridgeCard::rxGet(uint8_t* bytes, uint32_t count) {
+bool SdBridgeCard::rxGet(uint8_t* bytes, uint32_t count, uint32_t word) {
   uint32_t words[kChunk];
   const uint32_t total = ceilDiv(count, 4);
   for (uint32_t w = 0; w < total; w += kChunk) {
     const uint32_t n = total - w < kChunk ? total - w : kChunk;
-    if (!io_.read(io_.ctx, layout_->rxWindow + 4 * w, words, n)) {
+    if (!io_.read(io_.ctx, layout_->rxWindow + 4 * (word + w), words, n)) {
       return false;
     }
     for (uint32_t i = 0; i < n; ++i) {
@@ -183,7 +192,10 @@ uint8_t SdBridgeCard::appCommand(uint8_t index, uint32_t arg) {
 }
 
 const char* SdBridgeCard::init() {
-  seriesOpen_ = false;                  // карта начинает заново (CMD0): прежней серии нет
+  seriesOpen_ = false;                  // карта начинает заново (CMD0): прежних серий нет
+  readOpen_ = false;
+  fetching_ = false;
+  readEnd_ = UINT32_MAX;
   ready_ = false;
   sdhc_ = false;
   sectors_ = 0;
@@ -208,6 +220,11 @@ const char* SdBridgeCard::init() {
   }
 
   uint32_t stat = 0;
+  // (0.1.197) ESP перезапустился посреди чтения: мост может ещё принимать блок, а занятый мост
+  // новых команд не слышит — дождаться конца
+  if (!opWait(&stat)) {
+    return "SD bridge stays busy";
+  }
   if (!setCtrl(divSlow, false) || !op(kFill, 10, &stat)) {    // 80 тактов при неактивном CS
     return "LINK write failed";
   }
@@ -220,8 +237,13 @@ const char* SdBridgeCard::init() {
   static const uint8_t stop[2] = {0xFF, 0xFD};
   uint32_t busy = 0;
   if (!setPtr(0, kBlock + 2) || !txPut(stop, 2) || !op(kXfer, 2, &stat) || !op(kFill, 1, &stat) ||
-      !op(kBusy, 25000, &busy)) {
+      !op(kBusy, kSlowBusyBytes, &busy)) {
     return "LINK write failed";
+  }
+  // (0.1.197) То же с серией чтения CMD18: карта шлёт блоки подряд и ждёт CMD12. Если за 2000 байтов
+  // (40 мс, это почти четыре блока) она молчит — серии нет, и лишняя команда ей ни к чему.
+  if (op(kWait, 2000, &stat) && (stat & 2) == 0) {
+    stopTransmission(kSlowBusyBytes);
   }
   uint8_t r1 = 0xFF;
   for (int i = 0; i < 10 && r1 != 0x01; ++i) {
@@ -309,7 +331,6 @@ bool SdBridgeCard::readCsd(uint8_t csd[16]) {
 }
 
 bool SdBridgeCard::readBlock(uint32_t lba, uint8_t* data) {
-  static uint8_t raw[kBlock + 2];
   for (int attempt = 0; attempt < 3; ++attempt) {
     if (attempt > 0) {
       ++crcRetries_;
@@ -319,14 +340,10 @@ bool SdBridgeCard::readBlock(uint32_t lba, uint8_t* data) {
     }
     uint32_t stat = 0;
     if (!setPtr(0, kBlock + 2) || !op(kReadOp, kTokenBytes, &stat) || (stat & 2) != 0 ||
-        ((stat >> 8) & 0xFF) != 0xFE || !rxGet(raw, kBlock + 2)) {
+        ((stat >> 8) & 0xFF) != 0xFE || !rxGet(g_raw, kBlock + 2) || !crcOk()) {
       continue;
     }
-    const uint16_t crc = static_cast<uint16_t>((raw[kBlock] << 8) | raw[kBlock + 1]);
-    if (sdCrc16(raw, kBlock) != crc) {
-      continue;
-    }
-    memcpy(data, raw, kBlock);
+    memcpy(data, g_raw, kBlock);
     return true;
   }
   ++errors_;
@@ -369,18 +386,110 @@ bool SdBridgeCard::read(uint32_t lba, uint8_t* data, uint32_t count) {
     return false;
   }
   flush();                              // открытая серия записи — сначала закрыть
-  for (uint32_t i = 0; i < count; ++i) {
-    if (!readBlock(lba + i, data + i * kBlock)) {
+  // (0.1.197) Соседние блоки — серией CMD18. До этого на каждый блок уходила своя CMD17: команда,
+  // ответ и время, за которое карта находит блок, — 4 КБ стоили в 8 раз дороже 512 байтов.
+  // Одиночный блок вразброс (FAT, каталоги) дешевле прочитать CMD17: серию пришлось бы закрывать.
+  const bool onward = lba == readEnd_;  // продолжение прошлого чтения
+  uint32_t done = 0;
+  while (done < count) {
+    if ((onward || count - done > 1) && lba + done < sectors_) {
+      done += readSeries(lba + done, data + done * kBlock, count - done, onward);
+      if (done == count) {
+        break;
+      }
+      ++readBreaks_;                    // серия оборвалась на этом блоке: он — прежним путём
+    }
+    closeRead();
+    if (!readBlock(lba + done, data + done * kBlock)) {
+      readEnd_ = UINT32_MAX;
       return false;
     }
+    ++done;
   }
+  readEnd_ = lba + count;
   return true;
+}
+
+uint32_t SdBridgeCard::readSeries(uint32_t lba, uint8_t* data, uint32_t count, bool ahead) {
+  if (readOpen_ && lba != readNext_) {
+    closeRead();                        // не подряд: прежнюю серию — закрыть
+  }
+  if (!readOpen_) {
+    const uint8_t r1 = command(18, sdhc_ ? lba : lba * kBlock, 0);
+    readOpen_ = true;
+    readNext_ = lba;
+    readWord_ = 0;
+    if (r1 != 0x00) {
+      closeRead();                      // ответа не разобрали, а карта могла и начать: CMD12
+      return 0;
+    }
+  }
+  uint32_t done = 0;
+  while (done < count) {
+    // Блок readNext_ мост уже принимает (просили заранее) либо просим сейчас
+    uint32_t stat = 0;
+    if (!(fetching_ || fetch()) || !opWait(&stat) || (stat & 2) != 0 || ((stat >> 8) & 0xFF) != 0xFE) {
+      break;
+    }
+    const uint32_t word = readWord_;
+    fetching_ = false;
+    readWord_ ^= kTwinWord;
+    // Следующий блок — в другую половину RX, пока ESP забирает этот. За концом карты блоков нет.
+    const bool more = (done + 1 < count || ahead) && readNext_ + 1 < sectors_;
+    const bool asked = !more || fetch();
+    if (!rxGet(g_raw, kBlock + 2, word)) {
+      break;
+    }
+    if (!crcOk()) {
+      ++crcRetries_;
+      break;
+    }
+    memcpy(data + done * kBlock, g_raw, kBlock);
+    ++done;
+    ++readNext_;
+    if (!asked) {
+      break;                            // повторять просьбу нельзя: мост мог её и выполнить (fetch)
+    }
+  }
+  // Серия оборвалась (done < count), просьба не подтвердилась или карта кончилась — закрыть
+  if (done < count || readNext_ >= sectors_ || (ahead && !fetching_)) {
+    closeRead();
+  }
+  return done;
+}
+
+// Запись по LINK никто не подтверждает. Потеряйся здесь одна из них — в половине буфера остался бы
+// позапрошлый блок с верной CRC16, и он сошёл бы за новый. Поэтому место и состояние моста сразу
+// читаются обратно (регистры соседние — один обмен): блок идёт по проводу не меньше 0,2 мс, и мост
+// обязан быть занят. Свободен — либо запись пропала, либо задачу вытеснили надолго и блок уже принят:
+// не различить, поэтому серию вызывающий закрывает, а не просит ещё раз — иначе пропустил бы блок.
+bool SdBridgeCard::fetch() {
+  const uint32_t want = ((kBlock + 2) << 16) | readWord_;
+  uint32_t back[2] = {0, 0};            // PTR и STAT
+  fetching_ = setPtr(readWord_, kBlock + 2) && opStart(kReadOp, kTokenBytes) &&
+              io_.read(io_.ctx, layout_->ptr, back, 2) && back[0] == want &&
+              (back[1] >> 16) == kStatMagic && (back[1] & 1) != 0;
+  return fetching_;
+}
+
+void SdBridgeCard::closeRead() {
+  if (!readOpen_) {
+    return;
+  }
+  readOpen_ = false;
+  fetching_ = false;
+  // Мост ещё принимает блок, который просили заранее: пока он занят, команд не слышит. Ответ на CMD12
+  // не важен: дойдя до конца карты, она ставит в нём ошибку адреса, но серию закрывает.
+  uint32_t stat = 0;
+  opWait(&stat);
+  stopTransmission(kBusyBytes);
 }
 
 bool SdBridgeCard::write(uint32_t lba, const uint8_t* data, uint32_t count) {
   if (!ready_ || layout_->txWords < ceilDiv(kBlock + 4, 4)) {
     return false;                       // ядро видео: TX — только команды
   }
+  closeRead();                          // открытая серия чтения — сначала закрыть
   // (0.1.137) Несколько блоков — одной серией CMD25: одиночная CMD24 на каждый блок ждала полный цикл
   // программирования карты, и запись на карту Tang шла ~4,6 мс на блок (~111 КБ/с, 12.11.2026).
   // (0.1.138) Серия не закрывается в конце вызова: следующая запись подряд её продолжает. Каждая
@@ -478,27 +587,29 @@ bool SdBridgeCard::flush() {
   return stopped;
 }
 
-bool SdBridgeCard::stopTransmission() {
+bool SdBridgeCard::stopTransmission(uint32_t busyBytes) {
   // байт за CMD12 — мусор (карта ещё шлёт данные), затем R1 и «занята», пока не остановится
   const uint8_t frame[7] = {0xFF, 0x40 | 12, 0, 0, 0, 0, 0x61};
   uint32_t stat = 0;
   if (!setPtr(0, kBlock + 2) || !txPut(frame, 7) || !op(kXfer, 7, &stat) || !op(kFill, 1, &stat) ||
-      !op(kWait, 16, &stat) || (stat & 2) != 0 || ((stat >> 8) & 0xFE) != 0) {
+      !op(kWait, 16, &stat)) {
     return false;
   }
+  // «Занята» ждать и при отказе в ответе (0.1.197): следующую команду занятая карта пропустит
   uint32_t busy = 0;
-  return op(kBusy, kBusyBytes, &busy) && (busy & 2) == 0;
+  return op(kBusy, busyBytes, &busy) && (busy & 2) == 0 && (stat & 2) == 0 && ((stat >> 8) & 0xFE) == 0;
 }
 
 bool SdBridgeCard::stream(uint32_t lba, uint32_t blocks, bool* crcError) {
   flush();
+  closeRead();
   *crcError = false;
   if (!ready_ || layout_->strm == 0 || blocks == 0 || blocks > 0xFFF) {
     return false;
   }
   if (command(18, sdhc_ ? lba : lba * kBlock, 0) != 0x00) {
     ++errors_;
-    stopTransmission();
+    stopTransmission(kBusyBytes);
     return false;
   }
   const uint32_t cmd = (kStream << 20) | kTokenBytes;
@@ -521,7 +632,7 @@ bool SdBridgeCard::stream(uint32_t lba, uint32_t blocks, bool* crcError) {
   // конец: не таймаут, последний маркер — 0xFE (маркер ошибки — поток оборвался)
   ok = ok && (stat & 2) == 0 && ((stat >> 8) & 0xFF) == 0xFE;
   *crcError = (stat & 4) != 0;
-  if (!stopTransmission()) {
+  if (!stopTransmission(kBusyBytes)) {
     ok = false;
   }
   if (!ok) {
@@ -532,6 +643,7 @@ bool SdBridgeCard::stream(uint32_t lba, uint32_t blocks, bool* crcError) {
 
 void SdBridgeCard::release() {
   flush();
+  closeRead();
   uint32_t stat = 0;
   setCtrl(div_, false);
   op(kFill, 1, &stat);
