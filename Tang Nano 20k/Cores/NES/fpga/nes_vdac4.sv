@@ -178,7 +178,7 @@ wire [2:0] nes_ce;
 wire [5:0] color;
 wire [8:0] cycle, scanline;
 wire int_audio=1;
-wire ext_audio=(mapper_flags[7:0]==19)||(mapper_flags[7:0]==24)||(mapper_flags[7:0]==26);
+wire ext_audio=(mapper_flags[7:0]==5)||(mapper_flags[7:0]==19)||(mapper_flags[7:0]==24)||(mapper_flags[7:0]==26);
 wire loader_reset=loading && !loading_r;
 reg f4_prev=0;
 reg [7:0] soft_reset=0;

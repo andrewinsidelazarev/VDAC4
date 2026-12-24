@@ -60,6 +60,9 @@ ENTRY_FLAGS     equ 20
 MAX_CORES       equ 16
 
 NX_WAIT         equ 6000                ; опросов ответа на быстрые команды
+; 0.28: терпеливое ожидание — около секунды. NX_WAIT — это 0,28 с (такты Z80 при 14 МГц): на картридже NES в 1,5 МБ
+; слой считал контрольную сумму 0,35 с, и плагин выходил с «the ESP stopped answering» (24.12.2026).
+NX_LONG         equ 21000
 LOAD_FRAMES     equ 9000                ; ядро: до 60 с (с SD Tang в кэш BL616 и JTAG)
 BACK_FRAMES     equ 750                 ; назад в слот 0: до 15 с
 STATUS_EVERY    equ 25                  ; кадров между STATUS, пока ядро работает
@@ -837,7 +840,7 @@ Nx_Input:
         ld a,CMD_NX_INPUT
         call Proto_Send
         ld a,RESP_NX_INPUT
-        ld de,NX_WAIT
+        ld de,NX_LONG
         call Proto_WaitCmd
         ret c
         jp Ev_Service                    ; в ответе может быть запрос меню F1 (evo_menu.asm)

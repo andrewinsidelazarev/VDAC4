@@ -310,20 +310,24 @@ Scr_FileBegin:
         ret c
         ld a,(ProtoRxLen)
         cp 2
-        jr c,.packets                    ; COREMENU 0.2: байта DMA нет
-        ld a,(SpiRsp)                    ; статус последнего обмена: бит 7 — блоки от Z80 принимает
-        rlca
-        ld hl,ProtoBuf+1
-        and (hl)
-        and 1
-        ld (ScrRaw),a
-.packets:
+        ld hl,ProtoBuf+1                 ; COREMENU 0.2: байта DMA нет
+        call nc,Scr_RawAllow
         ld a,(ProtoBuf)
         cp 1
         scf
         ret nz
         ld (ScrFile),a
         or a
+        ret
+
+; HL — байт «порции DMA можно» из ответа на BEGIN. ScrRaw = 1, если и прошивка принимает блоки от Z80
+; (статус последнего обмена, бит 7 — LINK_S_PUT_CAPABLE).
+Scr_RawAllow:
+        ld a,(SpiRsp)
+        rlca
+        and (hl)
+        and 1
+        ld (ScrRaw),a
         ret
 
 ; 0.19: тело образа — экрану (пакеты #4B, конец #4C — те же, что у слоя; 0.20 — порции DMA #4D, если
@@ -337,8 +341,12 @@ Scr_SendFile:
         ret
 
 ; 0.20: порция файла (NesCount байт) — в RAW_BUF целыми секторами (страница 1), её XOR и управление
-; raw media ScrRawCtl: [#4D][длина LE16][смещение NesSent LE32][XOR]. Выход: CF=1 — WC не прочитал.
+; raw media ScrRawCtl: [NesCmd+3][длина LE16][смещение NesSent LE32][XOR]. Команда — #4D экрану, #7A слою (0.28).
+; Выход: CF=1 — WC не прочитал.
 Scr_RawRead:
+        ld a,(NesCmd)
+        add a,3
+        ld (ScrRawCtl),a
         ld hl,(NesCount)
         dec hl
         ld a,h
@@ -716,10 +724,10 @@ ScrAppName:     db "COREMENU",0
 ScrAppTag:      db "coremenu",0
 ScrOn:          db 0                    ; 1 — экран (COREMENU.ELF) запущен
 ScrFile:        db 0                    ; 1 — образ с карты Evo принимает экран (0.19)
-ScrRaw:         db 0                    ; 1 — экрану порциями DMA (0.20); иначе пакетами по 512
+ScrRaw:         db 0                    ; 1 — порциями DMA (экрану — 0.20, слою — 0.28); иначе пакетами по 512
 ScrRawSecs:     db 0                    ; секторов в порции
 ScrRawWait:     db 0
-ScrRawCtl:      db CMD_FILE_RAW         ; управление raw media: [#4D][длина LE16][смещение LE32][XOR]
+ScrRawCtl:      db CMD_FILE_RAW         ; управление raw media: [#4D / #7A][длина LE16][смещение LE32][XOR]
                 ds 7
 ScrTries:       db 0                    ; 0.21: Scr_Ask — попыток осталось, команда, код ответа, данные
 ScrAskCmd:      db 0

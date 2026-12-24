@@ -187,9 +187,12 @@ Adf_IsFile:
 ; Файл открытого потока (NesSize байт) — в PSRAM ESP: #77 размер, #78 блоки по 512 с CRC16,
 ; #79 конец (и для меню F1 — evo_menu.asm). Выход: CF=0 — принят; CF=1, HL — текст ошибки
 ; (HL=0 — отменён Esc; NesNoEsc ≠ 0 — Esc не проверяется).
+; 0.28: слой, который умеет порции DMA (NES.ELF 0.11), отвечает на #77 шестью байтами: [1][принято LE32][1 — порции
+; можно]. Тогда вместо #78 — порции #7A [смещение LE32][XOR][до 8 КБ], ответ #FA такой же, как у пакета. Пакетами
+; картридж 1,5 МБ из меню F1 шёл почти минуту (пользователь: «с карты Ево образ грузится медленно»).
 Nes_Send:
         xor a
-        ld (ScrRaw),a                   ; слою — только пакеты
+        ld (ScrRaw),a                   ; пока слой не разрешил — пакеты
         ld a,#77                        ; слою ядра: #77 длина, #78 пакеты, #79 конец (A — команда Proto_Send)
         ld (NesCmd),a
         ld hl,NesSize
@@ -198,6 +201,10 @@ Nes_Send:
         ld a,#F7
         call Nes_Ack
         ret c
+        ld a,(ProtoRxLen)
+        cp 6
+        ld hl,ProtoBuf+5
+        call nc,Scr_RawAllow
 ; 0.19: тело файла — пакетами NesCmd+1 и конец NesCmd+2 (ответы — код | #80); BEGIN (NesCmd) уже
 ; принят. Слою ядра — #78/#79, экрану ядер (COREMENU 0.2) — #4B/#4C.
 ; 0.20: экрану с ScrRaw = 1 (COREMENU 0.3) — порциями DMA до RAW_MAX (Scr_RawRead, Scr_RawPut): ответ
@@ -303,7 +310,7 @@ Nes_SendBody:
 .answer:
         ld a,(NesCmd)
         inc a
-        ld hl,ScrRaw                    ; порция DMA: ответ #CD (NesCmd + 3)
+        ld hl,ScrRaw                    ; порция DMA: ответ на NesCmd + 3 (#CD, #FA)
         add a,(hl)
         add a,(hl)
         or #80
@@ -364,7 +371,7 @@ Nes_Take:
         ld a,#7A
         call Proto_Send
         ld a,#FA
-        ld de,NX_WAIT
+        ld de,NX_LONG                   ; у игр с батарейкой слой считает сумму всего картриджа
         call Proto_WaitCmd
         ld hl,NesErrVersion
         ret c
@@ -379,7 +386,7 @@ Nes_Take:
         jr Nes_AckFail                  ; не взял: его текст ошибки или «transfer failed»
 
 Nes_Ack:
-        ld de,NX_WAIT
+        ld de,NX_LONG
         call Proto_WaitCmd
         ld hl,NesErrTransfer
         ret c

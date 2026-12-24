@@ -83,6 +83,8 @@ module nes_video_scale (
     end
     assign xx = next_active ? x_index : 8'd0;
     assign yy = next_active ? y_index : 8'd0;
-    assign address = {yy + 8'd8, xx};
+    // 0.11: адрес — прямо с регистров, без проверки «внутри окна». Вне окна прочитанный байт не показывается (active = 0),
+    // а сравнения cx с краями окна больше не стоят на пути к адресу памяти кадра: это был самый длинный путь ядра.
+    assign address = {y_index + 8'd8, x_index};
     assign active = cx >= left_edge && cx < right_edge && cy >= top_edge && cy < bottom_edge;
 endmodule

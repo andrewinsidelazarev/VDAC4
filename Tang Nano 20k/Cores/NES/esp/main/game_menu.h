@@ -82,7 +82,7 @@ static int menu_truncated;
 
 /* snapshot.h: F5/F6; образ в ядре — для снимков (CRC32, 0 — игры нет) */
 static int snap_key(unsigned code, unsigned up);
-static void snap_game(const uint8_t *rom, size_t size);
+static void snap_game(const uint8_t *rom, size_t size, uint32_t crc);
 static uint32_t game_crc;
 
 static int osd_fancy(void) { return core_version >= OSD_FANCY_CORE; }
@@ -711,7 +711,7 @@ static void menu_load_file(const menu_item_t *it)
     menu_force = 0;
     menu_progress = -1;
     menu_status[0] = 0;
-    snap_game(rom_data, rom_size);
+    snap_game(rom_data, rom_size, loaded_crc);
     rom_discard();
     link_wr(R_KEYS_CLEAR, 0);
     core->log("nes: menu loaded %s", path);

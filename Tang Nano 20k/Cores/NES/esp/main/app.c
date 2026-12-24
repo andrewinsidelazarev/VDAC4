@@ -11,7 +11,7 @@
 #include "ps2_hid.h"
 #include "zm_app.h"
 
-#define APP_VERSION "0.10"
+#define APP_VERSION "0.11"
 
 /* регистры LINK ядра Next (next_link.sv) */
 #define R_STATUS     0x08u
@@ -318,7 +318,7 @@ static int load_core(void)
             core->core_back(10000);
             return 0;
         }
-        snap_game(rom_data, rom_size);
+        snap_game(rom_data, rom_size, loaded_crc);
         rom_discard(); /* После CRC FPGA копия в PSRAM больше не нужна. */
     }
     uint32_t v = 0;
@@ -453,6 +453,7 @@ static int command(uint8_t cmd, const uint8_t *p, uint16_t n)
         if (cmd == 0x77 && rom_data && !rom_received && !rom_ready) rom_from_sd = 0;
         return r;
     }
+    if (cmd == 0x7a && n > 5) return rom_receive(cmd, p, n);   /* 0.11: порция DMA; короткая 0x7A — вопрос ниже */
     if (cmd == 0x7a) {
         /* 0.10: [1] — взять образ, который оставил экран ядер (COREMENU рисует полосу хода; прошивка
            0.1.123+, ABI 1.14). Ответ [1][возможности][1 — взят / 0]; бит 8 — «умею брать». */
@@ -560,7 +561,9 @@ static int start(const zm_core_t *c)
     session_live = 0;
     running = 1;
     worker_done = 0;
-    int r = c->task_start(worker, NULL, 8192, 3, 1);
+    /* 0.11: приоритет 1 — как у задачи прошивки, которая на этом же ядре ESP (1) отвечает плагину. Был 3: любой
+       долгий счёт здесь оставлял плагин без ответа. При равных приоритетах задачи делят время по 1 мс. */
+    int r = c->task_start(worker, NULL, 8192, 1, 1);
     if (r != ZM_OK) {
         worker_done = 1;
         running = 0;

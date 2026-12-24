@@ -1176,12 +1176,18 @@ module APU (
         .ss_addr(ss_addr), .ss_wdata(ss_wdata), .ss_we(ss_we), .ss_rdata(ss_dmc)
     );
 
+    // VDAC4: этот же модуль работает и звуком маппера MMC5 (там вход MMC5 — константа 1), а в нём из этих каналов есть
+    // только два прямоугольных. Поэтому у MMC5 треугольник, шум и DMC в смеситель не идут:
+    //  - треугольный канал в покое держит уровень 15; у MMC5 это был бы лишний постоянный уровень, он отнимал бы
+    //    запас громкости у настоящих каналов;
+    //  - большая таблица смесителя (512 слов) при нулевых входах исчезает при сборке, а это 600 ячеек ПЛИС.
+    // PCM самого MMC5 ($5011) — в mappers/MMC5.sv, модуль mmc5_mixed.
     APUMixer mixer (
         .square1      (Sq1Sample),
         .square2      (Sq2Sample),
-        .noise        (NoiSample),
-        .triangle     (TriSample),
-        .dmc          (DmcSample),
+        .noise        (MMC5 ? 4'd0 : NoiSample),
+        .triangle     (MMC5 ? 4'd0 : TriSample),
+        .dmc          (MMC5 ? 7'd0 : DmcSample),
         .sample       (Sample)
     );
 

@@ -196,7 +196,7 @@ module nes_link(
         else if (rd_addr>=13'h0800 && rd_addr<13'h0a00) rd_data=sd_rx_q;
         else case(rd_addr)
             13'h00: rd_data=32'h56444334;
-            13'h01: rd_data=32'h0401000a;
+            13'h01: rd_data=32'h0401000b;
             13'h30: rd_data={16'h4f53,2'b0,osd_sel,6'b0,paused,osd_show};
             13'h31: rd_data={31'b0,paused};
             13'h34: rd_data={2'b0,osd_band};

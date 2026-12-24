@@ -16,7 +16,7 @@ add_file upstream/src/hdmi2/packet_assembler.sv
 add_file upstream/src/hdmi2/packet_picker.sv
 add_file upstream/src/hdmi2/serializer.sv
 add_file upstream/src/hdmi2/source_product_description_info_frame.sv
-add_file upstream/src/hdmi2/tmds_channel.sv
+add_file fpga/core/tmds_channel.sv
 add_file fpga/core/mappers/generic.sv
 add_file upstream/src/mappers/iir_filter.v
 add_file upstream/src/mappers/JYCompany.sv
@@ -24,7 +24,7 @@ add_file upstream/src/mappers/misc.sv
 add_file fpga/core/mappers/MMC1.sv
 add_file fpga/core/mappers/MMC2.sv
 add_file fpga/core/mappers/MMC3.sv
-add_file upstream/src/mappers/MMC5.sv
+add_file fpga/core/mappers/MMC5.sv
 add_file upstream/src/mappers/Namco.sv
 add_file upstream/src/mappers/Sachen.sv
 add_file upstream/src/mappers/Sunsoft.sv

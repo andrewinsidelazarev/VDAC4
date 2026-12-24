@@ -32,10 +32,10 @@ typedef struct { uint32_t at, size; } ss_region_t;
 static int game_chr_ram, game_card;   /* карта образа: 0 — Tang (rom_path), 1 — Evo (знает плагин) */
 static char game_path[512];
 
-/* Образ загружен в ядро: запомнить, к какой игре и где лежит снимок */
-static void snap_game(const uint8_t *rom, size_t size)
+/* Образ загружен в ядро: запомнить, к какой игре и где лежит снимок. crc — CRC32 образа */
+static void snap_game(const uint8_t *rom, size_t size, uint32_t crc)
 {
-    game_crc = rom_crc(rom, size);
+    game_crc = crc;
     game_chr_ram = size > 5 && rom[5] == 0;
     game_card = rom_from_sd ? 0 : 1;
     if (!game_card) memcpy(game_path, rom_path, strlen(rom_path) + 1);

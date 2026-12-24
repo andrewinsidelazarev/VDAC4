@@ -354,12 +354,16 @@ MMC4 mmc4(
 // Games  : Castlevania III, Just Breed                                        //
 //*****************************************************************************//
 
-// nand2mario 2/2025: somehow this causes routing failures. disable for now
-/*
+// VDAC4 (ядро 0.11): маппер включён. В NESTang он был закомментирован («somehow this causes routing failures»):
+// его память собиралась из регистров и не помещалась; теперь она в блочной памяти — см. fpga/core/mappers/MMC5.sv.
+// Звук маппера объявлен здесь, до использования: имя, не объявленное заранее, Gowin заводит сам, шириной в один бит.
+wire [15:0] mmc5_audio;
+wire [7:0] mmc5_data;
 MMC5 mmc5(
 	.clk        (clk),
 	.ce         (ce),
 	.enable     (me[5]),
+	.reset      (reset),
 	.flags      (flags),
 	.prg_ain    (prg_ain),
 	.prg_aout_b (prg_addr_b),
@@ -386,7 +390,6 @@ MMC5 mmc5(
 	.ppu_ce     (ppu_ce),
 	.ppuflags   (ppuflags)
 );
-*/
 
 //*****************************************************************************//
 // Name   : CPROM                                                              //
@@ -1838,8 +1841,6 @@ namco163_mixed snd_n163 (
 	.audio_out(n163_audio)
 );
 
-wire [15:0] mmc5_audio;
-wire [7:0] mmc5_data;
 mmc5_mixed snd_mmc5 (
 	.clk(clk),
 	.ce(ce),

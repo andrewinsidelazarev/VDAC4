@@ -40,6 +40,8 @@ static void log_line(const char *format, ...)
     va_end(args);
 }
 static uint32_t millis(void) { return now; }
+static int media_first = -1, media_last = -1;
+static int link_media(uint8_t first, uint8_t last) { media_first = first; media_last = last; return ZM_OK; }
 static void delay(uint32_t n) { now += n; }
 
 /* ---- модель ядра NES ---- */
@@ -228,7 +230,7 @@ int main(void)
     CHECK(!menu_key(HID_ENTER | 0x80));                   /* меню закрыто: отпускание — игре */
     CHECK(strstr(last_read, "/a.nes") && state == 2);
     CHECK(!menu_open && !menu_force && pause_reg == 0 && !shown());
-    CHECK(received == sizeof cartridge && !memcmp(rom_seen, cartridge, sizeof cartridge) && game_crc != 0);
+    CHECK(received == sizeof cartridge && !memcmp(rom_seen, cartridge, sizeof cartridge) && game_crc == (uint32_t)~crc);
     CHECK(!rom_data && !menu_loading);
 
     /* дальше меню — обычное: Esc закрывает, внизу прежние клавиши */
@@ -290,6 +292,50 @@ int main(void)
     CHECK(answer[0] == 1 && !menu_start);
     CHECK(load_core());
     CHECK(state == 2 && !menu_open && !menu_force && pause_reg == 0 && received == sizeof cartridge);
+
+    /* 0.11: порции DMA (0x7A). Прошивка без link_media — в ответе на 0x77 последний байт 0, плагин шлёт пакеты */
+    {
+        uint8_t size[4];
+        static uint8_t pk[5 + 8192], big[3 * 8192 + 777];
+        for (size_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)(i * 31 + (i >> 9));
+        memcpy(big, "NES\x1a", 4);
+        wr32(size, sizeof big);
+        evo_rom_wait = 1;                                 /* как в меню F1: игра идёт, образ просит меню */
+        snap_rx = 1;                                      /* содержимое не образ — проверяется только передача */
+        command(0x77, size, 4);
+        CHECK(answer_n == 6 && answer[0] == 1 && answer[5] == 0);
+        api.link_media = link_media;
+        command(0x77, size, 4);
+        CHECK(answer_n == 6 && answer[0] == 1 && answer[5] == 1 && media_first == 0x7a && media_last == 0x7a);
+        size_t at = 0;
+        for (unsigned step = 0; at < sizeof big; step++) {
+            const size_t k = sizeof big - at > 8192 ? 8192 : sizeof big - at;
+            wr32(pk, (uint32_t)at);
+            memcpy(pk + 5, big + at, k);
+            pk[4] = 0;
+            for (size_t i = 0; i < k; i++) pk[4] ^= pk[5 + i];
+            pk[5 + k / 2] ^= 0x10;                        /* испорчена в пути — отказ, счёт на месте */
+            command(0x7a, pk, (uint16_t)(5 + k));
+            CHECK(answer_n == 5 && answer[0] == 0 && rom_u32(answer + 1) == at);
+            pk[5 + k / 2] ^= 0x10;
+            command(0x7a, pk, (uint16_t)(5 + k));
+            CHECK(answer_n == 5 && answer[0] == 1 && rom_u32(answer + 1) == at + k);
+            if (step == 1) {                              /* ответ потерялся: та же порция ещё раз */
+                command(0x7a, pk, (uint16_t)(5 + k));
+                CHECK(answer[0] == 1 && rom_u32(answer + 1) == at + k);
+            }
+            at += k;
+        }
+        command(0x7a, pk, (uint16_t)(5 + 1));             /* за концом файла — отказ */
+        CHECK(answer[0] == 0);
+        command(0x79, NULL, 0);
+        CHECK(answer_n == 5 && answer[0] == 1 && rom_ready && !memcmp(rom_data, big, sizeof big));
+        command(0x7a, NULL, 0);                           /* короткая 0x7A — прежний вопрос о возможностях */
+        CHECK(answer_n == 2 && answer[0] == 1 && (answer[1] & 5) == 5);
+        evo_rom_wait = snap_rx = 0;
+        rom_discard();
+        api.link_media = NULL;
+    }
     command(0x73, NULL, 0);
     leave_core();
     CHECK(state == 3);

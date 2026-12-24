@@ -825,6 +825,175 @@ class SsHarness(CoresHarness):
         self.flags(zero=status == 0)
 
 
+class MenuEsp(CoresEsp):
+    """NES.ELF за меню F1: в ответе на ВВОД номер N — запрос карты Evo (plan), файл принимается командами #77…#79, а
+    слой 0.11 (raw) — порциями DMA #7A [смещение LE32][XOR][данные]; на #77 он отвечает шестью байтами."""
+
+    def __init__(self, plan, *, raw=True, after=20, **kwargs) -> None:
+        super().__init__(cores=(("NES", 907418, True),), version=NES_CORE, load_polls=1, back_polls=1, **kwargs)
+        self.plan, self.raw, self.after = dict(plan), raw, after
+        self.reads: list[bytes] = []         # принятые файлы
+        self.refusals: list[int] = []        # итоги #6F
+        self.sizes: list[int] = []           # длины порций DMA
+        self.packets = self.bad = 0
+
+    def __call__(self, command: int, payload: bytes) -> bytes:
+        if self.app != "NES.ELF" or command not in (0x6F, 0x71, 0x77, 0x78, 0x79, 0x7A):
+            return super().__call__(command, payload)
+        if command == 0x71:
+            reply = super().__call__(command, payload)
+            request = self.plan.pop(len(self.inputs), None)
+            if not self.plan and len(self.inputs) == self.after:
+                self.harness.ps2[self.harness.interrupts + 1] = F12
+            return frame(0xF1, b"\1" + request) if request else reply
+        self.commands.append(command)
+        if command == 0x6F:
+            self.refusals.append(payload[0])
+            return frame(0xEF, b"\1")
+        if command == 0x77:
+            self.total, self.data = struct.unpack("<I", payload)[0], bytearray()
+            if not self.raw:
+                return frame(0xF7, b"\1" + bytes(4))
+            self.harness.link.core.app_media = (0x7A, 0x7A)      # link_media: прошивка 0.1.121+
+            return frame(0xF7, b"\1" + bytes(4) + b"\1")
+        if command == 0x79:
+            ok = len(self.data) == self.total
+            if ok:
+                self.reads.append(bytes(self.data))
+            return frame(0xF9, bytes([ok]) + struct.pack("<I", len(self.data)))
+        offset = struct.unpack("<I", payload[:4])[0]
+        if command == 0x78:
+            part = payload[4:-2]
+            ok = crc16_ccitt_false(payload[:-2]) == struct.unpack("<H", payload[-2:])[0]
+            self.packets += 1
+        else:
+            part, xor = payload[5:], payload[4]
+            for value in part:
+                xor ^= value
+            ok = self.raw and xor == 0
+            self.sizes.append(len(part))
+            self.bad += not ok
+        ok = ok and offset == len(self.data)
+        if ok:
+            self.data += part
+        return frame(command | 0x80, bytes([ok]) + struct.pack("<I", len(self.data)))
+
+
+class MenuHarness(CoresHarness):
+    """Карта Evo в потоке 1: каталог /NES с файлами files (FENTRY, GDIR, GFILE, ADIR, FINDNEXT, LOAD512)."""
+
+    def __init__(self, files: dict[bytes, bytes]) -> None:
+        super().__init__()
+        self.files, self.dir, self.found, self.listing = files, None, None, []
+
+    def handle_api(self) -> None:
+        m, api = self.machine, self.machine.a
+        if api not in (0x39, 0x3B, 0x3F, 0x3E, 0x38, 0x3A):
+            super().handle_api()
+            return
+        if self.c000 != WC_C000_PAGE:
+            self.map_c000(WC_C000_PAGE)
+        self.calls.append(api)
+        if api == 0x39:                      # STREAM: #FF — корень; #FE — клон панели; иначе выбор
+            if m.d == 0xFF:
+                self.dir = b""
+            self.flags(zero=True)
+        elif api == 0x3B:                    # FENTRY [тип][имя, 0]
+            name = bytes(self.memory[m.hl + 1:m.hl + 257]).split(b"\0", 1)[0]
+            if self.memory[m.hl] & 0x10:
+                self.found = name if self.dir == b"" and name == b"NES" else None
+            else:
+                self.found = name if self.dir == b"NES" and name in self.files else None
+                if self.found:
+                    m.hl, m.de = len(self.files[name]) & 0xFFFF, len(self.files[name]) >> 16
+            self.flags(zero=self.found is None)
+        elif api == 0x3F:                    # GDIR
+            self.dir = self.found
+        elif api == 0x3E:                    # GFILE
+            self.file, self.file_pos = self.files[self.found], 0
+        elif api == 0x38:                    # ADIR
+            self.listing = [(b".", 0x10), (b"..", 0x10)] + [(name, 0x20) for name in self.files]
+        else:                                # FINDNEXT
+            entry = self.listing.pop(0) if self.listing else None
+            if entry:
+                out = struct.pack("<I", len(self.files.get(entry[0], b""))) + bytes([entry[1]]) + entry[0] + b"\0"
+                self.memory[m.de:m.de + len(out)] = out
+            self.flags(zero=entry is None)
+        self.ret()
+
+
+class MenuFileTest(unittest.TestCase):
+    """0.28: файл с карты Evo из меню F1 ядра — слою порциями DMA (24.12.2026, пользователь: «с карты Ево образ
+    грузится медленно» — картридж 1,5 МБ шёл пакетами по 512 байт почти минуту)."""
+
+    ROM = bytes((i * 29 + (i >> 8) * 3 + (i >> 15)) & 0xFF for i in range(3 * RAW_MAX + 1040))
+    READ = b"\2\0\0/NES\0"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        spi.need(CORES_WMF, CORES_SYM)
+
+    def session(self, esp: MenuEsp, h: MenuHarness | None = None) -> MenuHarness:
+        h = h or MenuHarness({b"RACE.NES": self.ROM, b"RACE.sst": self.ROM[:9000]})
+        h.start(esp, keys={3: FN_ENTER}, ps2={})
+        self.assertTrue(esp.exit_seen and not esp.plan, "запросы обслужены, выход по F12")
+        return h
+
+    def test_portions(self) -> None:
+        esp = MenuEsp({3: self.READ, 6: b"\6"})
+        self.session(esp)
+        self.assertEqual(esp.reads, [self.ROM, self.ROM[:9000]], "картридж и снимок — байт в байт")
+        self.assertEqual(esp.sizes, [RAW_MAX] * 3 + [1040, RAW_MAX, 9000 - RAW_MAX])
+        self.assertEqual((esp.packets, esp.bad, esp.refusals), (0, 0, []))
+        self.assertGreaterEqual(len(esp.inputs), 20, "ввод после загрузки идёт дальше")
+
+    def test_big_cartridge(self) -> None:
+        """Размер Dirtyness Racing: 1 572 880 байт — 193 порции вместо 3073 пакетов."""
+        rom = (self.ROM * 64)[:1572880]
+        esp = MenuEsp({3: self.READ})
+        self.session(esp, MenuHarness({b"RACE.NES": rom}))
+        self.assertTrue(esp.reads == [rom])
+        self.assertEqual((len(esp.sizes), esp.packets), (193, 0))
+
+    def test_old_layer_gets_packets(self) -> None:
+        """NES.ELF до 0.11, MD.ELF, AMIGA.ELF, C64.ELF: ответ на #77 — пять байт, порций нет."""
+        esp = MenuEsp({3: self.READ}, raw=False)
+        self.session(esp)
+        self.assertEqual(esp.reads, [self.ROM])
+        self.assertEqual((esp.sizes, esp.packets), ([], (len(self.ROM) + 511) // 512))
+
+    def test_firmware_without_put_gets_packets(self) -> None:
+        h = MenuHarness({b"RACE.NES": self.ROM})
+        h.link.put = False
+        esp = MenuEsp({3: self.READ})
+        self.session(esp, h)
+        self.assertEqual(esp.reads, [self.ROM])
+        self.assertEqual(esp.sizes, [])
+
+    def test_damaged_portion_is_sent_again(self) -> None:
+        h = MenuHarness({b"RACE.NES": self.ROM})
+        h.link.corrupt_puts = 1
+        esp = MenuEsp({3: self.READ})
+        self.session(esp, h)
+        self.assertEqual(esp.reads, [self.ROM])
+        self.assertEqual((esp.bad, len(esp.sizes)), (1, 5))
+
+    def test_patient_wait(self) -> None:
+        """ВВОД, BEGIN, END и «возьми образ» ждут ответа около секунды: пауза ESP в 0,35 с — не обрыв связи."""
+        h = CoresHarness()
+        h.call("ZiFi_Init")
+        seconds = []
+        for polls in (h.symbol("NX_WAIT"), h.symbol("NX_LONG")):
+            before = h.ticks
+            h.call("Proto_WaitCmd", a=0xF1, de=polls)
+            self.assertTrue(h.carry)
+            seconds.append((h.ticks - before) / 14e6)
+        print(f"\n    ожидание ответа при 14 МГц: NX_WAIT {seconds[0]:.3f} с, NX_LONG {seconds[1]:.3f} с", flush=True)
+        self.assertLess(seconds[0], 0.35)
+        self.assertGreater(seconds[1], 0.8)
+        self.assertLess(seconds[1], 1.3, "слой молчащего плагина ждёт 1,5 с")
+
+
 class SsGameTest(unittest.TestCase):
     """0.24: записи дисковода C64 — в сам образ на карте Evo (SS_GAME [длина] … SS_COMMIT [размер])."""
 
@@ -985,7 +1154,7 @@ class CoresPluginTest(unittest.TestCase):
 
     def test_header_names_the_plugin(self) -> None:
         data = CORES_WMF.read_bytes()
-        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 Cores v0.27")
+        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 Cores v0.28")
         self.assertEqual(data[34], 2, "две страницы: код и (0.20) таблицы с буфером порции")
         self.assertEqual((data[36], data[38], data[39]), (0, 1, 2),
                          "страница 1 — таблицы CRC16 и (0.22) окно отказа при VDAC4 VFS")
