@@ -142,6 +142,8 @@ typedef void (*zm_task_fn)(void* arg);
  * не берёт. И задача со стеком в PSRAM, кончаясь, удаляется вспомогательной задачей ESP-IDF во
  * внутренней памяти: её нет — abort(). Брать флаг — только с запасом внутренней памяти. */
 #define ZM_TASK_STACK_PSRAM 0x80000000u
+/* Стек сразу в PSRAM, во внутренней памяти не пробовать: прошивка 0.1.153+ (ABI minor 18). Старой бита не давать. */
+#define ZM_TASK_STACK_PSRAM_FIRST 0x40000000u
 
 struct zm_core {
   uint16_t size;

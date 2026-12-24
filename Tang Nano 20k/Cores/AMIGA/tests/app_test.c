@@ -89,6 +89,8 @@ static uint32_t millis_mock(void) { return ticks; }
 static int reply_mock(uint8_t cmd,const void *p,uint16_t n) {
     (void)cmd; CHECK(n<=sizeof reply_bytes); memcpy(reply_bytes,p,n);reply_len=n;return ZM_OK;
 }
+static unsigned media_range;
+static int media_mock(uint8_t first,uint8_t last) { media_range=first<<8|last;return ZM_OK; }
 static int read_mock(uint32_t a,uint32_t *v,uint32_t n) {
     if(a>=0x5000 && a<0x5200){for(unsigned i=0;i<n;i++)v[i]=0xa5000000u+(a-0x5000)/4+i;return ZM_OK;}
     CHECK(n==1); *v=0;
@@ -364,6 +366,21 @@ int main(int argc,char **argv) {
      command(0x79,NULL,0);CHECK(reply_bytes[0]==0);CHECK(!rx_ready);
      rx_received=ADF_BYTES;command(0x79,NULL,0);CHECK(reply_bytes[0]==1);CHECK(rx_ready);
      command(0x7A,NULL,0);CHECK(reply_bytes[0]==1&&reply_bytes[1]==1);rx_discard();CHECK(!rx_data);state=0;}
+    // Порции DMA (слой 0.30, плагин 0.28): шестой байт ответа на 0x77 — «можно»; у прошивки без link_media — 0.
+    {uint8_t q[4];put32(q,ADF_BYTES);command(0x77,q,4);CHECK(reply_len==6&&reply_bytes[0]==1&&reply_bytes[5]==0);
+     api.link_media=media_mock;command(0x77,q,4);CHECK(reply_len==6&&reply_bytes[0]==1&&reply_bytes[5]==1);CHECK(media_range==0x7A7A);
+     static uint8_t image[ADF_BYTES],part[5+8192];for(uint32_t i=0;i<ADF_BYTES;i++)image[i]=(uint8_t)(i*31+(i>>9));
+     unsigned sent=0;
+     for(uint32_t at=0;at<ADF_BYTES;at+=8192){uint32_t n=ADF_BYTES-at<8192?ADF_BYTES-at:8192;put32(part,at);part[4]=0;
+      for(uint32_t i=0;i<n;i++)part[4]^=part[5+i]=image[at+i];
+      if(sent==3){part[100]^=4;command(0x7A,part,(uint16_t)(5+n));CHECK(reply_len==5&&!reply_bytes[0]&&rx_received==at);part[100]^=4;}   // испорчена
+      command(0x7A,part,(uint16_t)(5+n));CHECK(reply_len==5&&reply_bytes[0]==1&&little32(reply_bytes+1)==at+n);
+      if(sent==5){command(0x7A,part,(uint16_t)(5+n));CHECK(reply_bytes[0]==1&&rx_received==at+n);}   // повтор: ответ потерялся
+      sent++;}
+     CHECK(sent==110);put32(part,ADF_BYTES);command(0x7A,part,5+8192);CHECK(!reply_bytes[0]);   // за концом образа
+     command(0x79,NULL,0);CHECK(reply_bytes[0]==1&&rx_ready);CHECK(!memcmp(rx_data,image,ADF_BYTES));
+     rx_discard();command(0x7A,part,5+8192);CHECK(!reply_bytes[0]&&!rx_data);
+     const uint8_t one=1;command(0x7A,&one,1);CHECK(reply_len==3&&reply_bytes[0]==1&&!reply_bytes[2]);state=0;}
     CHECK(upload_rom(rom));CHECK(!released);CHECK(rom_release());CHECK(released);CHECK(writes==2048);CHECK(memcmp(rom,mirror,ROM_BYTES)==0);
     for(mode=1;mode<=5;mode++){CHECK(!upload_rom(rom));CHECK(!released);}
     mode=0;CHECK(upload_rom(rom));mode=4;CHECK(!rom_release());

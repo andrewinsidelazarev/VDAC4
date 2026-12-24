@@ -63,13 +63,7 @@ static char game_path[512];
  * плагин «ESP connection lost» сразу после загрузки игры). */
 static uint32_t ss_crc32(const uint8_t *p, size_t n)
 {
-    static uint32_t tab[256];
-    if (!tab[1])
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; b++) c = (c >> 1) ^ (c & 1 ? 0xEDB88320u : 0);
-            tab[i] = c;
-        }
+    const uint32_t *tab = crc32_table();              /* md_loader.h */
     uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < n; i++) {
         c = tab[(c ^ p[i]) & 255u] ^ (c >> 8);

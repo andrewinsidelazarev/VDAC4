@@ -633,29 +633,49 @@ static uint16_t crc16(const uint8_t *p,size_t n) {
     while (n--) { c^=(uint16_t)(*p++)<<8; for (unsigned k=0;k<8;k++) c=(c&0x8000)?(uint16_t)(c<<1^0x1021):(uint16_t)(c<<1); }
     return c;
 }
+/* 0.30: порции DMA до 8 КБ вместо пакетов по 512 байт (плагин VDAC4 Cores 0.28, прошивка ESP 0.1.121+, ABI 1.13).
+   Пакет — это чтение сектора, CRC16 на Z80, отправка и ожидание ответа: около 16 мс, дискета 880 КБ — 28 с.
+   Порция — одно чтение 16 секторов и одна передача DMA. Ответ на 0x77 — шесть байт: последний — «порции можно»;
+   плагин старше 0.28 его не смотрит и шлёт пакеты. Порция: 0x7A [смещение LE32][XOR данных][данные]; суммы канала
+   у неё нет, поэтому XOR. Ответ 0xFA такой же, как у пакета; ноль — плагин шлёт порцию ещё раз. */
+static int rx_raw_ok(void) {
+    static int allowed;     // разрешение прошивка снимет сама при выгрузке слоя
+    if (!allowed)
+        allowed=core->size>=offsetof(zm_core_t,link_media)+sizeof core->link_media &&
+                core->link_media && core->link_media(0x7A,0x7A)==ZM_OK;
+    return allowed;
+}
+/* Кусок файла по порядку. Повтор уже принятого куска — тоже «да»: у плагина потерялся ответ. */
+static int rx_part(uint32_t at,const uint8_t *data,uint32_t count) {
+    if (at>rx_received || count>ADF_BYTES-at) return 0;
+    if (at<rx_received) return count<=rx_received-at && !memcmp(rx_data+at,data,count);
+    memcpy(rx_data+at,data,count); rx_received+=count;
+    return 1;
+}
 /* Файл от плагина (Cores/NES/esp/main/rom_source.h): до старта ядра или по запросу меню. */
 static int rx_command(uint8_t cmd,const uint8_t *p,uint16_t n) {
-    uint8_t reply[5]={0};
+    uint8_t reply[6]={0};
     int idle=state==0 || state==3 || state==255 || (state==2 && rx_receiving);
     if (idle) {
         if (cmd==0x77 && n==4) {
             if (little32(p)==ADF_BYTES) {
                 rx_discard();
                 rx_data=core->alloc(ADF_BYTES,ZM_MEM_PSRAM);
-                if (rx_data) { error_text[0]=0; if (state!=2) state=0; reply[0]=1; }
+                if (rx_data) { error_text[0]=0; if (state!=2) state=0; reply[0]=1; reply[5]=(uint8_t)rx_raw_ok(); }
                 else fail("Not enough PSRAM for the disk image");
             } else fail("Not an 880 KiB ADF image");
         } else if (cmd==0x78 && n>6 && n<=518 && rx_data && !rx_ready) {
             uint32_t at=little32(p), count=n-6u;
             uint16_t expected=(uint16_t)p[n-2]|(uint16_t)p[n-1]<<8;
-            if (crc16(p,n-2)==expected && at<=rx_received && count<=ADF_BYTES-at) {
-                if (at==rx_received) { memcpy(rx_data+at,p+4,count); rx_received+=count; reply[0]=1; }
-                else if (count<=rx_received-at && !memcmp(rx_data+at,p+4,count)) reply[0]=1;
-            }
+            if (crc16(p,n-2)==expected) reply[0]=(uint8_t)rx_part(at,p+4,count);
+        } else if (cmd==0x7A && n>5 && rx_data && !rx_ready) {
+            uint8_t x=p[4];
+            for (uint32_t i=5;i<n;i++) x^=p[i];
+            if (!x) reply[0]=(uint8_t)rx_part(little32(p),p+5,n-5u);
         } else if (cmd==0x79 && n==0 && rx_data && rx_received==ADF_BYTES) { rx_ready=1; reply[0]=1; }
     }
     put32(reply+1,rx_received);
-    core->reply(cmd|0x80,reply,sizeof reply);
+    core->reply(cmd|0x80,reply,cmd==0x77?6:5);
     return ZM_OK;
 }
 /* 0.27: прошивка умеет «файл следующему приложению» (ABI 1.14, ESP 0.1.123+) */
@@ -681,6 +701,7 @@ static int command(uint8_t cmd,const uint8_t *p,uint16_t n) {
     if (cmd==0x6E || cmd==0x6F) return evo_command(cmd,p,n);
     if (cmd==0x76) return ev_sd_done(p,n);
     if (cmd>=0x77 && cmd<=0x79) return rx_command(cmd,p,n);
+    if (cmd==0x7A && n>5) return rx_command(cmd,p,n);   // 0.30: порция DMA; короткая 0x7A — вопрос ниже
     if (cmd==0x7A) {
         /* 0.27 (сессия «VDAC4 Прошивка», плагин VDAC4 Cores 0.19+, 09.11.2026): [1] — взять .adf, который принял
            экран ядер (COREMENU рисует полосу хода) и оставил слою через прошивку (ESP 0.1.123+, ABI 1.14,
@@ -755,7 +776,7 @@ static void stop(void) {
 #ifndef AMIGA_HOST_TEST
 int main(int argc,char **argv) {
     static const zm_app_t app={sizeof(zm_app_t),ZM_APP_ABI_MAJOR,ZM_APP_ABI_MINOR,
-        "amiga","0.29",0x6E,0x7A,start,stop,command,NULL,NULL,NULL};   /* 0.24: разделы NET; 0.25: SETUP, режим совместимости; 0.26: смена режима — перезапуск сеанса; 0.27: #7A [1] — .adf у экрана ядер; 0.28: SETUP -> INTERLACE (ядро 0.13.9) */
+        "amiga","0.30",0x6E,0x7A,start,stop,command,NULL,NULL,NULL};   /* 0.24: разделы NET; 0.25: SETUP, режим совместимости; 0.26: смена режима — перезапуск сеанса; 0.27: #7A [1] — .adf у экрана ядер; 0.28: SETUP -> INTERLACE (ядро 0.13.9); 0.30: .adf с карты Evo порциями DMA */
     if (argc!=3) return 0;
     *(const zm_app_t **)argv[2]=&app;
     return ZM_APP_ABI_MAJOR;

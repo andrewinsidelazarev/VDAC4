@@ -11,7 +11,9 @@
  *   $2D…$32 и $AE, RUN; .t64 с неверным концом в записи — длина до конца файла, RUN;
  *   карта Evo: из «все файлы» — только программы, READ по номеру у плагина — тот самый файл;
  *   SETTINGS: NTSC — перезапуск C64 (LINK 50: 2, затем 3), 16:9 и размеры — LINK 21; Esc — меню закрыто;
- *   Kempston: в C64 — LINK 52 в порту 2 и 1, в меню — строки и вкладки.
+ *   Kempston: в C64 — LINK 52 в порту 2 и 1, в меню — строки и вкладки;
+ *   порции DMA (C64.ELF 0.12, плагин 0.28, 24.12.2026): D64 с карты Evo — 22 порции 0x7A, испорченная идёт ещё раз,
+ *   повтор принятой не портит файл; плагин 0.25 и прошивка без link_media — прежние пакеты 0x78.
  * Дисковод 1541 (C64.ELF 0.4, 15.11.2026): мост пишет образ в отдельную память «SDRAM с 100000»; программа из D64 —
  * образ там байт в байт, LINK 5B: 0, затем 1, $BA = 8; строка «вставить» — диск без сброса машины; SETTINGS
  * DRIVE 8 — Enter вынимает (5B = 0); ядро 0.1 (без дисковода) — отказ с ясной строкой.
@@ -215,20 +217,41 @@ static size_t sts_size, sts_at;
 static uint32_t plug_commit_size;
 static unsigned plug_lists, plug_reads, plug_opens, plug_puts, plug_commits, plug_unknown;
 static int evo_at(const char *name) { for (unsigned i = 0; i < evo_n; i++) if (!strcmp(evo[i].name, name)) return (int)i; return -1; }
-static void plug_send(const uint8_t *data, size_t size)   /* файл прежними 0x77…0x79 */
+static uint8_t ans[16]; static unsigned ans_n;            /* последний ответ слоя */
+static unsigned plug_packets, plug_parts, plug_refused;
+static int plug_hurt = -1, plug_lose = -1;                /* испортить порцию с этим номером; потерять ответ на неё */
+static void plug_send(const uint8_t *data, size_t size)   /* файл: пакеты 0x78 или (плагин 0.28) порции 0x7A */
 {
     uint8_t p[600];
     wr32(p, (uint32_t)size);
-    rom_receive(0x77, p, 4);
+    command(0x77, p, 4);
+    if (plug_ver >= 28 && ans_n >= 6 && ans[5] == 1) {
+        static uint8_t b[5 + 8192];
+        for (size_t at = 0; at < size;) {
+            const size_t c = size - at < 8192 ? size - at : 8192;
+            wr32(b, (uint32_t)at);
+            b[4] = 0;
+            for (size_t i = 0; i < c; i++) b[4] ^= b[5 + i] = data[at + i];
+            if ((int)plug_parts == plug_hurt) { b[5 + c / 2] ^= 1; plug_hurt = -1; }
+            command(0x7A, b, (uint16_t)(5 + c));
+            if (!ans[0]) { if (++plug_refused > 9) return; continue; }
+            if ((int)plug_parts == plug_lose) { plug_lose = -1; continue; }
+            plug_parts++;
+            at += c;
+        }
+        command(0x79, p, 0);
+        return;
+    }
     for (size_t at = 0; at < size; at += 256) {
         const size_t c = size - at < 256 ? size - at : 256;
         wr32(p, (uint32_t)at);
         memcpy(p + 4, data + at, c);
         const uint16_t crc = rom_crc16(p, 4 + c);
         p[4 + c] = (uint8_t)crc; p[5 + c] = (uint8_t)(crc >> 8);
-        rom_receive(0x78, p, (uint16_t)(6 + c));
+        command(0x78, p, (uint16_t)(6 + c));
+        plug_packets++;
     }
-    rom_receive(0x79, p, 0);
+    command(0x79, p, 0);
 }
 static void plug_code(uint8_t code) { evo_command(0x6F, &code, 1); }
 static void plugin_serve(void)
@@ -331,7 +354,9 @@ static void h_delay(uint32_t d) { ms += d ? d : 1; plugin_serve(); }
 static void h_log(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); }
 static void h_lock(void *m) { (void)m; }
 static void h_give(void *s) { (void)s; }
-static int h_reply(uint8_t r, const void *d, uint16_t n) { (void)r; (void)d; (void)n; return ZM_OK; }
+static int h_reply(uint8_t r, const void *d, uint16_t n) { (void)r; ans_n = n; memcpy(ans, d, n < sizeof ans ? n : sizeof ans); return ZM_OK; }
+static unsigned media_calls, media_range;
+static int h_media(uint8_t a, uint8_t b) { media_calls++; media_range = a << 8 | b; return ZM_OK; }
 static void *h_alloc(size_t n, uint32_t caps) { (void)caps; return calloc(1, n); }
 static void h_free(void *p) { free(p); }
 
@@ -735,6 +760,30 @@ int main(void)
     drive_leave();
     EXPECT(plug_opens == opens && drive_card < 0, "выход в WC с диском Evo: плагин уже не пишет — запросов нет");
     EXPECT(plug_unknown == 0, "плагину — только LIST, READ, SS_EDIT, SS_GAME, SS_PUT и SS_COMMIT (.sst и SS_READ больше нет)");
+    /* порции DMA: до сих пор прошивка была без link_media — только пакеты */
+    EXPECT(plug_packets && !plug_parts && !media_calls, "прошивка без link_media: файлы с карты Evo — пакетами");
+    c.link_media = h_media;
+    evo_rom_wait = 1;
+    plug_ver = 25; plug_packets = 0;
+    plug_send(d64, sizeof d64);
+    EXPECT(rom_ready && plug_packets == 683 && !plug_parts && !memcmp(rom_data, d64, sizeof d64), "плагин 0.25: прежние пакеты");
+    plug_ver = 28; plug_packets = 0;
+    plug_hurt = 2; plug_lose = 5;
+    plug_send(d64, sizeof d64);
+    EXPECT(rom_ready && !plug_packets && plug_parts == 22 && plug_refused == 1 && rom_size == sizeof d64 && !memcmp(rom_data, d64, sizeof d64),
+           "плагин 0.28: D64 — 22 порции, испорченная послана ещё раз, повтор принятой файл не портит");
+    EXPECT(media_calls == 1 && media_range == 0x7A7A, "link_media(7A, 7A) — один раз");
+    evo_rom_wait = 0;
+    { uint8_t b[16] = {0}; command(0x7A, b, 16); EXPECT(!ans[0], "порция без запроса меню — отказ"); }
+    { const uint8_t one = 1; command(0x7A, &one, 1); EXPECT(ans_n == 3 && ans[0] == 1 && !ans[1], "короткая 7A — прежний вопрос экрана ядер"); }
+    rom_discard();
+    plug_parts = 0;
+    K_F11();
+    if (menu_img) K_BKSP();                          /* меню помнит открытый раньше образ — назад в папку */
+    if (menu_card != 1) K_TAB();
+    { unsigned i = 0; while (i < menu_item_n && !item_is(i, "game.d64")) i++; menu_cursor = i; }
+    K_ENTER();
+    EXPECT(menu_img && plug_parts == 22 && !memcmp(rom_data, evo[evo_at("game.d64")].data, sizeof d64), "меню F11, карта Evo: образ открыт порциями");
     EXPECT(link_refused == 0, "LINK: и в записях дисковода ни одного вызова сверх пределов прошивки");
     printf(fails ? "ОШИБОК: %d\n" : "ВСЁ ВЕРНО\n", fails);
     return fails ? 1 : 0;

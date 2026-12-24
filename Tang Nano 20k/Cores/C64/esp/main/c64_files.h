@@ -262,11 +262,36 @@ static int img_extract(const uint8_t *d, size_t n, unsigned idx, uint8_t **out, 
     return 0;
 }
 
-/* --- приём файла от плагина (карта Evo): 0x77 [размер], 0x78 [смещение][данные][CRC16], 0x79 --- */
+/* C64.ELF 0.12: порции DMA до 8 КБ вместо пакетов по 512 байт (плагин VDAC4 Cores 0.28, прошивка ESP 0.1.121+, ABI 1.13).
+   Пакет — это чтение сектора, CRC16 на Z80, отправка и ожидание ответа: около 16 мс, образ D64 — 5,5 с.
+   Порция — одно чтение 16 секторов и одна передача DMA. Ответ на 0x77 — шесть байт: последний — «порции
+   можно»; плагин старше 0.28 его не смотрит и шлёт пакеты. Порция: 0x7A [смещение LE32][XOR данных][данные];
+   суммы канала у неё нет, поэтому XOR. Ответ 0xFA такой же, как у пакета; ноль — плагин шлёт порцию ещё раз. */
+static int rom_raw_ok(void)
+{
+    static int allowed;                           /* разрешение прошивка снимет сама при выгрузке слоя */
+    if (!allowed)
+        allowed = core->size >= offsetof(zm_core_t, link_media) + sizeof core->link_media &&
+                  core->link_media && core->link_media(0x7a, 0x7a) == ZM_OK;
+    return allowed;
+}
+
+/* Кусок файла по порядку. Повтор уже принятого куска — тоже «да»: у плагина потерялся ответ. */
+static int rom_part(size_t at, const uint8_t *data, size_t count)
+{
+    if (at > rom_received || count > rom_size - at) return 0;
+    if (at < rom_received) return count <= rom_received - at && !memcmp(rom_data + at, data, count);
+    memcpy(rom_data + at, data, count);
+    rom_received += count;
+    return 1;
+}
+
+/* --- приём файла от плагина (карта Evo): 0x77 [размер], 0x78 [смещение][данные][CRC16] или порции 0x7A, 0x79 --- */
 static int rom_receive(uint8_t cmd, const uint8_t *p, uint16_t n)
 {
-    uint8_t reply[5] = {0};
-    if (!evo_rom_wait) { core->reply(cmd | 0x80, reply, sizeof reply); return ZM_OK; }
+    uint8_t reply[6] = {0};
+    const uint16_t reply_n = cmd == 0x77 ? 6 : 5;
+    if (!evo_rom_wait) { core->reply(cmd | 0x80, reply, reply_n); return ZM_OK; }
     core->mutex_lock(lock);
     alive_ms = core->millis();
     core->mutex_unlock(lock);
@@ -275,23 +300,24 @@ static int rom_receive(uint8_t cmd, const uint8_t *p, uint16_t n)
         if (size >= 3 && size <= C64_FILE_MAX) {
             rom_discard();
             rom_data = core->alloc(size, ZM_MEM_PSRAM);
-            if (rom_data) { rom_size = size; error_text[0] = 0; reply[0] = 1; }
+            if (rom_data) { rom_size = size; error_text[0] = 0; reply[0] = 1; reply[5] = (uint8_t)rom_raw_ok(); }
             else strcpy(error_text, "NOT ENOUGH PSRAM FOR THE FILE");
         } else strcpy(error_text, "FILE TOO BIG FOR C64");
     } else if (cmd == 0x78 && n > 6 && n <= 518 && rom_data && !rom_ready) {
         const size_t at = rom_u32(p), count = n - 6u;
         const uint16_t expected = (uint16_t)p[n - 2] | (uint16_t)p[n - 1] << 8;
-        if (rom_crc16(p, n - 2) == expected && at <= rom_received && count <= rom_size - at) {
-            if (at == rom_received) { memcpy(rom_data + at, p + 4, count); rom_received += count; reply[0] = 1; }
-            else if (count <= rom_received - at && !memcmp(rom_data + at, p + 4, count)) reply[0] = 1;
-        }
+        if (rom_crc16(p, n - 2) == expected) reply[0] = (uint8_t)rom_part(at, p + 4, count);
+    } else if (cmd == 0x7a && n > 5 && rom_data && !rom_ready) {
+        uint8_t x = p[4];
+        for (size_t i = 5; i < n; i++) x ^= p[i];
+        if (!x) reply[0] = (uint8_t)rom_part(rom_u32(p), p + 5, n - 5u);
     } else if (cmd == 0x79 && n == 0 && rom_data && rom_received == rom_size) {
         const char *error = rom_check(rom_data, rom_size);
         if (error) strcpy(error_text, error);
         else { rom_ready = 1; reply[0] = 1; }
     }
     wr32(reply + 1, (uint32_t)rom_received);
-    core->reply(cmd | 0x80, reply, sizeof reply);
+    core->reply(cmd | 0x80, reply, reply_n);
     return ZM_OK;
 }
 

@@ -75,13 +75,26 @@ static int br_fill(uint32_t addr, size_t words, uint32_t v)
     return running;
 }
 
+/* Таблица CRC32: строка i — остаток байта i, то есть восемь шагов по биту, сделанных заранее. Считается один раз. */
+static const uint32_t *crc32_table(void)
+{
+    static uint32_t tab[256];
+    if (!tab[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; b++) c = (c >> 1) ^ (c & 1 ? 0xEDB88320u : 0);
+            tab[i] = c;
+        }
+    return tab;
+}
+
+/* Прибавить к сумме слово w, младший байт первым. 1.8: один шаг таблицы на байт вместо восьми по биту — ROM
+ * проходит этот счёт дважды (запись и чтение обратно), по биту 2 МБ занимали 0,48 с за проход. */
 static uint32_t crc32_add(uint32_t c, uint32_t w)
 {
-    c = ~c;
-    for (int i = 0; i < 4; i++) {
-        c ^= (w >> (8 * i)) & 255;
-        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (c & 1 ? 0xedb88320u : 0);
-    }
+    const uint32_t *tab = crc32_table();
+    c = ~c ^ w;
+    for (int i = 0; i < 4; i++) c = tab[c & 255u] ^ (c >> 8);
     return ~c;
 }
 

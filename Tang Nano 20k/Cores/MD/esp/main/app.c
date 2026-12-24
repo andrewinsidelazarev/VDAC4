@@ -19,7 +19,7 @@
 #include "ps2_hid.h"
 #include "zm_app.h"
 
-#define APP_VERSION "1.7"
+#define APP_VERSION "1.9"
 #define MD_PERSONALITY 0x06u
 #define SILENCE_MS 1500u          /* плагин молчит дольше — Evo сбросилась: назад в слот 0 */
 
@@ -269,6 +269,7 @@ static int command(uint8_t cmd, const uint8_t *p, uint16_t n)
         if (cmd == 0x77 && rom_data && !rom_received && !rom_ready) rom_from_sd = 0;
         return r;
     }
+    if (cmd == 0x7a && n > 5) return rom_receive(cmd, p, n);   /* 1.8: порция DMA; короткая 0x7A — вопрос ниже */
     if (cmd == 0x7a) {
         /* 1.5: [1] — взять образ, который оставил экран ядер (COREMENU 0.2 принял его с карты Evo,
            рисуя ход; прошивка 0.1.123+, ABI 1.14). Ответ [1][возможности][1 — взят / 0]; бит 8 —
@@ -336,6 +337,18 @@ static void *snd_alloc(size_t n)
 }
 static void snd_release(void *p) { core->free(p); }
 
+/* Задача звука. 1.9: её стек — во внутренней памяти, как раньше; не нашлось цельного куска — в PSRAM. Синтезу так
+ * медленнее, но игра идёт, а прежде слой отказывался запускаться вовсе. Сначала — без флага: тогда прошивка ждёт до
+ * 0,25 с, пока освободится память только что остановленных задач и серверов (с флагом — всего 0,02 с).
+ * ABI minor 17 (ESP 0.1.152): раньше неё задаче со стеком в PSRAM опасно завершаться — см. zm_app.h. */
+static int sound_task(zm_task_fn fn, uint32_t stack, uint8_t prio, int8_t cpu)
+{
+    int r = core->task_start(fn, NULL, stack, prio, cpu);
+    if (r == ZM_NO_MEMORY && core->abi_minor >= 17)
+        r = core->task_start(fn, NULL, stack | ZM_TASK_STACK_PSRAM, prio, cpu);
+    return r;
+}
+
 static int start(const zm_core_t *c)
 {
     core = c;
@@ -364,13 +377,17 @@ static int start(const zm_core_t *c)
     session_live = 0;
     running = 1;
     worker_done = 0;
-    int r = c->task_start(worker, NULL, 8192, 3, 1);
+    /* 1.9 (24.12.2026, «not enough working RAM to start the core app»): слою нужно около 40 КБ внутренней памяти ESP —
+     * движок звука 17 КБ, ymfm 4 КБ, стеки 8 + 6 + 4 КБ, — и каждый кусок цельным, а свободно около 48 КБ, и они
+     * раздроблены. Задача worker (меню, загрузка ROM, клавиши) звук не считает, быстрая память ей не нужна, и flash ESP
+     * она не трогает: её 8 КБ — сразу в PSRAM (так работает и слой Amiga), внутренняя остаётся звуку. */
+    int r = c->task_start(worker, NULL, 8192u | (c->abi_minor >= 18 ? ZM_TASK_STACK_PSRAM | ZM_TASK_STACK_PSRAM_FIRST : 0u), 3, 1);
     if (r != ZM_OK) { worker_done = 1; running = 0; return r; }
     audio_done = 0;
-    r = c->task_start(audio_task, NULL, 6144, 4, 0);
+    r = sound_task(audio_task, 6144, 4, 0);
     if (r != ZM_OK) { audio_done = 1; running = 0; return r; }
     snd_helper_done = 0;
-    r = c->task_start(snd_helper, NULL, 4096, 1, 1);  /* половина YM — на ядре 1 рядом с loopTask */
+    r = sound_task(snd_helper, 4096, 1, 1);  /* половина YM — на ядре 1 рядом с loopTask */
     if (r != ZM_OK) { snd_helper_done = 1; running = 0; return r; }
     c->log("md: MD.ELF " APP_VERSION " ready");
     return ZM_OK;

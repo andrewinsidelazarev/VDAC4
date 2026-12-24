@@ -28,7 +28,7 @@
 #include "ps2_hid.h"
 #include "zm_app.h"
 
-#define APP_VERSION "0.11"
+#define APP_VERSION "0.12"
 #define C64_PERSONALITY 0x07u
 #define SILENCE_MS 1500u          /* плагин молчит дольше — Evo сбросилась: назад в слот 0 */
 #define R_JOYS     0x148u         /* LINK 52 */
@@ -268,6 +268,7 @@ static int command(uint8_t cmd, const uint8_t *p, uint16_t n)
     core->mutex_unlock(lock);
     if (cmd == 0x6E || cmd == 0x6F) return evo_command(cmd, p, n);
     if (cmd >= 0x77 && cmd <= 0x79) return rom_receive(cmd, p, n);
+    if (cmd == 0x7a && n > 5) return rom_receive(cmd, p, n);   /* 0.12: порция DMA; короткая 0x7A — вопрос ниже */
     if (cmd == 0x7a) {
         /* «возьми образ у экрана ядер»: файла с панели WC C64.ELF пока не берёт — возможностей ноль, не взят */
         const uint8_t caps[] = {1, 0, 0};
