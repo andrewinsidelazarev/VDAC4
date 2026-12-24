@@ -13,6 +13,7 @@
 #include "pc_cmos.h"
 #include "pc_sound.h"
 #include "pc_sb.h"
+#include "pc_net.h"
 
 typedef struct pc_link_io {
     void *ctx;
@@ -28,6 +29,7 @@ typedef struct pc_machine {
     pc_cmos_t cmos;
     pc_sound_t *snd;            // куда складывать звук (NULL — звука нет)
     pc_sb_t   sb;               // Sound Blaster и DMA
+    pc_net_t *net;              // сетевая карта (NULL — её нет, порты пустые)
     uint64_t  now8;             // время машины, единицы 8 мкс (развёрнуто из 24 бит регистра 5Bh)
     uint64_t  last_event;       // время последнего события звука: назад оно не идёт
     uint32_t  ctrl;             // слово управления (LINK 50h)
@@ -54,6 +56,9 @@ int pc_machine_ram_ready(pc_machine_t *m);
 void pc_machine_run(pc_machine_t *m, int run);
 // Подключить звук: snd уже подготовлен (pc_snd_init). Звать после pc_machine_init.
 void pc_machine_sound(pc_machine_t *m, pc_sound_t *snd);
+// Вставить сетевую карту: память под неё даёт вызвавший, mac — её адрес, tx получит кадры, которые шлёт ПК.
+// Звать после pc_machine_init. Принятые кадры отдавать pc_net_rx(m->net, …) из той же задачи, что зовёт pc_machine_poll.
+void pc_machine_net(pc_machine_t *m, pc_net_t *net, const uint8_t mac[6], void (*tx)(void *, const uint8_t *, int), void *tx_ctx);
 // Время машины сейчас (единицы 8 мкс от начала работы). Звать не реже раза в минуту: счётчик ядра — 24 бита.
 uint64_t pc_machine_time(pc_machine_t *m);
 // Один проход обслуживания: дочитать кольцо событий, ответить на «ожидание». Возвращает, сколько сделано.

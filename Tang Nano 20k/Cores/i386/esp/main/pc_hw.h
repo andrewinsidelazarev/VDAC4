@@ -24,6 +24,12 @@ typedef struct pc_hw {
     // Линия A20 от контроллера клавиатуры и сброс процессора ПК.
     void (*a20)(void *ctx, int on);
     void (*cpu_reset)(void *ctx);
+    // Сетевая карта. net_tab — слова таблицы портов целиком, вместе с режимами (PC_IO_WORD из pc_iotab.h), с порта port
+    // подряд. Остальное — её буфер порта данных, как у диска: положить слова, взять слова, начать блок (0 — бросить).
+    void (*net_tab)(void *ctx, uint16_t port, const uint32_t *entries, int count);
+    void (*net_put)(void *ctx, const uint16_t *words, int count);
+    void (*net_get)(void *ctx, uint16_t *words, int count);
+    void (*net_start)(void *ctx, int words);
 } pc_hw_t;
 
 // Носитель: образ жёсткого диска (секторы по 512 байт) или компакт-диска (по 2048). 0 — успех.

@@ -3,7 +3,7 @@
 import struct
 from pathlib import Path
 
-ROOT_WANTED = {'KERNEL.SYS', 'COMMAND.COM', 'FDCONFIG.SYS', 'FDAUTO.BAT', 'FREEDOS'}
+ROOT_WANTED = {'KERNEL.SYS', 'COMMAND.COM', 'FDCONFIG.SYS', 'FDAUTO.BAT', 'FREEDOS', 'DN'}
 
 
 class Disk:
@@ -55,8 +55,52 @@ class Disk:
         return out
 
 
-def check(source, made):
-    src = Disk(source).tree(only=ROOT_WANTED)
+def iso_tree(path):
+    """Файлы установочного компакт-диска (ISO 9660) своим кодом: всё из корня, кроме папки BOOT."""
+    d = Path(path).read_bytes()
+    assert d[16 * 2048:16 * 2048 + 6] == b'\x01CD001'
+    out = {}
+
+    def walk(lba, size, prefix):
+        at, end = lba * 2048, lba * 2048 + size
+        while at < end:
+            n = d[at]
+            if n == 0:
+                at = (at // 2048 + 1) * 2048
+                continue
+            name = d[at + 33:at + 33 + d[at + 32]]
+            if name not in (b'\0', b'\1'):
+                where, length = struct.unpack_from('<I', d, at + 2)[0], struct.unpack_from('<I', d, at + 10)[0]
+                text = name.split(b';')[0].decode('ascii')
+                y, mo, day, h, mi, s = d[at + 18:at + 24]
+                stamp = struct.pack('<HH', h << 11 | mi << 5 | s // 2, (y + 1900 - 1980) << 9 | mo << 5 | day)
+                if d[at + 25] & 2:
+                    if prefix or text != 'BOOT':
+                        walk(where, length, prefix + text + '/')
+                else:
+                    out[prefix + text] = (d[where * 2048:where * 2048 + length], b'\x20', stamp)
+            at += n
+    root = 16 * 2048 + 156
+    walk(struct.unpack_from('<I', d, root + 2)[0], struct.unpack_from('<I', d, root + 10)[0], '')
+    return out
+
+
+def check_iso(disc, made):
+    """Диски, поставленные с установочного компакт-диска: те же файлы до байта, FAT без лишнего."""
+    tree = iso_tree(disc)
+    # правки, без которых не ставится Windows (tools/himemx.py, tools/noswap.py): диск без них — брак
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+    import himemx
+    if himemx.fix(tree['FREEDOS/BIN/HIMEMX.EXE'][0]) is not None:
+        raise SystemExit(f'{disc}: HIMEMX.EXE без правки — Windows не поставится')
+    if 'FREEDOS/BIN/NOSWAP.COM' not in tree or b'\r\nNOSWAP\r\n' not in tree['FDAUTO.BAT'][0]:
+        raise SystemExit(f'{disc}: нет NOSWAP')
+    return check(None, made, tree, 'с компакт-диска')
+
+
+def check(source, made, src=None, what='DOS'):
+    src = src or Disk(source).tree(only=ROOT_WANTED)
     for path in made:
         d = Disk(path)
         if d.fat[0] != d.fat[1]:
@@ -69,5 +113,5 @@ def check(source, made):
             raise SystemExit(f'{path}: в FAT заняты лишние кластеры')
         if not 4085 <= d.clusters < 65525 or d.end > len(d.d):
             raise SystemExit(f'{path}: размер не для FAT16 — {d.clusters} кластеров')
-        print(f'  сверка {Path(path).name}: {len(new)} файлов DOS те же до байта, кластеров {d.clusters}, занято {len(busy)}')
+        print(f'  сверка {Path(path).name}: {len(new)} файлов {what} те же до байта, кластеров {d.clusters}, занято {len(busy)}')
     return True

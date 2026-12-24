@@ -4,6 +4,7 @@
 #   python sim/run_model.py [--cycles N] [--lat N] [--no-build] [--stage ПАПКА]
 #     --lat — через сколько тактов процессора «ESP» отвечает (1000 — 30 мкс)
 #     --rom speed — вместо тестового ПЗУ идёт секундомер (sim/rom/speed.S): тактов процессора на команду
+#     --rom page — отказ страницы посреди каждой команды (sim/rom/page.S): итог обязан совпасть с обычным
 #     --rom doom — секундомер циклов «как в игре» (sim/rom/doom.S): стена, пол, умножение, вызов функции
 # Загрузка настоящего BIOS с образа диска (файлы ПЗУ делает tools/make_roms.py):
 #   python sim/run_model.py --hdd ОБРАЗ [--bios ФАЙЛ] [--vga ФАЙЛ] [--keys «мс:код.код,…»] [--until ТЕКСТ]
@@ -28,7 +29,7 @@ ap.add_argument('--no-build', action='store_true')
 ap.add_argument('--model-only', action='store_true',
                 help='пересобрать только pc_model.cpp и устройства ESP; машина — из прошлой сборки (секунды, а не минуты)')
 ap.add_argument('--stage', type=Path, default=Path(r'E:\zx\cache\tmp\i386\model'))
-ap.add_argument('--rom', choices=['test', 'speed', 'doom'], default='test')
+ap.add_argument('--rom', choices=['test', 'speed', 'doom', 'page'], default='test')
 ap.add_argument('--dcache-bits', type=int, help='размер кэша данных для пробы: 9 — 8 КБ (как в ядре), 10 — 16 КБ')
 ap.add_argument('--icache-bits', type=int, help='размер кэша кода для пробы: 9 — 8 КБ (как в ядре), 10 — 16 КБ')
 ap.add_argument('--keep-src', action='store_true',
@@ -98,10 +99,11 @@ inc = tool / 'share/verilator/include'
 own = ['/nologo', '/EHsc', '/std:c++20', '/utf-8', '/O2', '/MD', '/DVL_TIME_CONTEXT', '/MP16', '/bigobj',
        '/I' + str(inc), '/I' + str(inc / 'vltstd'), '/Iobj', '/I' + str(ROOT / 'esp' / 'main'),
        '/I' + str(ROOT.parents[2] / 'ESP32 S3 Zero N8R8' / 'Firmware' / 'modules' / 'sdk' / 'include'),
-       str(SIM / 'pc_model.cpp'), *[str(ROOT / 'esp' / 'main' / f) for f in ('pc_ide.c', 'pc_kbc.c', 'pc_cmos.c', 'pc_opl.c', 'pc_sound.c', 'pc_sb.c')]]
+       str(SIM / 'pc_model.cpp'), *[str(ROOT / 'esp' / 'main' / f) for f in ('pc_ide.c', 'pc_kbc.c', 'pc_cmos.c', 'pc_opl.c', 'pc_sound.c', 'pc_sb.c', 'pc_net.c', 'pc_nat.c')],
+       str(SIM / 'win_net.cpp'), 'ws2_32.lib', 'iphlpapi.lib']
 if args.model_only:
     # машина уже собрана: её файлы .obj лежат в стадии, заново идут только наши четыре файла
-    keep = [str(f) for f in stage.glob('*.obj') if f.stem not in ('pc_model', 'pc_ide', 'pc_kbc', 'pc_cmos', 'pc_opl', 'pc_sound', 'pc_sb')]
+    keep = [str(f) for f in stage.glob('*.obj') if f.stem not in ('pc_model', 'pc_ide', 'pc_kbc', 'pc_cmos', 'pc_opl', 'pc_sound', 'pc_sb', 'pc_net', 'pc_nat', 'win_net')]
     (stage / 'compile.rsp').write_text(subprocess.list2cmdline(own + keep + ['/Fepc_model.exe']), encoding='utf-8')
     run([vc / 'bin/Hostx64/x64/cl.exe', '@compile.rsp'], 'compile.log', 7200)
 elif not args.no_build:
@@ -130,7 +132,7 @@ if args.hdd:
     command = [str(stage / 'pc_model.exe'), 'boot', str(out), str(args.cycles), str(args.lat), str(args.bios.resolve()),
                str(args.vga.resolve()), str(args.hdd.resolve()), args.keys] + ([args.until] if args.until else [])
 else:
-    command = [str(stage / 'pc_model.exe'), *(['speed'] if args.rom != 'test' else []), str(stage / f'{args.rom}.bin'),
+    command = [str(stage / 'pc_model.exe'), *(['speed'] if args.rom in ('speed', 'doom') else []), str(stage / f'{args.rom}.bin'),
                str(out), str(args.cycles), str(args.lat)]
 log_name = 'run.log' if args.rom == 'test' or args.hdd else f'run_{args.rom}.log'      # свой журнал: прогоны идут рядом
 p = subprocess.run(command, cwd=src, env=env, stdout=(stage / log_name).open('wb'), stderr=subprocess.STDOUT,

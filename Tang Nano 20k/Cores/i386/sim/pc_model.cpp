@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <deque>
 #include <vector>
 #include "Vpc_tb.h"
 #include "Vpc_tb_sdram_sim.h"
@@ -32,6 +33,8 @@ extern "C" {
 #include "pc_kbc.h"
 #include "pc_cmos.h"
 #include "pc_sb.h"
+#include "pc_net.h"
+#include "pc_nat.h"
 #include "pc_iotab.h"
 }
 
@@ -42,9 +45,10 @@ static double   hacc = 0;               // доля полупериода та�
 static int      lat = 1000;             // задержка ответа ESP, тактов процессора (1000 — 30 мкс)
 double sc_time_stamp() { return (double)halves; }
 
-// ------------------------------------------------------------------ кадр HDMI: 640x480 по сигналу de
+// ------------------------------------------------------------------ кадр машины по сигналу de: 640 точек в строке,
+// строк столько, сколько в режиме ПК (400, 350 или 480). До 1280x720 их растягивает pc_scaler.sv — он во второй модели.
 static std::vector<uint8_t> frame(640 * 480 * 3), shot(640 * 480 * 3);
-static int px = 0, frames = 0, shot_frames = -1;
+static int px = 0, frames = 0, shot_frames = -1, shot_lines = 480;
 static bool vs_prev = true, hclk_prev = false;
 static void pixel() {
     if (top->de && px < 640 * 480) {
@@ -52,19 +56,19 @@ static void pixel() {
         px++;
     }
     if (vs_prev && !top->vs) {          // начало кадрового импульса: кадр закончен
-        if (px == 640 * 480) { shot = frame; shot_frames = frames; }
+        if (px == 640 * 400 || px == 640 * 350 || px == 640 * 480) { shot = frame; shot_frames = frames; shot_lines = px / 640; }
         frames++; px = 0;
     }
     vs_prev = top->vs;
 }
 
-// Полупериод clk2: фронт (rise) или спад. clk — вдвое медленнее, фронты совпадают. Такт пикселей 25,2 МГц
-// идёт сам по себе: его полупериод — 2,619 полупериода clk2.
+// Полупериод clk2: фронт (rise) или спад. clk — вдвое медленнее, фронты совпадают. Такт, в котором машина рисует
+// строки (37,125 МГц), идёт сам по себе: его полупериод — 1,778 полупериода clk2.
 static void half(bool rise) {
     if (rise) top->clk = (halves / 2) % 2 == 0;
     top->clk2 = rise;
     hacc += 1.0;
-    if (hacc >= 2.619) { hacc -= 2.619; top->hclk = !top->hclk; }
+    if (hacc >= 1.7777) { hacc -= 1.7777; top->hclk = !top->hclk; }
     top->eval();
     if (top->hclk && !hclk_prev) pixel();
     hclk_prev = top->hclk;
@@ -219,7 +223,29 @@ static void debug_ports() {
     }
 }
 // Такт процессора: входы, выставленные перед вызовом, действуют на его первом фронте.
-static void clk_cycle() { half(true); half(false); half(true); half(false); cycles++; if (boot || speed) debug_ports(); }
+// Счёт обращений к SDRAM (24.12.2026). Каждое обращение сейчас открывает строку микросхемы (ACTIVE) и закрывает её.
+// Считаем, сколько обращений попало бы в уже открытую строку, если строки не закрывать: «по банкам» — у каждого из
+// четырёх банков микросхемы своя открытая строка (банк — биты адреса 22:21, как сейчас); «вперемежку» — банк берётся
+// из битов 11:10 адреса, так что четыре соседних килобайта лежат в разных банках.
+static struct { uint64_t rd, wr, ref, words, hit_bank, hit_mix, from = 0; uint32_t row_bank[4], row_mix[4]; bool on = false; } ram_st;
+static void ram_stat() {
+    if (top->dbg_mref) { ram_st.ref++; for (int i = 0; i < 4; i++) ram_st.row_bank[i] = ram_st.row_mix[i] = ~0u; }   // регенерация закрывает все строки
+    if (!top->dbg_mrd && !top->dbg_mwr) return;
+    const uint32_t a = top->dbg_maddr;
+    if (top->dbg_mrd) { ram_st.rd++; ram_st.words += top->dbg_mwords; } else { ram_st.wr++; ram_st.words++; }
+    const uint32_t b1 = a >> 21 & 3, r1 = a >> 10, b2 = a >> 10 & 3, r2 = a >> 12;
+    if (ram_st.row_bank[b1] == r1) ram_st.hit_bank++; else ram_st.row_bank[b1] = r1;
+    if (ram_st.row_mix[b2] == r2) ram_st.hit_mix++; else ram_st.row_mix[b2] = r2;
+}
+static void ram_report() {
+    const double ms = (cycles - ram_st.from) / 33000.0; const uint64_t n = ram_st.rd + ram_st.wr;
+    if (!n || ms <= 0) return;
+    printf("SDRAM за %.1f мс: обращений %llu (%.2f млн/с): чтений %llu, записей %llu, слов %llu; регенераций %llu\n", ms,
+           (unsigned long long)n, n / ms / 1000.0, (unsigned long long)ram_st.rd, (unsigned long long)ram_st.wr, (unsigned long long)ram_st.words, (unsigned long long)ram_st.ref);
+    printf("  в открытую строку попало бы: по банкам %.1f %% (открытий строк %.2f млн/с), вперемежку %.1f %% (%.2f млн/с)\n",
+           100.0 * ram_st.hit_bank / n, (n - ram_st.hit_bank) / ms / 1000.0, 100.0 * ram_st.hit_mix / n, (n - ram_st.hit_mix) / ms / 1000.0);
+}
+static void clk_cycle() { half(true); half(false); half(true); half(false); cycles++; debug_ports(); ram_stat(); }
 
 // ------------------------------------------------------------------ «ESP»: связи pc_core
 static void tab_write(uint16_t port, uint32_t word) {
@@ -285,6 +311,37 @@ static void hw_buf_put(void *, const uint16_t *w, int n) {
 static void hw_buf_get(void *, uint16_t *w, int n) { for (int i = 0; i < n; i++) w[i] = buf_read(i); }
 static void hw_buf_start(void *, int words, uint8_t end) {
     top->buf_ctl_we = 1; top->buf_ctl_d = 1u << 24 | (uint32_t)end << 16 | (uint32_t)words; clk_cycle(); top->buf_ctl_we = 0;
+}
+
+// Сетевая карта и её буфер в ПЛИС. Кадры: в прогоне тестового ПЗУ — обратно в карту («эхо»), в режиме загрузки с
+// PC_MODEL_NET=1 — в настоящую сеть через pc_nat.c и сокеты Windows (win_net.cpp).
+static void hw_net_tab(void *, uint16_t port, const uint32_t *e, int n) { for (int i = 0; i < n; i++) tab_write((uint16_t)(port + i), e[i]); }
+static void hw_net_put(void *, const uint16_t *w, int n) {
+    for (int i = 0; i < n; i++) { top->net_mem_we = 1; top->buf_mem_wa = i; top->buf_mem_wd = w[i]; clk_cycle(); }
+    top->net_mem_we = 0;
+}
+static void hw_net_get(void *, uint16_t *w, int n) {
+    for (int i = 0; i < n; i++) { top->buf_ra = i; top->link_rclk = 1; top->eval(); top->link_rclk = 0; top->eval(); w[i] = top->net_rd; }
+}
+static void hw_net_start(void *, int words) { top->net_ctl_we = 1; top->buf_ctl_d = 1u << 24 | (uint32_t)words; clk_cycle(); top->net_ctl_we = 0; }
+pc_nat_host_t win_net(uint32_t (*millis)(void *), int (*room)(void *), void (*frame)(void *, const uint8_t *, int));
+static pc_net_t net; static pc_nat_t nat; static bool net_on = false, net_nat = false; static std::deque<std::vector<uint8_t>> net_in;
+static uint32_t net_ms(void *) { return (uint32_t)(cycles / 33000); }
+static int net_room(void *) { return 16 - (int)net_in.size(); }
+static void net_frame(void *, const uint8_t *f, int n) { net_in.emplace_back(f, f + n); printf("  кадр к ПК: %d байт  (%.1f мс)\n", n, cycles / 33000.0); }
+static void net_tx(void *, const uint8_t *f, int n) {
+    printf("  кадр от ПК: %d байт  (%.1f мс)\n", n, cycles / 33000.0);
+    if (net_nat) pc_nat_guest(&nat, f, n); else net_in.emplace_back(f, f + n);
+}
+static void net_init(const pc_hw_t *hw, bool real) {
+    static const uint8_t mac[6] = {0x02, 0x56, 0x44, 0x34, 0x86, 0x01};
+    static uint8_t mem[PC_NAT_TCP * (PC_NAT_OUT + PC_NAT_IN)];
+    net_on = true; net_nat = real;
+    if (real) { const pc_nat_host_t h = win_net(net_ms, net_room, net_frame); pc_nat_init(&nat, &h, mem); }
+    pc_net_init(&net, hw, mac, net_tx, nullptr);
+}
+static void net_service() {                             // принятые кадры — в кольцо карты, пока есть место
+    while (!net_in.empty() && pc_net_room(&net, (int)net_in.front().size())) { pc_net_rx(&net, net_in.front().data(), (int)net_in.front().size()); net_in.pop_front(); }
 }
 
 static pc_kbc_t kbc;
@@ -391,7 +448,8 @@ static void event(uint32_t ev) {
         pc_cmos_write(&cmos, data);
     }
     else if (kind == 0 && ((port >= 0x1f1 && port <= 0x1f7) || port == 0x3f6)) pc_ide_write(&ide, port, data);
-    else if (kind == 2) pc_ide_block_done(&ide, data & 1);
+    else if (kind == 2) { if (port == 0x1f0) pc_ide_block_done(&ide, data & 1); else pc_net_block_done(&net, data & 1); }
+    else if (kind == 0 && net_on && pc_net_owns((uint16_t)port)) pc_net_write(&net, (uint16_t)port, (uint8_t)data);
     else if (kind == 0 && pc_sb_owns((uint16_t)port)) { sound_log("запись", port, data); pc_sb_write(&sb, now8(), (uint16_t)port, (uint8_t)data); }
     else if (kind == 0) {
         if (port == 0x388 || port == 0x389 || (port >= 0x220 && port <= 0x229) || port == 0x61 || port == 0x42 || port == 0x43) sound_log("запись", port, data);
@@ -406,6 +464,7 @@ static void service() {
         const uint32_t irqs = sb.irqs;
         if (sb.playing) pc_sb_run(&sb, now8());
         if (sb.irqs != irqs) sound_log("прерывание", 0x22e, (int)(sb.irqs & 255));
+        if (net_nat) pc_nat_poll(&nat);
         if (snd_raw) sound_write();
         else { snd.ev_r = snd.ev_w; snd.dac_r = snd.dac_w; }     // звук никто не слушает
         if (mouse_next < mouse.size() && cycles >= mouse[mouse_next].at && pc_kbc_mouse_ready(&kbc)) {
@@ -414,6 +473,7 @@ static void service() {
             pc_kbc_mouse(&kbc, e.dx, e.dy, e.buttons);
         }
     }
+    if (net_on && !net_in.empty()) net_service();
     if (top->ring_rp == top->ring_wp && !(top->wait_word >> 31)) return;
     for (int i = 0; i < lat; i++) clk_cycle();                   // ESP заметила не сразу
     while (top->ring_rp != top->ring_wp) {
@@ -431,7 +491,9 @@ static void service() {
         if (wr && (port == 0x60 || port == 0x64)) pc_kbc_write(&kbc, port, w & 0xff);
         if (pc_sb_owns((uint16_t)port)) { if (wr) pc_sb_write(&sb, now8(), (uint16_t)port, (uint8_t)w); else resp = pc_sb_read(&sb, (uint16_t)port); sound_log(wr ? "запись" : "чтение", port, wr ? w & 255 : resp); }
         if (wr && port == 0x1f6) { task[6] = (uint8_t)w; pc_ide_select(&ide, w & 0xff); }
-        if (!pc_sb_owns((uint16_t)port) && !((!wr && (port == 0x71 || port == 0x60)) || (wr && (port == 0x60 || port == 0x64 || port == 0x1f6)))) {
+        const bool to_net = net_on && pc_net_owns((uint16_t)port);
+        if (to_net) { if (wr) pc_net_write(&net, (uint16_t)port, (uint8_t)w); else resp = pc_net_read(&net, (uint16_t)port); }
+        if (!to_net && !pc_sb_owns((uint16_t)port) && !((!wr && (port == 0x71 || port == 0x60)) || (wr && (port == 0x60 || port == 0x64 || port == 0x1f6)))) {
             if (boot && unknown_waits < 40)
                 printf("  ожидание без устройства: %s порта %03Xh  (%.1f мс)\n", wr ? "запись" : "чтение", port, cycles / 33000.0);
             unknown_waits++;
@@ -489,9 +551,41 @@ static void save_frame(const char *out_dir, int index) {
     char name[512];
     snprintf(name, sizeof name, "%s/boot_%03d.ppm", out_dir, index);
     FILE *o = fopen(name, "wb");
-    if (o) { fprintf(o, "P6\n640 480\n255\n"); fwrite(shot.data(), 1, shot.size(), o); fclose(o); }
+    if (o) { fprintf(o, "P6\n640 %d\n255\n", shot_lines); fwrite(shot.data(), 1, 640 * 3 * shot_lines, o); fclose(o); }
 }
 struct key_event { uint64_t at; std::vector<uint8_t> codes; };
+
+// ------------------------------------------------------------------ старт с середины
+// PC_MODEL_SNAP=ФАЙЛ — снимок быстрого эмулятора (pc_fast.cpp, snap=): память, экран, таблица портов и устройства. Модель идёт в
+// сто раз медленнее платы, поэтому к нужной минуте работы ПК её приводит эмулятор, а схему проверяем уже с этого места.
+// Регистры процессора загрузит программа из снимка (sim/rom/snap.S): на неё указывает вектор сброса.
+static void snap_load(const char *path, std::vector<uint8_t> &disk) {
+    FILE *f = fopen(path, "rb");
+    uint32_t head[8];
+    if (!f || fread(head, 4, 8, f) != 8 || head[0] != 0x50414E53 || head[1] != sizeof ide || head[2] != sizeof kbc || head[3] != sizeof cmos) {
+        printf("снимок %s не подходит\n", path); exit(2);
+    }
+    auto &mem = top->__PVT__pc_tb__DOT__chip->mem;
+    std::vector<uint32_t> ram(8 * 1024 * 1024 / 4), planes(65536), tab(1024);
+    static pc_ide_t i2; static pc_kbc_t k2; static pc_cmos_t c2;
+    bool ok = fread(ram.data(), 4, ram.size(), f) == ram.size() && fread(planes.data(), 4, 65536, f) == 65536 && fread(tab.data(), 4, 1024, f) == 1024 &&
+              fread(&i2, sizeof i2, 1, f) == 1 && fread(&k2, sizeof k2, 1, f) == 1 && fread(&c2, sizeof c2, 1, f) == 1;
+    for (uint32_t i = 0; i < 0x780000 / 4; i++) mem[i] = ram[i];
+    for (uint32_t i = 0; i < 65536; i++) mem[0x780000 / 4 + i] = planes[i];         // плоскости экрана — последние 512 КБ микросхемы
+    i2.hw = ide.hw; k2.hw = kbc.hw; c2.now = cmos.now; c2.ctx = cmos.ctx;
+    for (int i = 0; i < 2; i++) i2.unit[i].blk = ide.unit[i].blk;
+    ide = i2; kbc = k2; cmos = c2;
+    for (uint32_t i = 0; i < head[4] && ok; i++) {
+        uint32_t lba;
+        ok = fread(&lba, 4, 1, f) == 1 && fread(disk.data() + (size_t)lba * 512, 512, 1, f) == 1;
+    }
+    fclose(f);
+    if (!ok) { printf("снимок %s оборван\n", path); exit(2); }
+    for (int i = 0; i < 1024; i++) tab_write((uint16_t)i, tab[i]);
+    top->kbc_a20 = head[5] != 0;
+    hw_status(nullptr, (uint8_t)head[6]);
+    printf("снимок %s: изменённых секторов %u\n", path, head[4]);
+}
 
 // pc_model boot ПАПКА ТАКТОВ ЗАДЕРЖКА BIOS VGABIOS ДИСК [КЛАВИШИ [ДО_ТЕКСТА]]
 //   КЛАВИШИ — «мс:код.код,мс:код…» (коды набора 2, шестнадцатеричные), «-» — без клавиш;
@@ -528,6 +622,7 @@ static int main_boot(int argc, char **argv) {
     boot = true;
     io_stat = getenv("PC_MODEL_IO") != nullptr;
     prof = getenv("PC_MODEL_PROF") != nullptr;
+    const int max_faults = getenv("PC_MODEL_DUMP") ? INT32_MAX : getenv("PC_MODEL_FAULTS") ? atoi(getenv("PC_MODEL_FAULTS")) : 500;     // при проверке процессора отказы — часть опытов
     const int max_frames = getenv("PC_MODEL_FRAMES") ? atoi(getenv("PC_MODEL_FRAMES")) : 0;     // хватит стольких кадров
     top = new Vpc_tb;
 
@@ -556,7 +651,7 @@ static int main_boot(int argc, char **argv) {
            cycles / 33000.0, back[4], back[4] == want ? "верно" : "НЕВЕРНО");
     if (back[4] != want) return 2;
 
-    const pc_hw_t hw = {nullptr, hw_tab_set, hw_irq, hw_irq_drop, hw_status, hw_buf_put, hw_buf_get, hw_buf_start, hw_a20, hw_cpu_reset};
+    const pc_hw_t hw = {nullptr, hw_tab_set, hw_irq, hw_irq_drop, hw_status, hw_buf_put, hw_buf_get, hw_buf_start, hw_a20, hw_cpu_reset, hw_net_tab, hw_net_put, hw_net_get, hw_net_start};
     const pc_blk_t blk = {nullptr, (uint32_t)(hdd.size() / 512), hdd_read, hdd_write};
     pc_ide_init(&ide, &hw);
     pc_ide_attach(&ide, 0, PC_IDE_DISK, &blk);
@@ -574,11 +669,14 @@ static int main_boot(int argc, char **argv) {
     pc_kbc_init(&kbc, &hw);
     pc_kbc_reset(&kbc);
     sound_init();
+    if (const char *v = getenv("PC_MODEL_NET")) if (*v == '1') net_init(&hw, true);
     pc_cmos_init(&cmos, hw_now, nullptr, 7680, 1);
     printf("диск: %u секторов (%.1f МБ); ответ ESP через %d тактов\n", blk.sectors, hdd.size() / 1048576.0, lat);
     fflush(stdout);
 
+    if (const char *snap = getenv("PC_MODEL_SNAP")) snap_load(snap, hdd);
     const uint64_t t_run = cycles;
+    ram_st = decltype(ram_st){}; ram_st.from = cycles;          // счёт обращений к SDRAM — от пуска процессора
     top->esp_run = 1;
     uint64_t next = cycles + 4125000, stop_at = 0;                // отчёт — каждые 125 мс машины
     std::string text_prev;
@@ -608,7 +706,11 @@ static int main_boot(int argc, char **argv) {
             printf("  ПК перезапущен  (%.1f мс)\n", cycles / 33000.0); fflush(stdout);
             text_prev.clear();
         }
-        if (faults > 500) { printf("СТОП: процессор зациклился на отказах (их уже %d)\n", faults); break; }
+        if (post_last == 0xaa && !stop_at && getenv("PC_MODEL_DUMP")) {       // проверка процессора кончилась (tests/cpu/cpu_random.py)
+            stop_at = cycles + 2000; result = 1;
+        }
+        if (faults > max_faults) {             // Windows на отказах работает: ей предел задают ключом PC_MODEL_FAULTS
+            printf("СТОП: процессор зациклился на отказах (их уже %d)\n", faults); break; }
         if (key_next < keys.size() && cycles - t_run >= keys[key_next].at) {
             printf("  клавиша: %zu байт  (%.1f мс)\n", keys[key_next].codes.size(), cycles / 33000.0);
             pc_kbc_key(&kbc, keys[key_next].codes.data(), (int)keys[key_next].codes.size());
@@ -636,7 +738,12 @@ static int main_boot(int argc, char **argv) {
         if (++report_count % 16 == 0 && shot_frames >= 0 && shot != shot_prev && shots < 200) { save_frame(out_dir, shots++); shot_prev = shot; }
         fflush(stdout);
     }
+    if (const char *p = getenv("PC_MODEL_DUMP")) if (result == 1) {              // вся память ПК — в файл
+        auto &mem = top->__PVT__pc_tb__DOT__chip->mem;
+        if (FILE *f = fopen(p, "wb")) { fwrite(&mem[0], 4, 0x780000 / 4, f); fclose(f); }
+    }
     if (shot_frames >= 0 && shot != shot_prev) save_frame(out_dir, shots++);
+    ram_report();
     printf("от пуска процессора %.0f мс; событий кольца %d, ожиданий %d (в среднем %.0f тактов, без устройства %d)\n",
            (cycles - t_run) / 33000.0, events, waits, waits ? (double)wait_cycles / waits : 0.0, unknown_waits);
     printf("секторов диска прочитано %d, записано %d, прерываний диска %d; A20 от клавиатуры менялась %d раз, сбросов %d\n",
@@ -766,7 +873,7 @@ int main(int argc, char **argv) {
 
     // диск: сектор 0 — слова 3i+1 (их сумму сверяет ПЗУ)
     for (int i = 0; i < 64 * 256; i++) { const uint16_t w = (uint16_t)(i * 3 + 1); disk[2 * i] = w & 0xff; disk[2 * i + 1] = w >> 8; }
-    const pc_hw_t hw = {nullptr, hw_tab_set, hw_irq, hw_irq_drop, hw_status, hw_buf_put, hw_buf_get, hw_buf_start, hw_a20, hw_cpu_reset};
+    const pc_hw_t hw = {nullptr, hw_tab_set, hw_irq, hw_irq_drop, hw_status, hw_buf_put, hw_buf_get, hw_buf_start, hw_a20, hw_cpu_reset, hw_net_tab, hw_net_put, hw_net_get, hw_net_start};
     const pc_blk_t blk = {nullptr, 64, blk_read, blk_write};
     pc_ide_init(&ide, &hw);
     pc_ide_attach(&ide, 0, PC_IDE_DISK, &blk);
@@ -774,6 +881,7 @@ int main(int argc, char **argv) {
     pc_kbc_init(&kbc, &hw);
     pc_kbc_reset(&kbc);
     sound_init();
+    net_init(&hw, false);
     pc_cmos_init(&cmos, hw_now, nullptr, 7680, 1);
 
     // пуск процессора
@@ -811,7 +919,7 @@ int main(int argc, char **argv) {
         char name[512];
         snprintf(name, sizeof name, "%s/frame.ppm", out_dir);
         FILE *o = fopen(name, "wb");
-        if (o) { fprintf(o, "P6\n640 480\n255\n"); fwrite(shot.data(), 1, shot.size(), o); fclose(o); }
+        if (o) { fprintf(o, "P6\n640 %d\n255\n", shot_lines); fwrite(shot.data(), 1, 640 * 3 * shot_lines, o); fclose(o); }
     }
     if (speed) {
         speed_report();

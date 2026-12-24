@@ -22,8 +22,11 @@
 //       чтение — номер последней выполненной. Чтение из памяти идёт пачками по 8 слов.
 //   5A  мост памяти, состояние (чтение): [1] команда отвергнута, [0] занят
 //   5B  время (чтение): 24 бита, единица 8 мкс — по нему ESP разворачивает метки событий
+//   5C  буфер сетевой карты (запись) — управление вторым pc_blkbuf, как 56 у диска
 // Окна: 1000h…13FFh — таблица портов (запись); 1400h…15FFh — буфер моста памяти, 512 слов;
-//       1800h…19FFh — кольцо событий (чтение); 1C00h…1FFFh — буфер диска, 1024 слова по 16 бит.
+//       1800h…19FFh — кольцо событий (чтение); 1C00h…1FFFh — буфер диска, 1024 слова по 16 бит;
+//       буфер сетевой карты, 1024 слова по 16 бит: запись — 2000h…23FFh, чтение — 1000h…13FFh (адрес чтения
+//       короче адреса записи на 5 бит, а таблицу портов, что лежит по 1000h, читать незачем).
 `default_nettype none
 module pc_link (
     input  wire        sck, cs_n,
@@ -53,6 +56,8 @@ module pc_link (
     output reg  [15:0] esp_irq_drop = 16'd0,
     input  wire        ram_ready,
     input  wire        video_locked,
+    input  wire        video_lost,         // 1 — LOCK ФАПЧ HDMI хоть раз пропадал после включения
+    input  wire        sys_lost,           // 1 — то же у ФАПЧ процессора и памяти
     // диспетчер портов
     output wire        tab_we,
     output wire [9:0]  tab_wa,
@@ -76,6 +81,10 @@ module pc_link (
     output wire [9:0]  buf_ra,
     input  wire [15:0] buf_rd,
     input  wire [31:0] buf_state,
+    // буфер сетевой карты: данные, адрес и номер слова — общие с буфером диска
+    output wire        net_ctl_we,
+    output wire        net_mem_we,
+    input  wire [15:0] net_rd,
     // мост памяти
     output reg         dma_req = 1'b0,
     output reg         dma_wr = 1'b0,
@@ -119,6 +128,8 @@ module pc_link (
     assign buf_mem_wa = wr_addr[9:0];
     assign buf_mem_wd = wr_data[15:0];
     assign buf_ra     = rd_addr[9:0];
+    assign net_ctl_we = wr_stb && wr_addr == 18'h5c;
+    assign net_mem_we = wr_stb && wr_addr[17:10] == 8'h08;
 
     // ---------------------------------------------------------------- регистры
     reg [31:0] scratch = 32'd0;
@@ -170,9 +181,20 @@ module pc_link (
     wire       link_bw = wr_stb && wr_addr >= 18'h1400 && wr_addr < 18'h1600 && !br_busy;
     wire       fsm_bw  = br_st == 3'd2 && dma_done;
     // Один порт памяти на запись и чтение автомата (в такт записи чтения нет), второй — чтение ESP.
-    wire [8:0] b_addr = link_bw ? wr_addr[8:0] : br_idx[8:0];
+    // Запись идёт из регистров, тактом позже (23.12.2026): прямой путь «слово SDRAM → блочная память» через выборку,
+    // разрешение и адрес портил данные в ядрах Next и Amiga при чистом отчёте о времени. Через этот буфер ESP берёт
+    // из памяти ПК цифровой звук (Sound Blaster). Читает она его после конца команды — слово уже на месте.
+    reg        bw_we = 1'b0;
+    reg [8:0]  bw_addr = 9'd0;
+    reg [31:0] bw_data = 32'd0;
     always @(posedge clk) begin
-        if (link_bw || fsm_bw) bbuf[b_addr] <= link_bw ? wr_data : mem_word;
+        bw_we   <= link_bw || fsm_bw;
+        bw_addr <= link_bw ? wr_addr[8:0] : br_idx[8:0];
+        bw_data <= link_bw ? wr_data : mem_word;
+    end
+    wire [8:0] b_addr = bw_we ? bw_addr : br_idx[8:0];
+    always @(posedge clk) begin
+        if (bw_we) bbuf[b_addr] <= bw_data;
         else bq <= bbuf[b_addr];
     end
     always @(posedge sck) bbuf_host <= bbuf[rd_addr[8:0]];
@@ -225,10 +247,11 @@ module pc_link (
         if      (rd_addr >= 13'h1c00)                      rd_data = {16'd0, buf_rd};
         else if (rd_addr >= 13'h1800 && rd_addr < 13'h1a00) rd_data = ring_rd;
         else if (rd_addr >= 13'h1400 && rd_addr < 13'h1600) rd_data = bbuf_host;
+        else if (rd_addr >= 13'h1000 && rd_addr < 13'h1400) rd_data = {16'd0, net_rd};
         else if (rd_addr >= 13'h0800 && rd_addr < 13'h0a00) rd_data = sd_rx_q;
         else case (rd_addr)
             13'h00: rd_data = 32'h56444334;
-            13'h01: rd_data = 32'h08010001;        // ПК 386 (личность 08), ядро 0.1
+            13'h01: rd_data = 32'h08050000;        // ПК 386 (личность 08), ядро 0.5: кадр 1280x720; прямой вход 27 МГц — у ФАПЧ HDMI
             13'h02: rd_data = {30'b0, boot_req, 1'b0};
             13'h0a: rd_data = 32'd33000;
             13'h0f: rd_data = scratch;
@@ -240,7 +263,7 @@ module pc_link (
             13'h40: rd_data = sd_ctrl_rd;
             13'h41: rd_data = sd_ptr_rd;
             13'h42: rd_data = sd_stat;
-            13'h50: rd_data = {1'b0, ram_ready, lock_s[1], 26'd0, video_enabled, kbc_a20, esp_run};
+            13'h50: rd_data = {1'b0, ram_ready, lock_s[1], video_lost, sys_lost, 24'd0, video_enabled, kbc_a20, esp_run};
             13'h51: rd_data = {wait_word[31], ram_ready, br_busy, buf_state[31], 3'b0, ring_wp, 7'b0, ring_rp};
             13'h52: rd_data = wait_word;
             13'h54: rd_data = {7'b0, ring_wp, 7'b0, ring_rp};

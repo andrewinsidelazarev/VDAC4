@@ -9,8 +9,8 @@ foreach f {z386_pkg.sv alu.sv alu_alt.sv biu.sv decoder.sv dsp_mul.sv l1_cache.s
            nano_vga_regs.sv nano_video.sv nano_pit0.sv nano_pic.sv nano_audio.sv pc_core.sv} {
     add_file $f
 }
-# своё: диспетчер портов, память, LINK, обвязка VDAC4
-foreach f {pc_iodisp.sv pc_sdram.sv pc_opl_stub.sv nes_osd_font.sv pc_osd.sv tmds_encoder.sv hdmi_tx.sv next_qspi.sv fb_sdspi.sv pc_link.sv
+# своё: диспетчер портов, память, LINK, растяжка картинки до 720p, обвязка VDAC4
+foreach f {pc_iodisp.sv pc_sdram.sv pc_opl_stub.sv nes_osd_font.sv pc_osd.sv pc_scaler.sv tmds_encoder.sv hdmi_tx.sv next_qspi.sv fb_sdspi.sv pc_link.sv
            cp_spi.sv next_cp.sv next_evo_reset.sv pc_pll.v pc_pll_hdmi.v pc_vdac4.sv pcVdac4.cst pcVdac4.sdc} {
     add_file $f
 }
@@ -28,7 +28,7 @@ set_option -use_sspi_as_gpio 1
 set_option -user_code 0x56443408
 set_option -multi_boot 1
 set_option -place_option 1
-set_option -route_option 2
+set_option -route_option 0
 set_option -correct_hold_violation 1
 set_option -gen_text_timing_rpt 1
 # задержки цепей и ячеек после разводки: по ним tools/sdram_pins.py считает запасы на выводах памяти

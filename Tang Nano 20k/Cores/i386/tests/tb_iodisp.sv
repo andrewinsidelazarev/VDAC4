@@ -25,8 +25,8 @@ module tb_iodisp;
     wire [31:0] loc_wdata;
     reg  [31:0] loc_rdata = 32'hffffffff;
     // буфер диска
-    wire        buf_stb, buf_wr, buf_last, disk_cmd;
-    wire [15:0] buf_wdata, buf_rdata;
+    wire        buf_stb, buf_wr, buf_sel, disk_last, net_last, disk_cmd;
+    wire [15:0] buf_wdata, disk_rdata, net_rdata;
     wire [7:0]  disk_status;
     // сторона ESP
     reg         tab_we = 0;
@@ -39,29 +39,36 @@ module tb_iodisp;
     reg  [7:0]  resp_data = 0;
     wire [23:0] now;
     reg         ctl_we = 0, st_we = 0, mem_we = 0;
+    reg         net_ctl_we = 0, net_mem_we = 0;      // буфер сетевой карты
     reg  [31:0] ctl_d = 0;
     reg  [7:0]  st_d = 0;
     reg  [9:0]  mem_wa = 0, mem_ra = 0;
     reg  [15:0] mem_wd = 0;
-    wire [15:0] mem_rd;
-    wire [31:0] state_word;
+    wire [15:0] mem_rd, net_rd;
+    wire [31:0] state_word, net_state;
 
     pc_iodisp #(.TABLE_HEX("zero_tab.hex"), .TICK_DIV(4)) dut (
         .clk(clk), .rst_n(rst_n), .cpu_rst_n(cpu_rst_n), .req(req), .ack(ack), .req_wr(req_wr), .req_port(req_port), .req_be(req_be),
         .req_wdata(req_wdata), .fin(fin), .rdata(rdata),
         .loc_stb(loc_stb), .loc_wr(loc_wr), .loc_dev(loc_dev), .loc_port(loc_port), .loc_be(loc_be),
         .loc_wdata(loc_wdata), .loc_rdata(loc_rdata),
-        .buf_stb(buf_stb), .buf_wr(buf_wr), .buf_wdata(buf_wdata), .buf_rdata(buf_rdata), .buf_last(buf_last),
+        .buf_stb(buf_stb), .buf_wr(buf_wr), .buf_wdata(buf_wdata), .buf_sel(buf_sel), .buf_wait(buf_sel && !net_state[31]),
+        .buf_rdata(buf_sel ? net_rdata : disk_rdata), .buf_last(buf_sel ? net_last : disk_last),
         .disk_status(disk_status), .disk_cmd(disk_cmd),
         .tab_we(tab_we), .tab_wa(tab_wa), .tab_wd(tab_wd),
         .ring_rclk(rclk), .ring_ra(ring_ra), .ring_rd(ring_rd), .ring_wp(ring_wp), .ring_rp(ring_rp),
         .wait_word(wait_word), .resp_stb(resp_stb), .resp_data(resp_data), .now(now));
     pc_blkbuf buf0 (
-        .clk(clk), .rst_n(rst_n), .stb(buf_stb), .wr(buf_wr), .wdata(buf_wdata), .rdata(buf_rdata), .last(buf_last),
+        .clk(clk), .rst_n(rst_n), .stb(buf_stb && !buf_sel), .wr(buf_wr), .wdata(buf_wdata), .rdata(disk_rdata), .last(disk_last),
         .cmd(disk_cmd), .status(disk_status),
         .ctl_we(ctl_we), .ctl_d(ctl_d), .st_we(st_we), .st_d(st_d),
         .mem_we(mem_we), .mem_wa(mem_wa), .mem_wd(mem_wd), .mem_rclk(rclk), .mem_ra(mem_ra), .mem_rd(mem_rd),
         .state_word(state_word));
+    pc_blkbuf buf1 (
+        .clk(clk), .rst_n(rst_n), .stb(buf_stb && buf_sel), .wr(buf_wr), .wdata(buf_wdata), .rdata(net_rdata), .last(net_last),
+        .cmd(1'b0), .status(), .ctl_we(net_ctl_we), .ctl_d(ctl_d), .st_we(1'b0), .st_d(8'd0),
+        .mem_we(net_mem_we), .mem_wa(mem_wa), .mem_wd(mem_wd), .mem_rclk(rclk), .mem_ra(mem_ra), .mem_rd(net_rd),
+        .state_word(net_state));
 
     integer errors = 0, checks = 0;
     task check(input [255:0] what, input [31:0] got, input [31:0] want);
@@ -123,16 +130,29 @@ module tb_iodisp;
         begin @(posedge clk); #1; st_we = 1; st_d = s; @(posedge clk); #1; st_we = 0; end
     endtask
 
+    task net_mem(input [9:0] a, input [15:0] d);
+        begin @(posedge clk); #1; net_mem_we = 1; mem_wa = a; mem_wd = d; @(posedge clk); #1; net_mem_we = 0; end
+    endtask
+    task net_ctl(input [10:0] len);
+        begin @(posedge clk); #1; net_ctl_we = 1; ctl_d = {7'd0, 1'b1, 8'd0, 5'd0, len}; @(posedge clk); #1; net_ctl_we = 0; end
+    endtask
+
     // ---- ответчик ESP на «ожидание»: отвечает через resp_delay тактов байтом resp_byte, запоминает запрос
     integer    resp_delay = 20;
     reg [7:0]  resp_byte = 8'h00;
     reg [31:0] wait_seen = 0;
     reg [8:0]  wp_at_wait = 0;
     integer    waits = 0;
+    integer    refill = 0;           // отвечая, положить в буфер сетевой карты часть из стольких слов
+    integer    r;
     always @(posedge clk) if (wait_word[31] && !resp_stb) begin
         wait_seen  <= wait_word;
         wp_at_wait <= ring_wp;
         repeat (resp_delay) @(posedge clk);
+        if (refill != 0) begin
+            for (r = 0; r < refill; r = r + 1) net_mem(r, 16'h7700 + r);
+            net_ctl(refill); refill = 0;
+        end
         #1; resp_stb = 1; resp_data = resp_byte; waits = waits + 1;
         @(posedge clk); #1; resp_stb = 0;
     end
@@ -314,6 +334,47 @@ module tb_iodisp;
         check("сброс: готового ответа нет", fin, 0);
         cpu_io(0, 16'h0064, 4'b0001, 32'd0);
         check("сброс: новое обращение получает свой ответ", io_q[7:0], 8'h1c);
+
+        // 18. буфер сетевой карты: свой, обмен посреди сектора диска его не сбивает
+        esp_tab(10'h310, 8'hff, 3'd5, 3'd5, 3'd0);
+        while (ring_rp != ring_wp) esp_pop;
+        for (i = 0; i < 4; i = i + 1) esp_mem(i, 16'h1100 + i);
+        esp_ctl(11'd4, 8'h80);
+        cpu_io(0, 16'h01f0, 4'b0011, 32'd0);
+        for (i = 0; i < 3; i = i + 1) net_mem(i, 16'h5500 + i);
+        net_ctl(11'd3); waits = 0;
+        cpu_io(0, 16'h0310, 4'b0011, 32'd0);
+        check("сеть: первое слово", io_q, 32'hffff5500);
+        cpu_io(0, 16'h01f0, 4'b0011, 32'd0);
+        check("сеть: диск продолжает со своего места", io_q, 32'hffff1101);
+        // следующее обращение — четыре байта: одно слово ещё в этой части, второе — уже в следующей, её кладёт ESP
+        refill = 2;
+        cpu_io(0, 16'h0310, 4'b0011, 32'd0);
+        check("сеть: второе слово", io_q, 32'hffff5501);
+        cpu_io(0, 16'h0310, 4'b1111, 32'd0);
+        check("сеть: слово на стыке частей", io_q, 32'h77005502);
+        check("сеть: на стыке ждали ESP один раз", waits, 1);
+        check("сеть: запрос — чтение порта данных", {wait_seen[31:30], wait_seen[25:18]}, {2'b10, 8'hc4});
+        esp_pop; check("сеть: событие конца части", {ev[31:22], ev[7:0]}, {2'd2, 8'hc4, 8'h00});
+        cpu_io(0, 16'h0310, 4'b0001, 32'd0);
+        check("сеть: последнее слово, взят один байт", io_q, 32'hffffff01);
+        esp_pop; check("сеть: событие конца обмена", {ev[31:22], ev[7:0]}, {2'd2, 8'hc4, 8'h00});
+        cpu_io(0, 16'h0310, 4'b0011, 32'd0);
+        check("сеть: данных больше нет", io_q, 32'hffffffff);
+        check("сеть: спросили ESP и пошли дальше", waits, 2);
+        // запись: три слова, последнее — одним байтом
+        net_ctl(11'd3);
+        cpu_io(1, 16'h0310, 4'b1111, 32'h2222_1111);
+        cpu_io(1, 16'h0310, 4'b0001, 32'h0000_0033);
+        esp_pop; check("сеть: событие конца записи", {ev[31:22], ev[7:0]}, {2'd2, 8'hc4, 8'h01});
+        mem_ra = 0; @(posedge rclk); @(posedge rclk); #1; check("сеть: слово 0 у ESP", net_rd, 16'h1111);
+        mem_ra = 1; @(posedge rclk); @(posedge rclk); #1; check("сеть: слово 1 у ESP", net_rd, 16'h2222);
+        mem_ra = 2; @(posedge rclk); @(posedge rclk); #1; check("сеть: слово 2 у ESP", net_rd, 16'h0033);
+        check("сеть: лишних ожиданий нет", waits, 2);
+        cpu_io(0, 16'h01f0, 4'b1111, 32'd0);
+        check("сеть: диск дочитан", io_q, 32'h11031102);
+        esp_pop; check("сеть: событие диска — со своим портом", {ev[31:20], ev[7:0]}, {2'd2, 10'h1f0, 8'h00});
+        check("сеть: кольцо пусто", ring_rp == ring_wp, 1);
 
         if (errors == 0) $display("PASS tb_iodisp: %0d проверок", checks);
         else $display("FAIL tb_iodisp: ошибок %0d из %0d", errors, checks);

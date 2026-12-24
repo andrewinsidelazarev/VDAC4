@@ -37,9 +37,10 @@ typedef struct pc_menu_host {
     int (*set_hdd)(void *ctx, const char *path);    // другой образ жёсткого диска: ПК перезапускается
     int (*set_cd)(void *ctx, const char *path);     // вставить образ компакт-диска; NULL — вынуть диск
     void (*reset)(void *ctx);                       // перезапустить ПК
-    // Создать образ жёсткого диска: size — 0, 1 или 2 (70, 250, 500 МБ); имя файла — в path (cap байт).
+    // Создать образ жёсткого диска: size — 0…3 (70, 250, 500 МБ, 1 ГБ), lang — 0 английский, 1 русский;
+    // имя файла — в path (cap байт).
     // 0 — готов и загружается; 1 — готов, но DOS на нём нет; −1 — нет места; −2 — не получилось; −3 — прервано.
-    int (*create)(void *ctx, int size, char *path, int cap);
+    int (*create)(void *ctx, int size, int lang, char *path, int cap);
 } pc_menu_host_t;
 
 // Клавиши меню (слой переводит в них коды клавиатуры)
@@ -48,8 +49,10 @@ enum { PC_KEY_UP = 1, PC_KEY_DOWN, PC_KEY_PGUP, PC_KEY_PGDN, PC_KEY_ENTER, PC_KE
 typedef struct pc_menu {
     pc_menu_host_t host;
     int  open;                          // окно на экране
-    int  screen;                        // 0 — главное меню, 1 — образ диска, 2 — образ компакт-диска, 3 — новый диск
+    int  screen;                        // 0 — главное меню, 1 — образ диска, 2 — образ компакт-диска, 3 — новый диск: размер,
+                                        // 4 — новый диск: язык
     int  size;                          // новый диск: выбранный размер
+    int  lang;                          // новый диск: 0 — английский, 1 — русский
     int  item;                          // строка главного меню
     char hdd[PC_MENU_PATH], cd[PC_MENU_PATH];       // что подключено сейчас (пустая строка — ничего)
     char path[PC_MENU_PATH];            // открытая папка

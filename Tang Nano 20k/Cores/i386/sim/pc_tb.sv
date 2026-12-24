@@ -29,6 +29,9 @@ module pc_tb(
     input  wire [9:0]  buf_ra,
     output wire [15:0] buf_rd,
     output wire [31:0] buf_state,
+    input  wire        net_ctl_we,
+    input  wire        net_mem_we,
+    output wire [15:0] net_rd,
     input  wire        dma_req, dma_wr,
     input  wire [22:0] dma_addr,
     input  wire [31:0] dma_data,
@@ -43,6 +46,10 @@ module pc_tb(
     output wire [3:0]  dbg_be,
     output wire [31:0] dbg_wdata,
     output wire [15:0] dbg_cs,
+    // обращения машины к SDRAM (для счёта в модели): импульсы чтения, записи, регенерации, адрес и число слов
+    output wire        dbg_mrd, dbg_mwr, dbg_mref,
+    output wire [22:0] dbg_maddr,
+    output wire [3:0]  dbg_mwords,
     output wire [31:0] dbg_eip,
     output wire        dbg_fault,       // процессор начал обработку отказа (исключения)
     output wire [31:0] dbg_gdt_base,    // регистр таблицы описателей GDTR и селектор, который процессор грузит
@@ -70,14 +77,26 @@ assign dbg_port  = core.bus_addr[15:0];
 assign dbg_be    = core.be;
 assign dbg_wdata = core.dout;
 assign dbg_cs    = core.cpu.dbg_CS;
+assign dbg_mrd = core.rd, dbg_mwr = core.wr, dbg_mref = core.refresh, dbg_maddr = core.mem_addr, dbg_mwords = core.mem_read_words;
 assign dbg_eip   = core.cpu.dbg_EIP;
 wire sclk, scke, scs_n, scas_n, sras_n, swe_n;
+// Блока растяжки (fpga/pc_scaler.sv) в этой модели нет: здесь проверяется сама машина. Вместо него — простейший
+// заказчик строк: машина дорисовала строку и ждёт (v_wait) — сразу просим следующую. Строки идут подряд, быстрее,
+// чем их просит кадр HDMI, так что подкачке из SDRAM здесь труднее, чем в ядре. Кадр модели — строки режима как
+// есть: 640 точек и 400, 350 или 480 строк.
+wire v_wait;
+reg  v_go = 1'b0, v_sent = 1'b0;
+always @(posedge hclk) begin
+    if (v_wait && !v_sent) begin v_go <= ~v_go; v_sent <= 1'b1; end
+    else if (!v_wait) v_sent <= 1'b0;
+end
 wire [10:0] saddr; wire [1:0] sba; wire [3:0] sdqm; wire [31:0] sdq;
 pc_core core(.clk(clk), .clk2(clk2), .reset_n(reset_n), .pixel_clk(hclk), .pixel_locked(lock),
     .O_sdram_clk(sclk), .O_sdram_cke(scke), .O_sdram_cs_n(scs_n), .O_sdram_cas_n(scas_n),
     .O_sdram_ras_n(sras_n), .O_sdram_wen_n(swe_n), .IO_sdram_dq(sdq),
     .O_sdram_addr(saddr), .O_sdram_ba(sba), .O_sdram_dqm(sdqm),
     .video_rgb(rgb), .video_de(de), .video_hs(hs), .video_vs(vs),
+    .video_go(v_go), .video_wait(v_wait), .video_ready(), .video_y(), .video_ny(), .video_lines(),
     .esp_run(esp_run), .esp_reset(esp_reset), .kbc_a20(kbc_a20), .video_enabled(video_enabled), .esp_irq(esp_irq),
     .esp_irq_drop(esp_irq_drop), .ram_ready(ram_ready),
     .tab_we(tab_we), .tab_wa(tab_wa), .tab_wd(tab_wd), .link_rclk(link_rclk),
@@ -85,7 +104,7 @@ pc_core core(.clk(clk), .clk2(clk2), .reset_n(reset_n), .pixel_clk(hclk), .pixel
     .wait_word(wait_word), .resp_stb(resp_stb), .resp_data(resp_data), .now(now),
     .buf_ctl_we(buf_ctl_we), .buf_ctl_d(buf_ctl_d), .buf_st_we(buf_st_we), .buf_st_d(buf_st_d),
     .buf_mem_we(buf_mem_we), .buf_mem_wa(buf_mem_wa), .buf_mem_wd(buf_mem_wd), .buf_ra(buf_ra), .buf_rd(buf_rd),
-    .buf_state(buf_state),
+    .buf_state(buf_state), .net_ctl_we(net_ctl_we), .net_mem_we(net_mem_we), .net_rd(net_rd),
     .dma_req(dma_req), .dma_wr(dma_wr), .dma_addr(dma_addr), .dma_data(dma_data),
     .dma_grant(dma_grant), .dma_done(dma_done), .mem_word(mem_word));
 sdram_sim chip(.clk2(clk2), .dq(sdq), .addr(saddr), .dqm(sdqm), .ba(sba),

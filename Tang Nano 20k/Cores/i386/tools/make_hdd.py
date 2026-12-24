@@ -43,6 +43,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fat16 import Fat16  # noqa: E402
+import himemx  # noqa: E402
+import noswap  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / 'Nano386_Pipe_v003_g2_BL616_v141_DUAL_BUILD_full.zip'
@@ -60,6 +62,7 @@ SET DOSDIR=\\FREEDOS
 SET PATH=%dosdir%\\BIN;C:\\DN;C:\\TEST
 SET DIRCMD=/OGN
 PROMPT $P$G
+NOSWAP
 SHSUCDX /D:VDACCD01 /Q
 CTMOUSE
 SET BLASTER=A220 I5 D1 T3
@@ -88,6 +91,11 @@ base = struct.unpack_from('<H', old.d, old.find(packages, 'BASE') + 26)[0]
 with zipfile.ZipFile(io.BytesIO(old.read(base, 'CTMOUSE.ZIP')[0])) as z:
     dos_bin = struct.unpack_from('<H', fs.d, fs.find(struct.unpack_from('<H', fs.d, fs.find(0, 'FREEDOS') + 26)[0], 'BIN') + 26)[0]
     fs.write(dos_bin, 'CTMOUSE.EXE', z.read('BIN/CTMOUSE.EXE'))
+
+# драйвер верхней памяти: без правки не запускаются Windows 3.x и установщик Windows 95 (tools/himemx.py)
+fs.write(dos_bin, 'HIMEMX.EXE', himemx.fix(fs.read(dos_bin, 'HIMEMX.EXE')[0]))
+# дисководов у ПК нет: не просить «вставьте дискету в B:» (tools/noswap.py)
+fs.write(dos_bin, 'NOSWAP.COM', noswap.COM)
 
 # 1. файлы запуска (строки DOS кончаются парой CR LF)
 fs.write(0, 'FDCONFIG.SYS', CONFIG_SYS.replace('\n', '\r\n').encode('ascii'))

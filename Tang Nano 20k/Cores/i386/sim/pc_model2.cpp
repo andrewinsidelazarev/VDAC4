@@ -29,20 +29,95 @@ extern "C" {
 
 static Vpc_tb2 *q;
 static uint64_t t = 0;                          // время, пс
-static const uint64_t T66 = 15152, TH = 39683;  // периоды clk66 и такта пикселей, пс
+static const uint64_t T66 = 15152, TH = 13468;  // периоды clk66 и такта точек HDMI (74,25 МГц), пс
 static uint64_t e66 = T66 / 2, eh = TH / 2;     // когда следующий перепад
 double sc_time_stamp() { return (double)t; }
 
-// ---- кадр HDMI: 640x480 по сигналу de
-static std::vector<uint8_t> frame(640 * 480 * 3), shot(640 * 480 * 3);
+// ---- кадр HDMI: 1280x720 по сигналу de
+static const int FW = 1280, FH = 720;
+static std::vector<uint8_t> frame(FW * FH * 3), shot(FW * FH * 3);
 static int px = 0, frames = 0, shot_frame = -1;
-static bool vs_prev = true;
+static bool vs_prev = false;
+
+// ---- развёртка по самим словам HDMI (23.12.2026): что увидит монитор. Вне картинки слово канала 0 несёт строчный и кадровый
+// импульсы — управляющим кодом, а внутри пакета AVI — символом TERC4 (младшие два бита). Всё меряется в тактах точек от
+// фронта строчного импульса и сверяется с CTA-861 для 1280x720, 60 Гц (VIC 4): строка 1650, импульс 40, картинка с 260-й
+// точки; кадр 750 строк, кадровый импульс — ровно 5 строк и начинается вместе со строчным, картинка с 25-й строки.
+// Импульсы 720p — высоким уровнем; счёт ниже ведётся в «низких» (1 — импульса нет), поэтому уровни переворачиваются.
+static struct {
+    uint64_t c = 0, hs_at = 0, vs_at = 0, de_at = 0;
+    int hs = 1, vs = 1, de = 0, lines = 0, hs_seen = 0, vs_seen = 0;
+    long frames = 0, bad = 0, islands = 0, words = 0, pixels = 0;
+    int island = 0;
+    struct { uint32_t rgb; uint8_t de, hs, vs; } in[16] = {};
+} ras;
+static const int TX_DELAY = 11;                 // столько тактов идёт точка через передатчик hdmi_tx
+static int tmds_decode(unsigned w) {
+    unsigned d = w & 0xff, r;
+    if (w & 0x200) d ^= 0xff;
+    r = d & 1;
+    for (int i = 1; i < 8; i++) { const unsigned x = (d >> i ^ d >> (i - 1)) & 1; r |= ((w & 0x100) ? x : !x) << i; }
+    return (int)r;
+}
+static void ras_bad(const char *what, long got, long want) {
+    if (got == want) return;
+    if (ras.bad++ < 8) printf("  развёртка: %s %ld, должно быть %ld (кадр %ld)\n", what, got, want, ras.frames);
+}
+static void raster() {
+    static const unsigned CTRL[4] = {0x354, 0x0AB, 0x154, 0x2AB};
+    static const unsigned TERC4[16] = {0x29C, 0x263, 0x2E4, 0x2E2, 0x171, 0x11E, 0x18E, 0x13C, 0x2CC, 0x139, 0x19C, 0x2C6, 0x28E, 0x271, 0x163, 0x2C3};
+    const unsigned w[3] = {q->tmds0, q->tmds1, q->tmds2};
+    const auto &p = ras.in[(ras.c - TX_DELAY) & 15];
+    if (ras.c > 2000) {
+        if (ras.c == 2001) ras.de = p.de;           // счёт мог начаться посреди строки: её длину не меряем
+        int hs = ras.hs, vs = ras.vs;
+        if (p.de) {
+            for (int k = 0; k < 3; k++) if (tmds_decode(w[k]) != (int)(p.rgb >> (8 * k) & 0xff)) ras_bad("слово точки", tmds_decode(w[k]), p.rgb >> (8 * k) & 0xff);
+            ras.pixels++;
+        } else {
+            int code = -1, isl = -1;
+            for (int i = 0; i < 4; i++) if (w[0] == CTRL[i]) code = i;
+            if (code < 0) for (int i = 0; i < 16; i++) if (w[0] == TERC4[i]) isl = i;
+            const bool guard = w[0] == 0x2CC && w[1] == 0x133 && w[2] == 0x2CC;     // защитная полоса перед картинкой
+            if (code >= 0) { hs = !(code & 1); vs = !(code >> 1); }
+            else if (!guard && isl >= 0) { hs = !(isl & 1); vs = !(isl >> 1 & 1); }
+            else if (!guard) ras_bad("чужое слово вне картинки", w[0], 0);
+            if (isl >= 0 && !guard) ras.island++;
+            else { if (ras.island >= 32) ras.islands++; ras.island = 0; }
+            ras.words++;
+        }
+        if (p.de && !ras.de) {
+            if (ras.hs_seen > 1) ras_bad("картинка от строчного импульса", (long)(ras.c - ras.hs_at), 260);
+            if (ras.vs_seen > 1 && !ras.lines) ras_bad("строк от кадрового импульса до картинки", (long)((ras.c - ras.vs_at) / 1650), 25);
+            ras.lines++; ras.de_at = ras.c;
+        }
+        if (!p.de && ras.de && ras.de_at) ras_bad("точек в строке картинки", (long)(ras.c - ras.de_at), 1280);
+        if (ras.hs && !hs) {
+            if (ras.hs_seen++ > 0) ras_bad("длина строки", (long)(ras.c - ras.hs_at), 1650);
+            ras.hs_at = ras.c;
+        }
+        if (!ras.hs && hs && ras.hs_seen) ras_bad("строчный импульс", (long)(ras.c - ras.hs_at), 40);
+        if (ras.vs && !vs) {
+            if (ras.vs_seen++ > 0) { ras_bad("длина кадра", (long)(ras.c - ras.vs_at), 1237500); ras_bad("строк картинки", ras.lines, 720); ras.frames++; }
+            ras_bad("начало кадрового импульса от строчного", (long)(ras.c - ras.hs_at), 0);
+            ras.vs_at = ras.c; ras.lines = 0;
+        }
+        if (!ras.vs && vs && ras.vs_seen) ras_bad("кадровый импульс", (long)(ras.c - ras.vs_at), 8250);
+        ras.hs = hs; ras.vs = vs; ras.de = p.de;
+    }
+    ras.in[ras.c++ & 15] = {(uint32_t)q->h_rgb, (uint8_t)q->h_de, (uint8_t)q->h_hs, (uint8_t)q->h_vs};
+}
+static bool raster_ok(long least) {
+    printf("развёртка HDMI: целых кадров %ld, пакетов AVI %ld, точек %ld, отклонений от CTA-861 %ld\n", ras.frames, ras.islands, ras.pixels, ras.bad);
+    return !ras.bad && ras.frames >= least && ras.islands >= ras.frames;
+}
 static void hclk_rise() {
-    if (q->h_de && px < 640 * 480) {
+    raster();
+    if (q->h_de && px < FW * FH) {
         frame[px * 3] = (q->h_rgb >> 16) & 0xff; frame[px * 3 + 1] = (q->h_rgb >> 8) & 0xff; frame[px * 3 + 2] = q->h_rgb & 0xff;
         px++;
     }
-    if (vs_prev && !q->h_vs) { if (px == 640 * 480) { shot = frame; shot_frame = frames; } frames++; px = 0; }
+    if (!vs_prev && q->h_vs) { if (px == FW * FH) { shot = frame; shot_frame = frames; } frames++; px = 0; }   // импульс — высоким
     vs_prev = q->h_vs;
 }
 // Продвинуть время на d пикосекунд: такты идут сами, между ними модель двигает линии LINK.
@@ -54,7 +129,7 @@ static void advance(uint64_t d) {
         t = n;
         bool rh = false;
         if (e66 == n) { q->clk66 = !q->clk66; if (q->clk66) q->clk33 = !q->clk33; e66 += T66 / 2; }
-        if (eh == n) { q->hclk = !q->hclk; rh = q->hclk; eh += TH / 2; }
+        if (eh == n) { q->hclk = !q->hclk; rh = q->hclk; eh += TH / 2; if (rh) q->vclk = !q->vclk; }   // vclk — половина hclk
         q->eval();
         if (rh) hclk_rise();
     }
@@ -64,6 +139,7 @@ static void advance(uint64_t d) {
 // ---- QSPI, как ведёт его ESP: команда 8 бит по линии 0, адрес и данные — тетрадами по четырём линиям
 static const uint64_t SCK = 25000;              // 40 МГц
 static uint64_t link_words = 0, link_calls = 0;
+static void poll_check();                       // ниже: не застрял ли опрос машины
 static uint64_t call_overhead = 0;              // режим загрузки: сколько ещё стоит один обмен у прошивки, пс
 static unsigned cycle(unsigned v, bool drive) {
     q->link_oe = drive; q->link_o = v; q->eval();
@@ -86,6 +162,7 @@ static int io_write(void *, uint32_t addr, const uint32_t *w, uint32_t count) {
         end();
         if (call_overhead) advance(call_overhead);
         i += n; link_calls++; link_words += n;
+        poll_check();
     }
     return 0;
 }
@@ -98,6 +175,7 @@ static int io_read(void *, uint32_t addr, uint32_t *w, uint32_t count) {
         end();
         if (call_overhead) advance(call_overhead);
         i += n; link_calls++; link_words += n;
+        poll_check();
     }
     return 0;
 }
@@ -112,6 +190,11 @@ static void sound_tick() {                      // раз в миллисеку�
     pc_sb_run(&m.sb, pc_machine_time(&m));
     snd.ev_r = snd.ev_w; snd.dac_r = snd.dac_w;
 }
+// Сетевая карта: отправленный кадр возвращается в неё же («эхо»), как в первой модели.
+static pc_net_t net;
+static std::vector<uint8_t> echo;
+static void net_tx(void *, const uint8_t *f, int n) { echo.assign(f, f + n); }
+static void net_tick() { if (!echo.empty() && pc_net_room(&net, (int)echo.size())) { pc_net_rx(&net, echo.data(), (int)echo.size()); echo.clear(); } }
 static uint8_t disk[64 * 512];
 static int result = 0;                          // 1 — ПЗУ дошло до конца, 2 — отказ
 static int blk_read(void *, uint32_t lba, uint32_t n, uint8_t *d) { memcpy(d, disk + lba * 512, n * 512); return 0; }
@@ -153,6 +236,16 @@ static int hdd_read(void *, uint32_t lba, uint32_t n, uint8_t *d) {
 static pc_cache_t cache;
 static std::vector<uint8_t> cache_mem;
 static int hdd_write(void *, uint32_t lba, uint32_t n, const uint8_t *d) { memcpy(hdd.data() + (size_t)lba * 512, d, (size_t)n * 512); sectors_written += n; return 0; }
+// Опрос может не закончиться никогда (события идут быстрее, чем их читают) — тогда главный цикл модели встал бы вместе с ним.
+// Поэтому за временем одного вызова следит сам обмен: дольше STUCK — это зависание слоя, модель говорит об этом и выходит.
+static uint64_t poll_from = 0;
+static const uint64_t STUCK = 1500000000000ull;                 // 1,5 с, пс
+static void poll_check() {
+    if (!poll_from || t - poll_from < STUCK) return;
+    printf("FAIL pc_model2 boot: pc_machine_poll не возвращается уже %.0f мс; событий %u, ожиданий %u\n", (t - poll_from) / 1e9, m.events, m.waits);
+    fflush(stdout);
+    exit(1);
+}
 static void on_post_boot(void *, uint8_t code) {
     if (code == post_prev) return;
     post_prev = code;
@@ -188,6 +281,35 @@ static std::string screen_text() {
     for (int row = 0; row < last; row++) all += "    | " + rows[row] + "\n";
     return all;
 }
+// PC_MODEL_SNAP=ФАЙЛ — снимок быстрого эмулятора (как в pc_model.cpp): память, экран, таблица портов, устройства.
+// Здесь машину со снимка ведёт настоящий pc_machine.c через настоящий LINK — так видны ошибки самого опроса.
+static void snap_load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    uint32_t head[8];
+    if (!f || fread(head, 4, 8, f) != 8 || head[0] != 0x50414E53 || head[1] != sizeof m.ide || head[2] != sizeof m.kbc || head[3] != sizeof m.cmos) {
+        printf("снимок %s не подходит\n", path); exit(2);
+    }
+    auto &mem = q->__PVT__pc_tb2__DOT__chip->mem;
+    std::vector<uint32_t> ram(8 * 1024 * 1024 / 4), planes(65536), tab(1024);
+    static pc_ide_t i2; static pc_kbc_t k2; static pc_cmos_t c2;
+    bool ok = fread(ram.data(), 4, ram.size(), f) == ram.size() && fread(planes.data(), 4, 65536, f) == 65536 && fread(tab.data(), 4, 1024, f) == 1024 &&
+              fread(&i2, sizeof i2, 1, f) == 1 && fread(&k2, sizeof k2, 1, f) == 1 && fread(&c2, sizeof c2, 1, f) == 1;
+    for (uint32_t i = 0; i < 0x780000 / 4; i++) mem[i] = ram[i];
+    for (uint32_t i = 0; i < 65536; i++) mem[0x780000 / 4 + i] = planes[i];         // плоскости экрана — последние 512 КБ
+    i2.hw = m.ide.hw; k2.hw = m.kbc.hw; c2.now = m.cmos.now; c2.ctx = m.cmos.ctx;
+    for (int i = 0; i < 2; i++) i2.unit[i].blk = m.ide.unit[i].blk;
+    m.ide = i2; m.kbc = k2; m.cmos = c2;
+    for (uint32_t i = 0; i < head[4] && ok; i++) {
+        uint32_t lba;
+        ok = fread(&lba, 4, 1, f) == 1 && fread(hdd.data() + (size_t)lba * 512, 512, 1, f) == 1;
+    }
+    fclose(f);
+    if (!ok) { printf("снимок %s оборван\n", path); exit(2); }
+    io_write(nullptr, 0x1000 * 4, tab.data(), 1024);            // таблица портов
+    m.hw.a20(m.hw.ctx, head[5] != 0);
+    m.hw.disk_status(m.hw.ctx, (uint8_t)head[6]);
+    printf("снимок %s: изменённых секторов %u\n", path, head[4]);
+}
 // pc_model2 boot ПАПКА МС BIOS VGABIOS ДИСК CALL_US [ДО_ТЕКСТА]
 static int main_boot(int argc, char **argv) {
     if (argc < 8) { printf("pc_model2 boot OUT MAX_MS BIOS VGABIOS HDD CALL_US [UNTIL]\n"); return 2; }
@@ -197,8 +319,8 @@ static int main_boot(int argc, char **argv) {
     const uint64_t overhead = (uint64_t)(atof(argv[7]) * 1e6);
     const std::string until = argc > 8 ? argv[8] : "";
     q = new Vpc_tb2;
-    q->link_cs_n = 1; q->lock = 0; q->eval();
-    advance(200000); q->lock = 1;
+    q->link_cs_n = 1; q->lock = 0; q->lock_h = 0; q->eval();
+    advance(200000); q->lock = 1; q->lock_h = 1;
     const pc_link_io_t io = {nullptr, io_read, io_write};
     advance(3000000000ull);
     if (pc_machine_init(&m, &io, 7680, nullptr, nullptr) != 0) { printf("FAIL pc_model2 boot: сбой обмена\n"); return 1; }
@@ -223,6 +345,12 @@ static int main_boot(int argc, char **argv) {
     pc_ide_attach(&m.ide, 1, PC_IDE_CDROM, nullptr);            // привод без диска
     pc_ide_reset(&m.ide);
     m.on_post = on_post_boot;
+    // PC_MODEL_SB=1 — звук, PC_MODEL_NET=1 — сетевая карта: как в слое ESP. Без них эти порты без хозяина.
+    const bool with_sound = getenv("PC_MODEL_SB") != nullptr;
+    if (with_sound) { pc_snd_init(&snd); pc_machine_sound(&m, &snd); }
+    if (getenv("PC_MODEL_NET")) { const uint8_t mac[6] = {0x52, 0x54, 0, 0x12, 0x34, 0x56}; pc_machine_net(&m, &net, mac, net_tx, nullptr); }
+    if (const char *p = getenv("PC_MODEL_SNAP")) snap_load(p);
+    uint64_t poll_worst = 0;                                    // самый долгий вызов pc_machine_poll: дольше 1,5 с слой не замечает F12
     const uint64_t t_run = t;
     pc_machine_run(&m, 1);
     uint64_t next = t + 125000000000ull;
@@ -230,7 +358,12 @@ static int main_boot(int argc, char **argv) {
     int idle = 0, result_boot = 0;
     uint64_t stop_at = 0;
     while (t < max_ms * 1e9 && !m.error && (!stop_at || t < stop_at)) {
+        const uint64_t t_poll = t;
+        poll_from = t;
         const int did = pc_machine_poll(&m);
+        poll_from = 0;
+        if (t - t_poll > poll_worst) { poll_worst = t - t_poll; printf("  самый долгий опрос: %.1f мс  (%.1f мс)\n", poll_worst / 1e9, (t - t_run) / 1e9); fflush(stdout); }
+        if (with_sound) sound_tick();
         if (did || pc_cache_idle(&cache)) idle = 0;            // как app.c: ПК ничего не просит — читаем диск впрок
         else if (++idle >= 20) advance(1000000000ull);         // как слой ESP: после 20 пустых опросов — сон 1 мс
         if (t < next) continue;
@@ -254,7 +387,7 @@ static int main_boot(int argc, char **argv) {
         char name[512];
         snprintf(name, sizeof name, "%s/boot_link.ppm", argv[2]);
         FILE *o = fopen(name, "wb");
-        if (o) { fprintf(o, "P6\n640 480\n255\n"); fwrite(shot.data(), 1, shot.size(), o); fclose(o); }
+        if (o) { fprintf(o, "P6\n%d %d\n255\n", FW, FH); fwrite(shot.data(), 1, shot.size(), o); fclose(o); }
     }
     if (!until.empty()) printf(result_boot && !m.error ? "PASS pc_model2 boot: на экране есть «%s»\n" : "FAIL pc_model2 boot: на экране нет «%s»\n", until.c_str());
     delete q;
@@ -283,7 +416,7 @@ static int m_list(void *, const char *path, const char *, uint32_t skip, pc_menu
 }
 static int m_set(void *, const char *) { return 0; }
 static void m_reset(void *) {}
-static int m_create(void *, int, char *, int) { return 0; }
+static int m_create(void *, int, int, char *, int) { return 0; }
 // Дождаться трёх кадров и сохранить последний полный
 static void snap(const char *dir, const char *name, double max_ms) {
     const int f0 = frames;
@@ -292,7 +425,7 @@ static void snap(const char *dir, const char *name, double max_ms) {
     char file[512];
     snprintf(file, sizeof file, "%s/%s.ppm", dir, name);
     FILE *o = fopen(file, "wb");
-    if (o) { fprintf(o, "P6\n640 480\n255\n"); fwrite(shot.data(), 1, shot.size(), o); fclose(o); }
+    if (o) { fprintf(o, "P6\n%d %d\n255\n", FW, FH); fwrite(shot.data(), 1, shot.size(), o); fclose(o); }
 }
 
 int main(int argc, char **argv) {
@@ -301,15 +434,15 @@ int main(int argc, char **argv) {
     const double max_ms = atof(argv[3]);
     Verilated::commandArgs(argc, argv);
     q = new Vpc_tb2;
-    q->link_cs_n = 1; q->lock = 0; q->eval();
-    advance(200000); q->lock = 1;
+    q->link_cs_n = 1; q->lock = 0; q->lock_h = 0; q->eval();
+    advance(200000); q->lock = 1; q->lock_h = 1;
 
     const pc_link_io_t io = {nullptr, io_read, io_write};
     uint32_t id[2];
     advance(3000000000ull);                                     // 3 мс: сброс ядра после захвата ФАПЧ
     io_read(nullptr, 0, id, 2);
     printf("ядро: метка %08X, версия %08X\n", id[0], id[1]);
-    if (id[0] != 0x56444334 || id[1] != 0x08010001) { printf("FAIL pc_model2: ядро не отвечает по LINK\n"); return 1; }
+    if (id[0] != 0x56444334 || id[1] != 0x08050000) { printf("FAIL pc_model2: ядро не отвечает по LINK\n"); return 1; }
     if (pc_machine_init(&m, &io, 7680, nullptr, nullptr) != 0) { printf("FAIL pc_model2: сбой обмена\n"); return 1; }
     while (!pc_machine_ram_ready(&m)) {
         advance(2000000000ull);
@@ -348,6 +481,8 @@ int main(int argc, char **argv) {
     m.on_post = on_post;
     pc_snd_init(&snd);
     pc_machine_sound(&m, &snd);
+    static const uint8_t mac[6] = {0x02, 0x56, 0x44, 0x34, 0x86, 0x01};
+    pc_machine_net(&m, &net, mac, net_tx, nullptr);
 
     const uint64_t t_run = t;
     const uint64_t words_run = link_words, calls_run = link_calls;
@@ -356,6 +491,7 @@ int main(int argc, char **argv) {
     while (!result && t < max_ms * 1e9) {
         pc_machine_poll(&m);
         sound_tick();
+        net_tick();
         polls++;
         advance(20000000);                                      // ESP опрашивает ядро раз в 20 мкс
     }
@@ -376,6 +512,23 @@ int main(int argc, char **argv) {
     pc_menu_key(&menu, PC_KEY_DOWN);
     snap(argv[2], "frame_list", max_ms);
 
+    // LOCK ФАПЧ HDMI пропадает на 40 нс, 1 мкс и 100 мкс — такт при этом идёт. Развёртка не должна сбиться ни на точку,
+    // а ядро обязано запомнить провал (слово 50h, бит 28: по нему ESP пишет в журнал).
+    uint32_t ctl0 = 0, ctl1 = 0;
+    io_read(nullptr, 0x50 * 4, &ctl0, 1);
+    for (uint64_t gap : {40000ull, 1000000ull, 100000000ull}) {
+        advance(3000000000ull); q->lock_h = 0; advance(gap); q->lock_h = 1;
+    }
+    // То же с LOCK ФАПЧ процессора (1 мкс и 100 мкс): машина не должна уйти в сброс, провал — в бите 27.
+    bool sys_reset = false;
+    for (uint64_t gap : {1000000ull, 100000000ull}) {
+        advance(3000000000ull); q->lock = 0; advance(gap / 2); sys_reset |= !q->h_rst_n; advance(gap / 2); sys_reset |= !q->h_rst_n; q->lock = 1;
+    }
+    advance(40000000000ull);
+    io_read(nullptr, 0x50 * 4, &ctl1, 1);
+    if (sys_reset || (ctl0 >> 27 & 1) || !(ctl1 >> 27 & 1)) { printf("FAIL pc_model2: провал LOCK процессора: сброс машины %d, слово 50h %08X -> %08X\n", sys_reset, ctl0, ctl1); return 1; }
+    if (!raster_ok(3)) { printf("FAIL pc_model2: развёртка HDMI\n"); return 1; }
+    if ((ctl0 >> 28 & 1) || !(ctl1 >> 28 & 1)) { printf("FAIL pc_model2: провал LOCK не запомнен (%08X, %08X)\n", ctl0, ctl1); return 1; }
     if (result == 1 && !m.error) printf("PASS pc_model2: ПЗУ дошло до конца (AA) через LINK\n");
     else printf("FAIL pc_model2: последний шаг %02X%s\n", m.post, result == 2 ? " — отказ в ПЗУ" : " — время вышло");
     delete q;

@@ -8,7 +8,9 @@
 # Что делает:
 #   1. FREEDOS\\BIN\\CTMOUSE.EXE — драйвер мыши из архива пакетов установщика FreeDOS (FD13LITE.img);
 #   2. FDAUTO.BAT — добавляет строки CTMOUSE и SET BLASTER=A220 I5 D1 T3, если их ещё нет;
-#   3. DEFAULT.CFG Doom II (в DOOM2 и DOOMDATA) — звук и музыка через Sound Blaster, остальные настройки не трогает.
+#   3. HIMEMX.EXE — правка одного байта, без неё не запускается Windows (tools/himemx.py);
+#   4. NOSWAP.COM и строка NOSWAP в FDAUTO.BAT — DOS не просит сменить дискету (tools/noswap.py);
+#   5. DEFAULT.CFG Doom II (в DOOM2 и DOOMDATA) — звук и музыка через Sound Blaster, остальные настройки не трогает.
 # Прежнее содержимое всех изменённых мест сохраняется в --backup: файл СМЕЩЕНИЕ.bin на каждый кусок.
 import argparse
 import io
@@ -20,6 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fat16 import Fat16  # noqa: E402
+import himemx  # noqa: E402
+import noswap  # noqa: E402
 
 BLOCK = 16384
 SOUND = {'snd_channels': 3, 'snd_musicdevice': 3, 'snd_sfxdevice': 3, 'snd_sbport': 544, 'snd_sbirq': 5, 'snd_sbdma': 1}
@@ -102,10 +106,17 @@ if fs.find(bin_dir, 'CTMOUSE.EXE') is None:
     with zipfile.ZipFile(io.BytesIO(src.read(base, 'CTMOUSE.ZIP')[0])) as z:
         fs.write(bin_dir, 'CTMOUSE.EXE', z.read('BIN/CTMOUSE.EXE'))
     done.append('драйвер мыши CTMOUSE.EXE')
+driver = himemx.fix(fs.text(bin_dir, 'HIMEMX.EXE'))
+if driver:
+    fs.write(bin_dir, 'HIMEMX.EXE', driver)
+    done.append('HIMEMX.EXE: Windows видит верхнюю память')
+if fs.find(bin_dir, 'NOSWAP.COM') is None:
+    fs.write(bin_dir, 'NOSWAP.COM', noswap.COM)
+    done.append('NOSWAP.COM: DOS не просит сменить дискету')
 auto = fs.text(0, 'FDAUTO.BAT').decode('cp437')
 lines = auto.replace('\r\n', '\n').rstrip('\n').split('\n')
 have = [x.strip().upper() for x in lines]
-extra = [x for x in ('CTMOUSE', 'SET BLASTER=A220 I5 D1 T3') if x not in have]
+extra = [x for x in ('NOSWAP', 'CTMOUSE', 'SET BLASTER=A220 I5 D1 T3') if x not in have]
 if extra:
     at = next((i for i, x in enumerate(have) if x.startswith('ECHO VDAC4')), len(lines))
     lines[at:at] = extra

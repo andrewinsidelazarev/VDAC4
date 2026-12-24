@@ -9,6 +9,8 @@
 #   08 линия A20              15 программа меняет свой код при включённой линии A20
 #   16 короткий вход в защищённый режим без смены сегмента кода (так делает HimemX) не портит регистр CS
 #   17 AdLib отвечает таймером, Sound Blaster играет блок через DMA и даёт прерывание 5
+#   18 сетевая карта: ПЗУ с адресом, 3000 байт в её память и назад, кадр уходит и возвращается, прерывание 3
+#   19 запрос мыши снят — гаснет и на первом контроллере прерываний (иначе придёт пустое прерывание 15)
 #   09 защищённый режим, память выше 1 МБ        AA конец
 # После кодов 10 и 11 модель «нажимает» клавишу (A, затем Enter).
 # Собирается clang (встроенный ассемблер) и ld.lld — sim/run_model.py.
@@ -429,6 +431,219 @@ b_ok:
     mov al, 0x17
     out 0x80, al
 
+# ---- 18: сетевая карта NE2000 (порты 300h…31Fh). Модель возвращает отправленный кадр обратно.
+    mov dx, 0x31f                       # сброс: прочитать порт
+    in al, dx
+    mov dx, 0x307
+    in al, dx
+    test al, 0x80
+    jz fail
+    push cs
+    pop ds
+    mov si, offset n_init
+    mov cx, offset n_init_end
+    sub cx, si
+    shr cx, 1
+n_i:
+    lodsw                               # AL — номер регистра, AH — значение
+    mov dx, 0x300
+    add dl, al
+    mov al, ah
+    out dx, al
+    loop n_i
+    mov ax, 0x1000                      # дальше DS и ES — буферы в памяти: 0 — образец, 1000h — прочитанное
+    mov ds, ax
+    mov es, ax
+    # ПЗУ с адресом: 32 байта, каждый байт повторён, в конце метка 57h
+    xor ax, ax
+    mov cx, 32
+    mov bl, 0x0a
+    .byte 0xe8
+    .word n_dma - . - 2
+    mov di, 0x1000
+    mov cx, 16
+    rep insw
+    .byte 0xe8
+    .word n_rdc - . - 2
+    cmp word ptr ds:[0x1000], 0x0202
+    jne fail
+    cmp word ptr ds:[0x101e], 0x5757
+    jne fail
+    # образец: 3000 байт, первые шесть — адрес «всем»; длиннее буфера ПЛИС, значит обмен идёт двумя частями
+    xor di, di
+    mov cx, 1500
+    mov ax, 0x1234
+n_p:
+    stosw
+    add ax, 0x0b0d
+    loop n_p
+    mov dword ptr ds:[0], 0xffffffff
+    mov word ptr ds:[4], 0xffff
+    mov ax, 0x4000
+    mov cx, 3000
+    mov bl, 0x12
+    .byte 0xe8
+    .word n_dma - . - 2
+    xor si, si
+    mov cx, 1500
+    rep outsw
+    .byte 0xe8
+    .word n_rdc - . - 2
+    mov ax, 0x4000
+    mov cx, 3000
+    mov bl, 0x0a
+    .byte 0xe8
+    .word n_dma - . - 2
+    mov di, 0x1000
+    mov cx, 1500
+    rep insw
+    .byte 0xe8
+    .word n_rdc - . - 2
+    xor si, si
+    mov di, 0x1000
+    mov cx, 1500
+    repe cmpsw
+    jne fail
+    # отправить первые 1500 байт; кадр вернётся в кольцо приёма, карта поднимет прерывание 3
+    mov dx, 0x304
+    mov al, 0x40
+    out dx, al
+    inc dx
+    mov al, 0xdc
+    out dx, al
+    inc dx
+    mov al, 0x05
+    out dx, al
+    mov dx, 0x300
+    mov al, 0x26
+    out dx, al
+    mov dx, 0x307
+    mov cx, 50000
+n_w:
+    in al, dx
+    and al, 3
+    cmp al, 3                           # и «отправлен», и «принят»
+    je n_ok
+    loop n_w
+    jmp fail
+n_ok:
+    mov al, 0x0a                        # контроллер прерываний: какие запросы ждут
+    out 0x20, al
+    in al, 0x20
+    test al, 0x08
+    jz fail
+    mov al, 3                           # погасить оба признака
+    out dx, al
+    mov ax, 0x4d00                      # заголовок кадра в кольце: состояние, следующая страница, длина
+    mov cx, 4
+    mov bl, 0x0a
+    .byte 0xe8
+    .word n_dma - . - 2
+    in ax, dx
+    cmp ax, 0x5321
+    jne fail
+    in ax, dx
+    cmp ax, 1504
+    jne fail
+    .byte 0xe8
+    .word n_rdc - . - 2
+    mov ax, 0x4d04
+    mov cx, 1500
+    mov bl, 0x0a
+    .byte 0xe8
+    .word n_dma - . - 2
+    mov di, 0x1000
+    mov cx, 750
+    rep insw
+    .byte 0xe8
+    .word n_rdc - . - 2
+    xor si, si
+    mov di, 0x1000
+    mov cx, 750
+    repe cmpsw
+    jne fail
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov al, 0x18
+    out 0x80, al
+
+# ---- 19: мышь сидит на втором контроллере прерываний (линия 12), а он — на линии 2 первого. Прерывания запрещены,
+# программа сама забирает байт мыши: запрос обязан погаснуть на обоих контроллерах, иначе позже придёт пустое IRQ 15.
+    mov al, 0x11                        # второй контроллер: начало настройки
+    out 0xa0, al
+    mov al, 0x70                        # его прерывания — с номера 70h
+    out 0xa1, al
+    mov al, 0x02                        # подключён к линии 2
+    out 0xa1, al
+    mov al, 0x01
+    out 0xa1, al
+    mov al, 0xef                        # разрешена только линия 12
+    out 0xa1, al
+    mov al, 0x60                        # контроллер клавиатуры: разрешить прерывание мыши
+    out 0x64, al
+    mov al, 0x47
+    out 0x60, al
+    mov al, 0xd3                        # «считать следующий байт пришедшим от мыши»
+    out 0x64, al
+    mov al, 0x55
+    out 0x60, al
+    mov al, 0x0a                        # читать с порта 20h запросы, которые ждут
+    out 0x20, al
+    mov cx, 50000
+c_w:
+    in al, 0x20
+    test al, 0x04                       # запрос дошёл до первого контроллера
+    jnz c_1
+    loop c_w
+    jmp fail
+c_1:
+    in al, 0x60                         # забрать байт
+    cmp al, 0x55
+    jne fail
+    mov cx, 1000
+c_2:
+    in al, 0x20
+    test al, 0x04                       # и запроса больше нет
+    jz c_ok
+    loop c_2
+    jmp fail
+c_ok:
+    mov al, 0xff                        # вернуть как было
+    out 0xa1, al
+    mov al, 0x60
+    out 0x64, al
+    mov al, 0x45
+    out 0x60, al
+    mov al, 0x19
+    out 0x80, al
+
+# ---- 1A: сопроцессора нет, и программа должна это увидеть: fninit, fnstcw — и в памяти FFFFh вместо 037Fh. Команда при этом не
+# смеет писать в чужую память. У автора fninit и fnstcw писали два байта по адресу, оставшемуся от прошлой команды сложения.
+    mov di, 0x0a00
+    mov cx, 32
+    mov ax, 0x5a5a
+    cld
+    rep stosw
+    mov bx, 0x0a00
+    add bx, 0x10
+    fninit
+    mov bx, 0x0a00
+    add bx, 0x20
+    fnstcw [0x0a40]
+    cmp word ptr [0x0a40], 0xffff
+    jne fail
+    fnstsw ax
+    cmp ax, 0xffff
+    jne fail
+    mov di, 0x0a00
+    mov cx, 32
+    mov ax, 0x5a5a
+    repe scasw
+    jne fail
+    mov al, 0x1a
+    out 0x80, al
+
 # ---- 09: защищённый режим: таблица сегментов, бит PE, дальний переход в 32-битный код
     mov ax, cs
     mov ds, ax
@@ -467,6 +682,44 @@ pm_t1:
     pop ds
     .byte 0xcb                          # retf
 pm_touch_end:
+
+# Шаг 18: настройка карты — пары «регистр, значение» (что значит каждый — в esp/main/pc_net.h и pc_net.c).
+n_init:
+    .byte 0x00,0x21, 0x0e,0x49, 0x0a,0x00, 0x0b,0x00, 0x0c,0x04, 0x0d,0x00, 0x01,0x4c, 0x02,0x80, 0x03,0x4c
+    .byte 0x07,0xff, 0x0f,0x03, 0x00,0x61, 0x07,0x4d, 0x00,0x22
+n_init_end:
+# Начать обмен с памятью карты: AX — адрес, CX — байт, BL — команда (0Ah — читать, 12h — писать). DX = порт данных.
+n_dma:
+    mov dx, 0x308
+    out dx, al
+    inc dx
+    mov al, ah
+    out dx, al
+    inc dx
+    mov al, cl
+    out dx, al
+    inc dx
+    mov al, ch
+    out dx, al
+    mov dx, 0x300
+    mov al, bl
+    out dx, al
+    mov dx, 0x310
+    .byte 0xc3                          # ret
+# Дождаться конца обмена и погасить его признак.
+n_rdc:
+    mov dx, 0x307
+    mov cx, 50000
+n_r:
+    in al, dx
+    test al, 0x40
+    jnz n_rok
+    loop n_r
+    jmp fail
+n_rok:
+    mov al, 0x40
+    out dx, al
+    .byte 0xc3
 
 # Подпрограмма шагов 13 и 15: код «mov ax, число / retf» по адресу 3000h:BX, число меняется 300 раз.
 # Число пишется то словом, то двумя байтами подряд (две записи в память одна за другой).

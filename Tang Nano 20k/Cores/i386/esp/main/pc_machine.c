@@ -21,10 +21,13 @@
 #define L_BR_CMD  0x59
 #define L_BR_STAT 0x5A
 #define L_TIME    0x5B
+#define L_NET_CTL 0x5C
 #define W_TABLE   0x1000
 #define W_BRIDGE  0x1400
 #define W_RING    0x1800
 #define W_DISKBUF 0x1C00
+#define W_NETBUF_PUT 0x2000             // буфер сетевой карты: пишется по одному адресу,
+#define W_NETBUF_GET 0x1000             // читается по другому (почему — в fpga/pc_link.sv)
 
 static void wr(pc_machine_t *m, uint32_t word, uint32_t value) {
     if (m->io.write(m->io.ctx, word * 4, &value, 1) != 0) m->error = 1;
@@ -55,25 +58,33 @@ static void hw_tab_set(void *c, uint16_t port, uint8_t value) {
 static void hw_irq(void *c, int line) { wr(c, L_IRQ, 1u << line); }
 static void hw_irq_drop(void *c, int line) { wr(c, L_IRQ, 1u << (16 + line)); }
 static void hw_disk_status(void *c, uint8_t st) { wr(c, L_BUF_ST, st); }
-static void hw_buf_put(void *c, const uint16_t *words, int count) {
-    pc_machine_t *m = c;
+// Слова буфера блока (диска или сетевой карты): в слове LINK едет одно слово ПК, кусками по 64.
+static void words_put(pc_machine_t *m, uint32_t window, const uint16_t *words, int count) {
     uint32_t part[64];
     for (int i = 0; i < count; ) {
         int n = count - i < 64 ? count - i : 64;
         for (int k = 0; k < n; k++) part[k] = words[i + k];
-        if (m->io.write(m->io.ctx, (W_DISKBUF + (uint32_t)i) * 4, part, (uint32_t)n) != 0) m->error = 1;
+        if (m->io.write(m->io.ctx, (window + (uint32_t)i) * 4, part, (uint32_t)n) != 0) m->error = 1;
         i += n;
     }
 }
-static void hw_buf_get(void *c, uint16_t *words, int count) {
-    pc_machine_t *m = c;
+static void words_get(pc_machine_t *m, uint32_t window, uint16_t *words, int count) {
     uint32_t part[64];
     for (int i = 0; i < count; ) {
         int n = count - i < 64 ? count - i : 64;
-        if (m->io.read(m->io.ctx, (W_DISKBUF + (uint32_t)i) * 4, part, (uint32_t)n) != 0) m->error = 1;
+        if (m->io.read(m->io.ctx, (window + (uint32_t)i) * 4, part, (uint32_t)n) != 0) m->error = 1;
         for (int k = 0; k < n; k++) words[i + k] = (uint16_t)part[k];
         i += n;
     }
+}
+static void hw_buf_put(void *c, const uint16_t *words, int count) { words_put(c, W_DISKBUF, words, count); }
+static void hw_buf_get(void *c, uint16_t *words, int count) { words_get(c, W_DISKBUF, words, count); }
+static void hw_net_put(void *c, const uint16_t *words, int count) { words_put(c, W_NETBUF_PUT, words, count); }
+static void hw_net_get(void *c, uint16_t *words, int count) { words_get(c, W_NETBUF_GET, words, count); }
+static void hw_net_start(void *c, int words) { wr(c, L_NET_CTL, 1u << 24 | (uint32_t)words); }
+static void hw_net_tab(void *c, uint16_t port, const uint32_t *entries, int count) {
+    pc_machine_t *m = c;
+    if (m->io.write(m->io.ctx, (W_TABLE + port) * 4u, entries, (uint32_t)count) != 0) m->error = 1;
 }
 static void hw_buf_start(void *c, int words, uint8_t end_status) {
     wr(c, L_BUF_CTL, 1u << 24 | (uint32_t)end_status << 16 | (uint32_t)words);
@@ -155,6 +166,7 @@ int pc_machine_init(pc_machine_t *m, const pc_link_io_t *io, uint32_t ram_kb,
     m->hw.tab_set = hw_tab_set; m->hw.irq = hw_irq; m->hw.irq_drop = hw_irq_drop;
     m->hw.disk_status = hw_disk_status; m->hw.buf_put = hw_buf_put; m->hw.buf_get = hw_buf_get;
     m->hw.buf_start = hw_buf_start; m->hw.a20 = hw_a20; m->hw.cpu_reset = hw_cpu_reset;
+    m->hw.net_tab = hw_net_tab; m->hw.net_put = hw_net_put; m->hw.net_get = hw_net_get; m->hw.net_start = hw_net_start;
     m->ctrl = 0x04;                                 // процессор стоит, видео включено
     wr(m, L_CTRL, m->ctrl);
     // Таблица портов: та же, что зашита в ПЛИС, — пишем заново, чтобы состояние не зависело от прошлого запуска.
@@ -192,6 +204,10 @@ void pc_machine_sound(pc_machine_t *m, pc_sound_t *snd) {
     pc_sb_reset(&m->sb);
     m->last_event = pc_machine_time(m);
 }
+void pc_machine_net(pc_machine_t *m, pc_net_t *net, const uint8_t mac[6], void (*tx)(void *, const uint8_t *, int), void *tx_ctx) {
+    pc_net_init(net, &m->hw, mac, tx, tx_ctx);
+    m->net = net;
+}
 static int timed(uint32_t port) {                   // порты, которым важно время записи
     return port == 0x42 || port == 0x43 || port == 0x61 || (port >= 0x220 && port <= 0x22C) || port == 0x388 || port == 0x389 ||
            pc_sb_owns((uint16_t)port);
@@ -202,15 +218,26 @@ static void event(pc_machine_t *m, uint32_t ev, uint64_t at) {
     const uint32_t kind = ev >> 30, port = (ev >> 20) & 0x3FF;
     const uint8_t data = (uint8_t)ev;
     m->events++;
-    if (kind == 2) { pc_ide_block_done(&m->ide, data & 1); return; }
+    if (kind == 2) {                                // блок буфера закончен: чей — видно по порту данных
+        if (port == 0x1F0) pc_ide_block_done(&m->ide, data & 1);
+        else if (m->net) pc_net_block_done(m->net, data & 1);
+        return;
+    }
     if (kind != 0) return;                          // «порт прочитан» — пока никому не нужно
     if (port == 0x80) { m->post = data; if (m->on_post) m->on_post(m->post_ctx, data); }
     else if (port == 0x70) pc_cmos_index(&m->cmos, data);
     else if (port == 0x71) pc_cmos_write(&m->cmos, data);
     else if ((port >= 0x1F1 && port <= 0x1F7) || port == 0x3F6) pc_ide_write(&m->ide, (uint16_t)port, data);
+    else if (m->net && pc_net_owns((uint16_t)port)) pc_net_write(m->net, (uint16_t)port, data);
     else if (m->snd && pc_sb_owns((uint16_t)port)) pc_sb_write(&m->sb, at, (uint16_t)port, data);
     else if (m->snd) pc_snd_event(m->snd, at, (uint16_t)port, data);        // чужие порты модуль пропустит
 }
+
+/* Сколько раз подряд один вызов забирает кольцо. Пока слой разбирает события, ПК кладёт новые, и раньше вызов ждал
+ * пустого кольца. Но если программа читает порт с событием без остановки (установщик Windows 95 читает 22Eh тысячу раз
+ * подряд), кольцо не пустеет никогда: вызов не возвращался, рабочая задача не видела ни F12, ни сброса ZX Evolution
+ * (23.12.2026). Теперь остаток заберёт следующий вызов. Ожидающему ПК это не мешает: пока он ждёт, кольцо не растёт. */
+#define POLL_ROUNDS 4
 
 int pc_machine_poll(pc_machine_t *m) {
     static uint32_t words[512];
@@ -218,7 +245,8 @@ int pc_machine_poll(pc_machine_t *m) {
     int done = 0;
     uint32_t st = rd_stable(m, L_STATUS);
     uint32_t wp = (st >> 16) & 0x1FF;
-    while (m->ring_rp != wp) {
+    for (int round = 0; m->ring_rp != wp; round++) {
+        if (round == POLL_ROUNDS) return done;      // ответ ждущему порту — только при пустом кольце, см. ниже
         // забрать всё, что накопилось (кусками: до конца окна или до указателя записи), и сразу освободить место
         uint32_t total = 0;
         int sound = 0;
@@ -256,6 +284,10 @@ int pc_machine_poll(pc_machine_t *m) {
         else if (!write && port == 0x60) resp = pc_kbc_read(&m->kbc);
         else if (write && (port == 0x60 || port == 0x64)) pc_kbc_write(&m->kbc, (uint16_t)port, (uint8_t)w);
         else if (write && port == 0x1F6) pc_ide_select(&m->ide, (uint8_t)w);
+        else if (m->net && pc_net_owns((uint16_t)port)) {
+            if (write) pc_net_write(m->net, (uint16_t)port, (uint8_t)w);
+            else resp = pc_net_read(m->net, (uint16_t)port);
+        }
         else if (m->snd && pc_sb_owns((uint16_t)port)) {
             if (write) pc_sb_write(&m->sb, pc_machine_time(m), (uint16_t)port, (uint8_t)w);
             else resp = pc_sb_read(&m->sb, (uint16_t)port);

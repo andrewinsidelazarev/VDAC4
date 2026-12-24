@@ -35,7 +35,7 @@ parameter DEVICE = "GW2AR-18C";
 generate if (FBDIV_SEL == 21) begin : g_sys
     assign CLKOUT = pc_tb2.clk66, CLKOUTD = pc_tb2.clk33, LOCK = pc_tb2.lock;
 end else begin : g_hdmi
-    assign CLKOUT = 1'b0, CLKOUTD = 1'b0, LOCK = pc_tb2.lock;
+    assign CLKOUT = 1'b0, CLKOUTD = pc_tb2.vclk, LOCK = pc_tb2.lock_h;   // свой LOCK: модель роняет его на ходу
 end endgenerate
 assign CLKOUTP = CLKOUT, CLKOUTD3 = 1'b0;
 endmodule

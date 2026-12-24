@@ -84,6 +84,8 @@ port(0x22A, 0x22A, R_WAIT, W_NONE, note='Sound Blaster: данные от DSP')
 port(0x22C, 0x22C, R_TAB, W_RING, val=0x7F, note='Sound Blaster: команды; ответ — «готов принять»')
 port(0x22E, 0x22E, R_TAB_EV, W_NONE, val=0x7F, note='Sound Blaster: есть ли данные; чтение снимает прерывание')
 port(0x22F, 0x22F, R_TAB_EV, W_NONE, val=0xFF, note='Sound Blaster 16: снять прерывание 16 бит')
+# Порты сетевой карты 300h…31Fh здесь пустые: их режимы пишет сама карта, когда она подключена (esp/main/pc_net.c),
+# — у неё под одними номерами три страницы регистров, и режимы меняются на ходу.
 port(0x330, 0x330, R_WAIT, W_RING, note='MPU-401: данные')
 port(0x331, 0x331, R_TAB, W_RING, val=0xBF, note='MPU-401: статус и команды')
 port(0x378, 0x378, R_TAB, W_RING_ECHO, val=0xFF, note='LPT1: данные (Covox)')

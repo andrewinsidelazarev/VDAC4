@@ -65,7 +65,7 @@ for name in ('pc_tb2.sv', 'sdram_sim.v', 'prims_sim.v'):
 order = ['z386_pkg.sv', 'alu.sv', 'alu_alt.sv', 'biu.sv', 'decoder.sv', 'dsp_mul.sv', 'l1_cache.sv', 'l1_icache.sv',
          'paging_tlb.sv', 'paging_unit.sv', 'paging_walker.sv', 'prefetch.sv', 'protection.sv', 'segmentation_unit.sv',
          'ucode_rom.sv', 'z386.sv', 'nano_vga_regs.sv', 'nano_video.sv', 'nano_pit0.sv', 'nano_pic.sv', 'nano_audio.sv',
-         'pc_core.sv', 'pc_iodisp.sv', 'pc_sdram.sv', 'pc_opl_stub.sv', 'nes_osd_font.sv', 'pc_osd.sv', 'tmds_encoder.sv',
+         'pc_core.sv', 'pc_iodisp.sv', 'pc_sdram.sv', 'pc_opl_stub.sv', 'nes_osd_font.sv', 'pc_osd.sv', 'pc_scaler.sv', 'tmds_encoder.sv',
          'hdmi_tx.sv', 'next_qspi.sv', 'fb_sdspi.sv', 'pc_link.sv', 'cp_spi.sv', 'next_cp.sv', 'next_evo_reset.sv', 'pc_pll.v',
          'pc_pll_hdmi.v', 'pc_vdac4.sv', 'prims_sim.v', 'sdram_sim.v', 'pc_tb2.sv']
 
@@ -81,7 +81,7 @@ if not args.no_build:
     inc = tool / 'share/verilator/include'
     command = ['/nologo', '/EHsc', '/std:c++20', '/utf-8', '/O2', '/MD', '/DVL_TIME_CONTEXT', '/MP16', '/bigobj',
                '/I' + str(inc), '/I' + str(inc / 'vltstd'), '/Iobj', '/I' + str(ROOT / 'esp' / 'main'),
-               str(SIM / 'pc_model2.cpp'), *[str(ROOT / 'esp' / 'main' / f) for f in ('pc_machine.c', 'pc_ide.c', 'pc_kbc.c', 'pc_cmos.c', 'pc_menu.c', 'pc_opl.c', 'pc_sound.c', 'pc_sb.c', 'pc_cache.c')],
+               str(SIM / 'pc_model2.cpp'), *[str(ROOT / 'esp' / 'main' / f) for f in ('pc_machine.c', 'pc_ide.c', 'pc_kbc.c', 'pc_cmos.c', 'pc_menu.c', 'pc_opl.c', 'pc_sound.c', 'pc_sb.c', 'pc_cache.c', 'pc_net.c')],
                *map(str, obj.glob('*.cpp')), str(inc / 'verilated.cpp'), str(inc / 'verilated_threads.cpp'),
                '/Fepc_model2.exe']
     (stage / 'compile.rsp').write_text(subprocess.list2cmdline(command), encoding='utf-8')

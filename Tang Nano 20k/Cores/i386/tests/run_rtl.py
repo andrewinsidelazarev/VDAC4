@@ -20,6 +20,13 @@ BENCHES = {
     'sdram_d55': SDRAM + (['-Ptb_sdram.CLK_DLY=5.5'],),         # и на 5,5 нс
     'sdram_d75': SDRAM + (['-Ptb_sdram.CLK_DLY=7.5'],),         # и на 7,5 нс — с запасом к расчёту по разводке
 }
+# Блок растяжки до 720p: 400, 350 и 480 строк картинки; данные строк готовы сразу, никогда (блок рисует только
+# к сроку) и с опозданием до 60 мкс при сдвинутом такте машины. Стенд сверяет каждую точку двух кадров.
+SCALER = ('tests/tb_scaler.sv', ['fpga/pc_scaler.sv'])
+for _n in (400, 350, 480):
+    BENCHES[f'scaler_{_n}'] = SCALER + ([f'-Ptb_scaler.LINES={_n}'],)
+    BENCHES[f'scaler_{_n}_force'] = SCALER + ([f'-Ptb_scaler.LINES={_n}', '-Ptb_scaler.READY=1', '-Ptb_scaler.PH=3.1'],)
+    BENCHES[f'scaler_{_n}_late'] = SCALER + ([f'-Ptb_scaler.LINES={_n}', '-Ptb_scaler.READY=2', '-Ptb_scaler.PH=9.7'],)
 
 
 def run(name):

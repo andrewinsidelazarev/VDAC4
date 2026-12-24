@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * I386.ELF 0.6 (22.12.2026): слой ESP ядра «ПК 386» VDAC4 (Cores/i386, личность 08).
+ * I386.ELF 0.8 (23.12.2026): слой ESP ядра «ПК 386» VDAC4 (Cores/i386, личность 08).
  *
- * СОСТОЯНИЕ: первый вариант, НА ПЛАТЕ НЕ ЗАПУСКАЛСЯ. Устройства ПК (pc_ide.c, pc_kbc.c, pc_cmos.c) и ведение
- * машины по LINK (pc_machine.c) проверены на ПК вместе с ядром (sim/, tests/); здесь — только их связь
- * с прошивкой ESP, она на ПК не проверяется.
+ * СОСТОЯНИЕ: 0.7 работает на плате; 0.8 на плате ещё не запускался. Устройства ПК (pc_ide.c, pc_kbc.c, pc_cmos.c,
+ * pc_net.c) и ведение машины по LINK (pc_machine.c) проверены на ПК вместе с ядром (sim/, tests/); здесь — только
+ * их связь с прошивкой ESP, она на ПК не проверяется.
  *
  * ЧТО ДЕЛАЕТ. Загружает ядро, ждёт, пока оно очистит память, кладёт в неё BIOS с карты Tang, подключает образы
  * жёсткого диска и компакт-диска, отпускает процессор ПК и дальше обслуживает его порты: читает кольцо
@@ -45,6 +45,9 @@
  * Команды плагина WC VDAC4 Cores — как у C64.ELF и MD.ELF: START 0x70, INPUT 0x71, STATUS 0x72, EXIT 0x73.
  * Клавиатура Evo приходит кодами PS/2 набора 2 — ровно то, что ждёт контроллер клавиатуры ПК (pc_kbc.c).
  *
+ * 0.8: СЕТЬ — карта NE2000 (pc_net.c), «домашняя сеть» 10.0.2.0/24 для ПК (pc_nat.c) и выход в Wi-Fi (pc_wifi.h).
+ *      Нужно ядро 0.2 (b20): в нём второй буфер для порта данных карты. Со старым ядром ПК работает без сети.
+ *
  * 0.7: ГРОМКОСТЬ — штатный нормализатор прошивки (pc_level.h): Doom играл на −36 LUFS, теперь всё выводится к −12.
  *      Бесконечный писк: очередь звука забивали записи «покажи счётчик таймера», и команда «выключить динамик»
  *      терялась (pc_snd_event). RESET PC после Doom — с первого раза: сброс чистит байт CMOS 0Fh (pc_cmos_reset).
@@ -66,7 +69,7 @@
 #include "pc_fat.h"
 #include "pc_cache.h"
 
-#define APP_VERSION "0.7"
+#define APP_VERSION "0.11"
 #define PC_PERSONALITY 0x08u
 #define SILENCE_MS 1500u            /* плагин молчит дольше — Evo сбросилась: назад в слот 0 */
 #define RAM_KB 7680u                /* память ПК: 7,5 МБ (ещё 0,5 МБ SDRAM — видеопамять) */
@@ -90,7 +93,7 @@ static uint8_t mouse_buttons, mouse_last_x, mouse_last_y, mouse_base = 1;
 
 static pc_machine_t machine;
 static void *hdd_file, *cd_file;
-static uint32_t hdd_sectors;
+static uint32_t hdd_sectors, cd_sectors;             /* длина файлов образов, секторов по 512 байт */
 static pc_cache_t hdd_cache;                         /* кэш жёсткого диска и его память (PSRAM) */
 static uint8_t *cache_mem;
 static uint32_t cache_bytes;
@@ -108,6 +111,7 @@ static void fail(const char *text)
 }
 
 #include "pc_audio.h"
+#include "pc_wifi.h"
 
 /* --- LINK: прошивка даёт за вызов не больше 16 слов --- */
 static int io_read(void *ctx, uint32_t addr, uint32_t *words, uint32_t count)
@@ -274,6 +278,7 @@ static int insert_cd(const char *path)
     if (core->sd_open(path, 0, &sectors, &file) != ZM_OK || sectors < 4) return -1;
     void *old = cd_file;
     cd_file = file;
+    cd_sectors = sectors;
     const pc_blk_t blk = {cd_file, sectors / 4, cd_read, NULL};
     pc_ide_insert(&machine.ide, 1, &blk);
     if (old) core->sd_close(old);
@@ -315,6 +320,7 @@ static void restart_pc(void)
     pc_kbc_reset(&machine.kbc);
     pc_sb_reset(&machine.sb);
     pc_cmos_reset(&machine.cmos);
+    net_reset();
     snd.ctl_in = 0;
     snd_restart = 1;
     core->delay(2);
@@ -403,11 +409,25 @@ static int create_progress(void *ctx, const char *name)
     core->delay(1);
     return exit_req || !running;
 }
-/* Новый образ жёсткого диска: файл /PC/DISKn.IMG нужной длины, разметка и копия DOS с текущего диска.
- * Пока идёт копирование, ПК стоит на ближайшем обращении к устройствам и потом продолжает с того же места. */
-static int menu_create(void *ctx, int size, char *path, int cap)
+/* Сравнение путей без учёта регистра: имена на карте FAT пишут и так, и так. */
+static int same_path(const char *a, const char *b)
 {
-    static const uint16_t cylinders[3] = {136, 508, 1015};           /* 70, 250, 500 МБ */
+    for (; *a && *b; a++, b++) {
+        const int x = *a >= 'a' && *a <= 'z' ? *a - 32 : *a, y = *b >= 'a' && *b <= 'z' ? *b - 32 : *b;
+        if (x != y) return 0;
+    }
+    return *a == *b;
+}
+/* Новый образ жёсткого диска: файл /PC/DISKn.IMG нужной длины, разметка и копия DOS и DOS Navigator.
+ * ОТКУДА СИСТЕМА. С установочного компакт-диска ядра /PC/I386.ISO: на нём DOS и DOS Navigator есть всегда, и
+ * испортить его программы ПК не могут — образ компакт-диска только читается. (До слоя 0.11 система бралась с
+ * текущего диска C:, и с диска, созданного раньше, DOS Navigator на новый диск не попадал — на том его не было.)
+ * Нет такого файла или он не тот — берём DOS с текущего диска C:.
+ * Пока идёт копирование, ПК стоит на ближайшем обращении к устройствам и потом продолжает с того же места. */
+#define BASE_IMAGE "/PC/I386.ISO"
+static int menu_create(void *ctx, int size, int lang, char *path, int cap)
+{
+    static const uint16_t cylinders[4] = {136, 508, 1015, 2048};     /* 70, 250, 500 МБ и 1 ГБ (1008 МБ) */
     const uint32_t sectors = (uint32_t)cylinders[size] * 1008u;
     uint32_t got = 0;
     void *file = NULL;
@@ -428,8 +448,21 @@ static int menu_create(void *ctx, int size, char *path, int cap)
     for (int tries = 0; tries < 100 && r == ZM_BUSY; tries++) { r = core->sd_create(path, sectors); if (r == ZM_BUSY) core->delay(5); }
     if (r != ZM_OK) { core->log("i386: sd_create %d", r); return r == ZM_NO_MEMORY ? -1 : -2; }
     if (core->sd_open(path, 1, &got, &file) != ZM_OK || got < sectors) { if (file) core->sd_close(file); return -2; }
-    const pc_blk_t dst = {file, sectors, hdd_read, hdd_write}, src = {hdd_file, hdd_sectors, hdd_read, NULL};
-    r = pc_fat_create(&dst, hdd_file ? &src : NULL, create_progress, ctx);
+    const int language = lang ? PC_FAT_LANG_RU : PC_FAT_LANG_EN;
+    const pc_blk_t dst = {file, sectors, hdd_read, hdd_write}, now = {hdd_file, hdd_sectors, hdd_read, NULL};
+    void *base = NULL;
+    uint32_t base_sectors = 0;
+    if (cd_file && same_path(cd_path, BASE_IMAGE)) { base = cd_file; base_sectors = cd_sectors; }   /* он уже открыт: вставлен в привод */
+    else {
+        r = ZM_BUSY;
+        for (int tries = 0; tries < 100 && r == ZM_BUSY; tries++) { r = core->sd_open(BASE_IMAGE, 0, &base_sectors, &base); if (r == ZM_BUSY) core->delay(5); }
+        if (r != ZM_OK) base = NULL;
+    }
+    const pc_blk_t from = {base, base_sectors, hdd_read, NULL};
+    r = base ? pc_fat_create(&dst, &from, language, create_progress, ctx) : 0;
+    core->log("i386: %s: DOS from %s", path, r > 0 ? BASE_IMAGE : hdd_file ? hdd_path : "nowhere");
+    if (r == 0) r = pc_fat_create(&dst, hdd_file ? &now : NULL, language, create_progress, ctx);   /* запасной источник — диск C: */
+    if (base && base != cd_file) core->sd_close(base);
     core->sd_close(file);
     core->log("i386: %s: result %d, %u ms", path, r, (unsigned)(core->millis() - t0));
     return r > 0 ? 0 : r == 0 ? 1 : r == PC_FAT_STOPPED ? -3 : -2;
@@ -477,6 +510,7 @@ static int load_core(void)
         if (insert_cd(path) != 0) cd_path[0] = 0;
     }
     pc_ide_reset(&machine.ide);
+    net_start();
     {
         const pc_menu_host_t host = {NULL, osd_row, osd_show, menu_list, menu_set_hdd, menu_set_cd, menu_reset, menu_create};
         pc_menu_init(&menu, &host);
@@ -502,6 +536,7 @@ static int load_core(void)
 static void leave_core(void)
 {
     pc_machine_run(&machine, 0);
+    net_leave();
     close_images();
     cache_free();
     if (core->core_back(10000) != ZM_OK) { fail("could not return the Tang to TS-Config (slot 0)"); return; }
@@ -581,14 +616,15 @@ static void worker(void *arg)
         if (!load_core()) continue;
         uint32_t busy_since = core->millis();
         int idle_polls = 0;
-        uint32_t sound_ms = 0;
+        uint32_t sound_ms = 0, lock_check_ms = busy_since;
+        int video_lost = 0, sys_lost = 0;
         while (running && state == 2) {
             input_poll();
             mouse_poll();
             /* Пока процессор ПК обращается к устройствам, опрашиваем без пауз: от задержки ответа зависит
              * скорость диска. Затишье — спим миллисекунду. Раз в 50 мс работы без пауз уступаем такт остальным
              * задачам прошивки. */
-            const int did = pc_machine_poll(&machine);
+            const int did = pc_machine_poll(&machine) | net_to_pc();
             const uint32_t now = core->millis();
             /* Раз в миллисекунду — время машины звуковой задаче и ход Sound Blaster: забрать байты, дать прерывание */
             if (now != sound_ms) {
@@ -598,6 +634,20 @@ static void worker(void *arg)
                 snd_set_now(pc_sb_ready(&machine.sb, t8));
             }
             if (machine.error) { fail("LINK exchange with the core failed"); leave_core(); break; }
+            /* Раз в секунду: не пропадал ли захват ФАПЧ (слово 50h; ядро это запоминает). Бит 28 — ФАПЧ HDMI,
+             * бит 27 — ФАПЧ процессора и памяти (ядро 0.5 и новее). Ни развёртка, ни ПК от провала не сбрасываются,
+             * но в журнале он должен быть виден. О каждой ФАПЧ сообщаем один раз. */
+            if ((!video_lost || !sys_lost) && (int32_t)(now - lock_check_ms) >= 1000) {
+                uint32_t ctl = 0;
+                lock_check_ms = now;
+                if (core->link_read(0x50u * 4u, &ctl, 1) == 0 && core_version >= 0x08030000u) {
+                    if (!video_lost && (ctl >> 28 & 1)) { video_lost = 1; core->log("i386: HDMI PLL lost lock for a moment"); }
+                    if (!sys_lost && core_version >= 0x08050000u && (ctl >> 27 & 1)) {
+                        sys_lost = 1;
+                        core->log("i386: system PLL lost lock for a moment");
+                    }
+                }
+            }
             core->mutex_lock(lock);
             const int32_t quiet = (int32_t)(now - alive_ms);
             core->mutex_unlock(lock);
@@ -707,7 +757,7 @@ static void stop(void)
 {
     running = 0;
     if (wake) core->signal_give(wake);
-    for (unsigned i = 0; i < 2000 && (!worker_done || !audio_done); i++) core->delay(10);
+    for (unsigned i = 0; i < 2000 && (!worker_done || !audio_done || !net_finished()); i++) core->delay(10);
 }
 
 int main(int argc, char **argv)

@@ -70,10 +70,10 @@ static int h_set_cd(void *c, const char *path) {
     return 0;
 }
 static void h_reset(void *c) { (void)c; reset_calls++; }
-static int create_calls, create_size, create_result;
-static int h_create(void *c, int size, char *path, int cap) {
+static int create_calls, create_size, create_lang, create_result;
+static int h_create(void *c, int size, int lang, char *path, int cap) {
     (void)c;
-    create_calls++; create_size = size;
+    create_calls++; create_size = size; create_lang = lang;
     snprintf(path, (size_t)cap, "/PC/DISK1.IMG");
     HAS("во время создания видно «ждите»", 27, "PLEASE WAIT");
     return create_result;
@@ -194,10 +194,16 @@ int main(void) {
     // новый диск: выбор размера, отказ, успех — и курсор сразу на выборе диска
     KEYS(PC_KEY_DOWN, PC_KEY_DOWN, PC_KEY_DOWN, PC_KEY_ENTER);
     HAS("экран нового диска", 0, "NEW HARD DISK"); HAS("размер", 3, "250 MB");
+    HAS("размер 1 ГБ", 5, "1 GB");
     create_result = -1; KEYS(PC_KEY_DOWN, PC_KEY_ENTER);
-    CHECK("создание: размер", create_size, 1); HAS("нет места", 27, "NOT ENOUGH SPACE");
-    create_result = 0; KEYS(PC_KEY_UP, PC_KEY_ENTER);
-    CHECK("создание: вызовов", create_calls, 2); CHECK("создание: 70 МБ", create_size, 0);
+    CHECK("размер выбран — диск ещё не создаётся", create_calls, 0); HAS("экран языка", 0, "250 MB - LANGUAGE");
+    HAS("язык: русский", 3, "RUSSIAN"); CHECK("язык: курсор на английском", selected, 2);
+    KEYS(PC_KEY_DOWN, PC_KEY_ENTER);
+    CHECK("создание: размер", create_size, 1); CHECK("создание: русский", create_lang, 1); HAS("нет места", 27, "NOT ENOUGH SPACE");
+    KEYS(PC_KEY_ESC);
+    HAS("назад к размеру", 3, "250 MB");
+    create_result = 0; KEYS(PC_KEY_UP, PC_KEY_ENTER, PC_KEY_UP, PC_KEY_ENTER);
+    CHECK("создание: вызовов", create_calls, 2); CHECK("создание: 70 МБ", create_size, 0); CHECK("создание: английский", create_lang, 0);
     HAS("готово: имя", 27, "DISK1.IMG IS READY"); CHECK("готово: курсор на выборе диска", selected, 2);
 
     // сброс ПК
