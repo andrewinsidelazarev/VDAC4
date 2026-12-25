@@ -17,6 +17,7 @@
 #include "zifi/bringup_log.hpp"
 #include "zifi/core_cache_client.hpp"
 #include "zifi/core_store.hpp"
+#include "zifi/file_swap.hpp"
 #include "zifi/ft_host.hpp"
 #include "zifi/ft_rom.hpp"
 #include "zifi/net_console.hpp"
@@ -523,6 +524,9 @@ void serveSdPut(int client, const char* line) {
       problem = "cannot create the folder on the Tang SD card";
     }
     if (problem == nullptr) {
+      file_swap::recover(full);
+    }
+    if (problem == nullptr) {
       FILE* f = fopen(temp, "wb");
       if (f == nullptr) {
         problem = "cannot create the file on the Tang SD card";
@@ -548,9 +552,9 @@ void serveSdPut(int client, const char* line) {
       problem = "read-back of the written file does not match";
     }
     if (problem == nullptr) {
-      remove(full);                     // прежний файл (если был): FatFs не переименовывает поверх
-      if (rename(temp, full) != 0) {
-        problem = "rename on the Tang SD card failed";
+      problem = file_swap::put(temp, full);        // прежний файл — в сторону, а не вон (0.1.198)
+      if (problem == nullptr) {
+        file_swap::finish(full, true);
       }
     }
     if (problem != nullptr) {

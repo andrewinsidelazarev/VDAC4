@@ -22,6 +22,11 @@ namespace zifi {
 // прежним путём, CMD17 с повторами. Запись — CMD24 с CRC16, ответ данных и ожидание конца записи; несколько блоков — серией CMD25
 // (0.1.137), при отказе посреди серии остаток — по одному блоку; кадр следующего блока серии
 // готовится, пока мост передаёт текущий (0.1.139). SDSC адресуется байтами, SDHC и SDXC — блоками.
+//
+// Карта после блока и после конца серии занята — пишет свою flash; ждать её до 5 с (0.1.198, waitFree).
+// Занятая карта не слышит ничего, поэтому «стоп» серии и команды — только свободной. Замолчала или
+// не дописала — lost_: следующее обращение подключает её заново (reattach), а запись, которую она могла
+// потерять, возвращает false. CRC команд и блоков сверяет и сама карта (CMD59).
 struct SdBridgeIo {
   void* ctx;
   bool (*read)(void* ctx, uint32_t address, uint32_t* words, size_t count);         // до 16 слов
@@ -64,7 +69,11 @@ class SdBridgeCard {
   // Карта: 80 тактов, CMD0, CMD8, ACMD41, CMD58, CSD — объём; затем быстрый SCK (≤ 25 МГц).
   // nullptr — готова; иначе — что не так.
   const char* init();
+  // Та же карта — заново, том на ней остаётся в силе (0.1.198): init() и сверка паспорта CID. В слоте
+  // другая карта — отказ, и ready() = false, пока её не подключат через init().
+  const char* reattach();
   bool ready() const { return ready_; }
+  bool crcChecked() const { return crcOn_; }   // карта сверяет CRC сама
   bool highCapacity() const { return sdhc_; }
   uint32_t sectors() const { return sectors_; }
   uint32_t sckKhz() const { return sckKhz_; }
@@ -95,6 +104,8 @@ class SdBridgeCard {
   uint32_t errors() const { return errors_; }
   // Сколько раз серия чтения CMD18 оборвалась и блок пришлось читать отдельно
   uint32_t readBreaks() const { return readBreaks_; }
+  // Сколько раз карту пришлось подключать заново (0.1.198)
+  uint32_t revives() const { return revives_; }
 
  private:
   static constexpr uint32_t kXfer = 0, kFill = 1, kWait = 2, kReadOp = 3, kBusy = 4, kStream = 5;
@@ -104,8 +115,8 @@ class SdBridgeCard {
   // Кадр блока серии (0xFF, маркер 0xFC, 512 байтов, CRC16) — в TX моста со слова word
   bool putFrame(const uint8_t* block, uint32_t word);
   // Блоки в серию CMD25 (открыть, если не открыта; 0.1.137/0.1.138). done — сколько блоков карта
-  // приняла; false — серия оборвана (и уже закрыта).
-  bool writeMulti(uint32_t lba, const uint8_t* data, uint32_t count, uint32_t& done);
+  // приняла; opened — серию карта открыла; false — серия оборвана (и уже закрыта).
+  bool writeMulti(uint32_t lba, const uint8_t* data, uint32_t count, uint32_t& done, bool& opened);
   bool seriesOpen_ = false;             // CMD25 открыта: следующий блок серии — seriesNext_
   uint32_t seriesNext_ = 0;
 
@@ -134,12 +145,20 @@ class SdBridgeCard {
   bool txPut(const uint8_t* bytes, uint32_t count, uint32_t word = 0);
   bool rxGet(uint8_t* bytes, uint32_t count, uint32_t word = 0);   // со слова word
   // команда: R1 (0xFF — ответа нет)
-  uint8_t command(uint8_t index, uint32_t arg, uint8_t crc);
+  uint8_t command(uint8_t index, uint32_t arg, uint8_t crc);       // искажённую в пути — повторить
+  uint8_t commandOnce(uint8_t index, uint32_t arg, uint8_t crc);
   uint8_t appCommand(uint8_t index, uint32_t arg);
+  bool waitFree();             // дождаться, пока карта допишет (до 5 с)
+  bool usable();               // карта готова; потерянную — подключить заново
+  bool ptrIs(uint32_t word, uint32_t blockBytes);   // PTR моста — тот, что записали
   bool readBlock(uint32_t lba, uint8_t* data);   // CMD17, до трёх попыток
   bool writeBlock(uint32_t lba, const uint8_t* data);
-  bool readCsd(uint8_t csd[16]);
-  bool stopTransmission(uint32_t busyBytes);   // CMD12: команда, байт мусора, R1, конец «занята»
+  // CMD9 — CSD, CMD10 — CID: 16 байтов, до трёх попыток; *intact — CRC16 сошёлся
+  bool readRegister(uint8_t index, uint8_t out[16], bool* intact);
+  uint8_t stopTransmission();  // CMD12: команда, байт мусора, R1, конец «занята»; ответ — R1
+  bool closeSeries();          // маркер «стоп» серии CMD25 и конец «занята»
+  bool written();              // CMD13: карта дописала без сбоя
+  bool waitByte(uint32_t count, uint32_t* stat);    // WAIT моста, повтор пропавшей команды
 
   const SdBridgeIo& io_;
   const SdBridgeLayout* layout_ = &kSdLayoutStd;
@@ -147,12 +166,16 @@ class SdBridgeCard {
   uint32_t divFast_ = 0;
   uint32_t div_ = 0xFF;      // полупериод SCK − 1, что сейчас в SD_CTRL
   bool ready_ = false;
+  bool lost_ = false;        // карта замолчала или не дописала: перед следующей командой — reattach
+  bool crcOn_ = false;       // CMD59 принята
+  uint8_t cid_[16] = {};     // паспорт карты; нули — не прочитан
   bool sdhc_ = false;
   uint32_t sectors_ = 0;
   uint32_t sckKhz_ = 0;
   uint32_t crcRetries_ = 0;
   uint32_t errors_ = 0;
   uint32_t readBreaks_ = 0;
+  uint32_t revives_ = 0;
 };
 
 // CRC16-CCITT (полином 0x1021, начальное 0) блока данных SD и CRC7 команды

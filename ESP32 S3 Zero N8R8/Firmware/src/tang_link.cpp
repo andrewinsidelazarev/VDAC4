@@ -771,6 +771,23 @@ LinkGuard::~LinkGuard() {
   }
 }
 
+void sleepWithoutLock() {
+  // Вложенный захват (кроме своего, LINK держит кто-то выше по вызовам) не трогать: отдать его нельзя
+  const bool mine = g_lock != nullptr && xSemaphoreGetMutexHolder(g_lock) == xTaskGetCurrentTaskHandle() &&
+                    g_heldDepth == 1;
+  if (!mine) {
+    vTaskDelay(1);
+    return;
+  }
+  const char* file = g_heldFile.load();
+  const int line = g_heldLine.load();
+  const uint32_t address = g_heldAddress.load();
+  giveLock();
+  vTaskDelay(1);
+  while (!takeLock(file, line, address)) {   // LinkGuard вызывающего считает LINK своим: без него не выйти
+  }
+}
+
 uint32_t clockHz() { return ready() ? link_spi3::clockHz() : 0; }
 
 bool read(uint32_t address, uint32_t* words, size_t count, const char* file, int line) {

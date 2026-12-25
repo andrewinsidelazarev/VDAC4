@@ -23,6 +23,7 @@
 #include "zifi/sha256.hpp"
 #include "zifi/tang_flash.hpp"
 #include "zifi/tang_link.hpp"
+#include "zifi/file_swap.hpp"
 #include "zifi/tang_sd.hpp"
 
 namespace zifi {
@@ -459,6 +460,9 @@ bool Vdac4BoardEsp::tangSdWrite(const char* path, const uint8_t* data, uint32_t 
       problem = "cannot create the folder";
     }
     if (problem == nullptr) {
+      file_swap::recover(full);
+    }
+    if (problem == nullptr) {
       FILE* f = fopen(temp, "wb");
       if (f == nullptr) {
         problem = "cannot create the file";
@@ -480,13 +484,14 @@ bool Vdac4BoardEsp::tangSdWrite(const char* path, const uint8_t* data, uint32_t 
       problem = "read-back does not match";
     }
     if (problem == nullptr) {
-      remove(full);                     // FatFs не переименовывает поверх прежнего
-      if (rename(temp, full) != 0) {
-        problem = "rename failed";
+      problem = file_swap::put(temp, full);        // прежний файл — в сторону, а не вон (0.1.198)
+      if (problem == nullptr) {
+        const bool good = sdSame(full, data, size, chunk);
+        file_swap::finish(full, good);
+        if (!good) {
+          problem = "file differs after rename";
+        }
       }
-    }
-    if (problem == nullptr && !sdSame(full, data, size, chunk)) {
-      problem = "file differs after rename";
     }
     if (problem != nullptr) {
       remove(temp);

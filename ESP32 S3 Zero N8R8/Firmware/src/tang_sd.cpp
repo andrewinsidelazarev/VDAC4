@@ -45,7 +45,8 @@ bool linkWrite(void*, uint32_t address, const uint32_t* words, size_t count) {
   return tang::write(address, words, count);
 }
 uint32_t nowMs(void*) { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
-void yieldMs(void*) { vTaskDelay(1); }  // 1 тик (1 мс): ядру ESP — его фоновая задача IDLE
+// 1 тик (1 мс): ядру ESP — его фоновая задача IDLE, другим задачам — LINK (0.1.198)
+void yieldMs(void*) { tang::sleepWithoutLock(); }
 
 const SdBridgeIo g_io = {nullptr, linkRead, linkWrite, nowMs, yieldMs};
 
@@ -66,6 +67,16 @@ uint32_t g_reloads = 0;      // перезагрузок ПЛИС при мон�
 bool g_mounted = false;
 
 bool sameCore() { return tang::ready() && tang::reloads() == g_reloads; }
+
+// Карта замолчала или не дописала, и драйвер подключал её заново (0.1.198): в журнал, один раз на случай
+void noteRevives() {
+  static uint32_t seen = 0;
+  if (g_card.revives() != seen) {
+    seen = g_card.revives();
+    bringupLog(kTag, "card stopped answering: %s (%u times since start)",
+               g_card.ready() ? "attached again" : "NOT back", static_cast<unsigned>(seen));
+  }
+}
 
 // Ядро на LINK — ядро видео (BOOT [31:20] = 0xB01)? Версию проверяет вызывающий.
 bool isVideoCore() {
@@ -89,7 +100,9 @@ DRESULT diskRead(BYTE, BYTE* buff, uint32_t sector, unsigned count) {
   }
   diskPause();
   tang::LinkGuard guard;
-  return g_card.read(sector, buff, count) ? RES_OK : RES_ERROR;
+  const bool ok = g_card.read(sector, buff, count);
+  noteRevives();
+  return ok ? RES_OK : RES_ERROR;
 }
 
 DRESULT diskWrite(BYTE, const BYTE* buff, uint32_t sector, unsigned count) {
@@ -98,7 +111,12 @@ DRESULT diskWrite(BYTE, const BYTE* buff, uint32_t sector, unsigned count) {
   }
   diskPause();
   tang::LinkGuard guard;
-  return g_card.write(sector, buff, count) ? RES_OK : RES_ERROR;
+  const bool ok = g_card.write(sector, buff, count);
+  noteRevives();
+  if (!ok) {
+    bringupLog(kTag, "card write failed at sector %u (%u)", static_cast<unsigned>(sector), count);
+  }
+  return ok ? RES_OK : RES_ERROR;
 }
 
 DRESULT diskIoctl(BYTE, BYTE cmd, void* buff) {
@@ -133,7 +151,9 @@ int g_sessionDepth = 0;
 void closeSeries() {
   if (g_card.writing() && sameCore()) {
     tang::LinkGuard guard;
-    g_card.flush();
+    if (!g_card.flush()) {
+      bringupLog(kTag, "card did not finish the last write");
+    }
   }
 }
 
@@ -173,7 +193,8 @@ Session::~Session() {
   }
 }
 
-bool mounted() { return g_mounted && sameCore(); }
+// Карту вынули или сменили (0.1.198, ready() = false) — том больше не наш: mount() подключит его заново
+bool mounted() { return g_mounted && sameCore() && g_card.ready(); }
 
 const char* fatDrive() { return g_mounted ? g_drive : ""; }
 
@@ -183,10 +204,10 @@ const char* mount() {
     return kHeldByWc;
   }
   if (g_mounted) {
-    if (sameCore()) {
+    if (mounted()) {
       return nullptr;
     }
-    unmount();                  // ядро сменилось: мост новый, карту — заново
+    unmount();                  // ядро сменилось или карта пропала: мост и карту — заново
   }
   if (!tang::ready()) {
     return "LINK is not ready";
@@ -285,8 +306,10 @@ bool readBlocks(uint32_t lba, uint8_t* data, uint32_t count) {
 // Удерживаемая карта после смены ядра: подключиться к мосту нового ядра. Только TS-Config 1.30+ и
 // ядро видео 1.47+ — они карту сами не пишут (их меняет ESP: видео с SD2 и назад); прочие (Next,
 // NES, Amiga …) могли писать её сами — кэш WC уже не про неё, такое удержание не подключается.
+// (0.1.198) Карта замолчала и не вернулась (вынули) — так же, при каждом обращении; чужую карту вместо
+// прежней не примет reattach(): таблица файлов в памяти WC — от прежней.
 bool attachHeld() {
-  if (sameCore()) {
+  if (sameCore() && g_card.ready()) {
     return true;
   }
   if (!tang::ready()) {
@@ -302,12 +325,17 @@ bool attachHeld() {
       return false;
     }
     g_card.setLayout(video ? kSdLayoutVideo : kSdLayoutStd);
-    problem = g_card.init();
+    problem = g_card.reattach();
   }
+  static const char* told = nullptr;    // WC спрашивает секторы раз за разом: одно и то же — один раз
   if (problem != nullptr) {
-    bringupLog(kTag, "card held by WC, core %08X: %s", static_cast<unsigned>(version), problem);
+    if (problem != told) {
+      bringupLog(kTag, "card held by WC, core %08X: %s", static_cast<unsigned>(version), problem);
+    }
+    told = problem;
     return false;
   }
+  told = nullptr;
   g_reloads = tang::reloads();
   bringupLog(kTag, "card held by WC: attached to core %08X", static_cast<unsigned>(version));
   return true;
@@ -321,7 +349,7 @@ const char* holdForWc() {
   if (heldByWc()) {
     // Ядро сменилось под картой: в TS-Config и ядре видео — подключиться заново; в прочих кэш WC
     // уже не про неё — только снять SD2 и подключить заново
-    return attachHeld() ? nullptr : "the Tang core changed while WC held the card: switch SD2 off in F10";
+    return attachHeld() ? nullptr : "the Tang core or card changed while WC held it: switch SD2 off in F10";
   }
   unmount();                    // FatFs ESP — вон: после записей WC её FAT и каталоги были бы чужими
   if (!tang::ready()) {
@@ -366,7 +394,9 @@ bool rawRead(uint32_t lba, uint8_t* data) {
     return false;
   }
   tang::LinkGuard guard;
-  return g_card.read(lba, data, 1);
+  const bool ok = g_card.read(lba, data, 1);
+  noteRevives();
+  return ok;
 }
 
 bool rawWrite(uint32_t lba, const uint8_t* data) {
@@ -375,7 +405,9 @@ bool rawWrite(uint32_t lba, const uint8_t* data) {
     return false;
   }
   tang::LinkGuard guard;
-  return g_card.write(lba, data, 1);    // ядро видео: TX — только команды, запись — отказ
+  const bool ok = g_card.write(lba, data, 1);    // ядро видео: TX — только команды, запись — отказ
+  noteRevives();
+  return ok;
 }
 
 bool rawStream(uint32_t lba, uint32_t blocks, bool* crcError) {
@@ -517,11 +549,16 @@ void describe(char* out, size_t size) {
     snprintf(out, size, "not mounted");
   } else if (!sameCore()) {
     snprintf(out, size, "gone (Tang core changed), mount again");
+  } else if (!g_card.ready()) {
+    snprintf(out, size, "gone (card does not answer), mount again");
   } else {
-    snprintf(out, size, "%u MB %s at %s, SCK %u kHz, CRC retries %u, series breaks %u, errors %u",
+    snprintf(out, size, "%u MB %s at %s, SCK %u kHz, %s, CRC retries %u, series breaks %u, errors %u, "
+             "attached again %u",
              static_cast<unsigned>(g_card.sectors() / 2048), g_card.highCapacity() ? "SDHC/SDXC" : "SDSC",
-             kMountPoint, static_cast<unsigned>(g_card.sckKhz()), static_cast<unsigned>(g_card.crcRetries()),
-             static_cast<unsigned>(g_card.readBreaks()), static_cast<unsigned>(g_card.errors()));
+             kMountPoint, static_cast<unsigned>(g_card.sckKhz()),
+             g_card.crcChecked() ? "card checks CRC" : "card does not check CRC",
+             static_cast<unsigned>(g_card.crcRetries()), static_cast<unsigned>(g_card.readBreaks()),
+             static_cast<unsigned>(g_card.errors()), static_cast<unsigned>(g_card.revives()));
   }
 }
 
