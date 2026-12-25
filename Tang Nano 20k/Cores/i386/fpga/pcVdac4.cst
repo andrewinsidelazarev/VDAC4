@@ -5,6 +5,9 @@
 // 27 МГц
 IO_LOC  "clk_27m" 4;
 IO_PORT "clk_27m" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+// Единственная нагрузка пина 4 — вход левой ФАПЧ. Не вести опору через
+// глобальную сеть BL и обратно к ФАПЧ. Проверка маршрута по SDF после P&R.
+CLOCK_LOC "clk_27m_d" LOCAL_CLOCK;
 
 // кнопки Tang
 IO_LOC  "btn[0]" 88;
@@ -23,14 +26,21 @@ IO_PORT "SD_CS" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
 IO_LOC  "SD_MISO" 84;
 IO_PORT "SD_MISO" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
 
-// ФАПЧ (24.12.2026). У ПЛИС их две, и только у левой (PLL_L[1]) есть прямой вход с вывода 4, куда приходят 27 МГц
-// кварца. К правой опора идёт через общую сеть ПЛИС и собирает помехи от работающей логики. Раньше Gowin ставил
-// слева ФАПЧ процессора, а ФАПЧ HDMI — справа: под нагрузкой процессора у неё пропадал захват (запись в журнале
-// ESP), на белом был шум, развёртка на мониторе срывалась. Так же срывалась развёртка у ядра Amiga. У ядра FT,
-// которое держит развёртку под большой нагрузкой, слева стоит как раз ФАПЧ HDMI. Ставим так же: монитор берёт такт
-// HDMI за опору и чувствителен к его дрожанию, а логике процессора и памяти небольшое дрожание не вредит.
+// Левая ФАПЧ рядом с выводом 4. Правая получает vclk от левой.
 INS_LOC "pll_hdmi/rpll_inst" PLL_L[1];
 INS_LOC "pll_sys/rpll_inst" PLL_R[1];
+
+// Сбросы четырёх OSER10 должны прийти в одном интервале FCLK (7,407 нс).
+// После каждой разводки проверить tools/hdmi_reset.py по SDF.
+// CLOCK_LOC: пусть сброс едет обычными дорожками. Общих быстрых линий у ПЛИС мало, и они нужны процессору.
+INS_LOC "hstart/srst_0_s1" R[12:14]C[37:38];
+INS_LOC "hstart/srst_1_s1" R[12:14]C[41:42];
+INS_LOC "hstart/srst_2_s1" R[12:14]C[47:48];
+INS_LOC "hstart/srst_3_s1" R[12:14]C[31:32];
+CLOCK_LOC "srst[0]" LOCAL_CLOCK;
+CLOCK_LOC "srst[1]" LOCAL_CLOCK;
+CLOCK_LOC "srst[2]" LOCAL_CLOCK;
+CLOCK_LOC "srst[3]" LOCAL_CLOCK;
 
 // HDMI
 IO_LOC  "O_tmds_clk_p" 33,34;
@@ -115,3 +125,66 @@ IO_LOC  "ft_int_n" 74;
 IO_PORT "ft_int_n" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
 IO_LOC  "ft_miso" 79;
 IO_PORT "ft_miso" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
+
+// Сила выводов встроенной SDRAM — 4 мА вместо обычных для Gowin 8 (24.12.2026). Места этих выводов известны сборке по
+// именам, поэтому IO_LOC здесь нет.
+//
+// ЗАЧЕМ. При записи в SDRAM ПЛИС разом переключает 32 вывода данных. Чем сильнее вывод, тем резче бросок тока, а питание
+// и земля у этих выводов и у выводов HDMI внутри корпуса общие. Бросок сдвигает уровни на HDMI, и приёмник читает часть
+// битов неверно: на экране — точки, а при сбое в канале 0 (синий и импульсы развёртки) пропадает вся картинка.
+// Что измерено на плате (ядро 0.8): из 223 испорченных точек 78 % пришлись на одно и то же место периода 33 МГц.
+// Микросхема памяти стоит в одном корпусе с ПЛИС, провода короткие, и 4 мА ей хватает с запасом.
+// Такт памяти (O_sdram_clk) оставлен прежним: это один вывод, и его фронт должен быть чётким.
+IO_PORT "IO_sdram_dq[0]" DRIVE=4;
+IO_PORT "IO_sdram_dq[1]" DRIVE=4;
+IO_PORT "IO_sdram_dq[2]" DRIVE=4;
+IO_PORT "IO_sdram_dq[3]" DRIVE=4;
+IO_PORT "IO_sdram_dq[4]" DRIVE=4;
+IO_PORT "IO_sdram_dq[5]" DRIVE=4;
+IO_PORT "IO_sdram_dq[6]" DRIVE=4;
+IO_PORT "IO_sdram_dq[7]" DRIVE=4;
+IO_PORT "IO_sdram_dq[8]" DRIVE=4;
+IO_PORT "IO_sdram_dq[9]" DRIVE=4;
+IO_PORT "IO_sdram_dq[10]" DRIVE=4;
+IO_PORT "IO_sdram_dq[11]" DRIVE=4;
+IO_PORT "IO_sdram_dq[12]" DRIVE=4;
+IO_PORT "IO_sdram_dq[13]" DRIVE=4;
+IO_PORT "IO_sdram_dq[14]" DRIVE=4;
+IO_PORT "IO_sdram_dq[15]" DRIVE=4;
+IO_PORT "IO_sdram_dq[16]" DRIVE=4;
+IO_PORT "IO_sdram_dq[17]" DRIVE=4;
+IO_PORT "IO_sdram_dq[18]" DRIVE=4;
+IO_PORT "IO_sdram_dq[19]" DRIVE=4;
+IO_PORT "IO_sdram_dq[20]" DRIVE=4;
+IO_PORT "IO_sdram_dq[21]" DRIVE=4;
+IO_PORT "IO_sdram_dq[22]" DRIVE=4;
+IO_PORT "IO_sdram_dq[23]" DRIVE=4;
+IO_PORT "IO_sdram_dq[24]" DRIVE=4;
+IO_PORT "IO_sdram_dq[25]" DRIVE=4;
+IO_PORT "IO_sdram_dq[26]" DRIVE=4;
+IO_PORT "IO_sdram_dq[27]" DRIVE=4;
+IO_PORT "IO_sdram_dq[28]" DRIVE=4;
+IO_PORT "IO_sdram_dq[29]" DRIVE=4;
+IO_PORT "IO_sdram_dq[30]" DRIVE=4;
+IO_PORT "IO_sdram_dq[31]" DRIVE=4;
+IO_PORT "O_sdram_addr[0]" DRIVE=4;
+IO_PORT "O_sdram_addr[1]" DRIVE=4;
+IO_PORT "O_sdram_addr[2]" DRIVE=4;
+IO_PORT "O_sdram_addr[3]" DRIVE=4;
+IO_PORT "O_sdram_addr[4]" DRIVE=4;
+IO_PORT "O_sdram_addr[5]" DRIVE=4;
+IO_PORT "O_sdram_addr[6]" DRIVE=4;
+IO_PORT "O_sdram_addr[7]" DRIVE=4;
+IO_PORT "O_sdram_addr[8]" DRIVE=4;
+IO_PORT "O_sdram_addr[9]" DRIVE=4;
+IO_PORT "O_sdram_addr[10]" DRIVE=4;
+IO_PORT "O_sdram_ba[0]" DRIVE=4;
+IO_PORT "O_sdram_ba[1]" DRIVE=4;
+IO_PORT "O_sdram_dqm[0]" DRIVE=4;
+IO_PORT "O_sdram_dqm[1]" DRIVE=4;
+IO_PORT "O_sdram_dqm[2]" DRIVE=4;
+IO_PORT "O_sdram_dqm[3]" DRIVE=4;
+IO_PORT "O_sdram_cs_n" DRIVE=4;
+IO_PORT "O_sdram_ras_n" DRIVE=4;
+IO_PORT "O_sdram_cas_n" DRIVE=4;
+IO_PORT "O_sdram_wen_n" DRIVE=4;

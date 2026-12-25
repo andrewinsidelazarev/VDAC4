@@ -80,12 +80,14 @@ static int h_create(void *c, int size, int lang, char *path, int cap) {
 }
 
 static pc_menu_t menu;
+static int scale_value, scale_result;
+static int h_scale(void *ctx, int n) { (void)ctx; scale_value = n; return scale_result; }
 static void keys(const int *k, int n) { for (int i = 0; i < n; i++) pc_menu_key(&menu, k[i]); }
 #define KEYS(...) do { const int k_[] = {__VA_ARGS__}; keys(k_, (int)(sizeof k_ / sizeof k_[0])); } while (0)
 
 int main(void) {
-    const pc_menu_host_t host = {NULL, h_row, h_show, h_list, h_set_hdd, h_set_cd, h_reset, h_create};
-    pc_menu_init(&menu, &host);
+    const pc_menu_host_t host = {NULL, h_row, h_show, h_list, h_set_hdd, h_set_cd, h_reset, h_create, h_scale};
+    pc_menu_init(&menu, &host, 0x080F0000u);
     pc_menu_set_images(&menu, "/PC/HDD.IMG", "");
 
     // клавиши до открытия меню не действуют
@@ -102,7 +104,27 @@ int main(void) {
     CHECK("пункт «вынуть диск» серый, пока привод пуст", color[4], 3);
     HAS("подсказка", 28, "F11");
     KEYS(PC_KEY_UP);
-    CHECK("вверх с первой строки — на последнюю", selected, 6);
+    CHECK("вверх с первой строки — на последнюю", selected, 7);
+    HAS("размер по умолчанию", 7, "100%");
+    KEYS(PC_KEY_RIGHT);
+    CHECK("95 процентов", scale_value, 1);
+    HAS("95 процентов", 7, "95%");
+    KEYS(PC_KEY_ENTER);
+    CHECK("90 процентов", scale_value, 2);
+    HAS("90 процентов", 7, "90%");
+    KEYS(PC_KEY_RIGHT);
+    CHECK("100 процентов", scale_value, 0);
+    scale_result = -1;
+    KEYS(PC_KEY_LEFT);
+    CHECK("ошибка LINK", menu.scale, 0);
+    HAS("ошибка LINK", 27, "LINK ERROR");
+    scale_result = 1;
+    KEYS(PC_KEY_LEFT);
+    CHECK("ошибка сохранения", menu.scale, 2);
+    HAS("ошибка сохранения", 27, "NOT SAVED");
+    scale_result = 0;
+    KEYS(PC_KEY_RIGHT);
+    CHECK("масштаб не сбрасывает машину", reset_calls, 0);
     KEYS(PC_KEY_DOWN, PC_KEY_DOWN);
     CHECK("вниз по кругу", selected, 3);
 
@@ -226,6 +248,41 @@ int main(void) {
     for (int r = 0; r < 30; r++) if (strchr(screen[r], '*')) stars++;
     CHECK("в текстах меню нет звёздочек", stars, 0);
 
+    CHECK("0.13.1 fixed", pc_menu_scale_count(0x080D0001u), 0);
+    CHECK("0.13.2 fixed", pc_menu_scale_count(0x080D0002u), 0);
+    CHECK("0.16 fixed", pc_menu_scale_count(0x08100000u), 0);
+    CHECK("0.14 legacy", pc_menu_scale_count(0x080E0000u), 3);
+    pc_menu_init(&menu, &host, 0x080D0003u);
+    pc_menu_open(&menu);
+    KEYS(PC_KEY_UP);
+    CHECK("0.13.3 menu", selected, 7);
+    HAS("LG default", 7, "95%");
+    KEYS(PC_KEY_RIGHT);
+    CHECK("0.13.3 right", scale_value, 0);
+    HAS("0.13.3 right", 7, "100%");
+    KEYS(PC_KEY_RIGHT);
+    CHECK("0.13.3 right wrap", scale_value, 1);
+    KEYS(PC_KEY_LEFT);
+    CHECK("0.13.3 left", scale_value, 0);
+    KEYS(PC_KEY_LEFT);
+    CHECK("0.13.3 left wrap", scale_value, 1);
+    KEYS(PC_KEY_ENTER);
+    CHECK("0.13.3 enter", scale_value, 0);
+    KEYS(PC_KEY_MENU);
+    pc_menu_open(&menu);
+    HAS("0.13.3 reopen", 7, "100%");
+    scale_result = -1;
+    KEYS(PC_KEY_RIGHT);
+    HAS("0.13.3 LINK error", 7, "100%");
+    scale_result = 1;
+    KEYS(PC_KEY_ENTER);
+    HAS("0.13.3 save error", 7, "95%");
+    HAS("0.13.3 save error message", 27, "NOT SAVED");
+    pc_menu_init(&menu, &host, 0x080D0002u);
+    menu.item = 0;
+    pc_menu_open(&menu);
+    KEYS(PC_KEY_UP);
+    CHECK("на старом ядре нет SIZE", selected, 6);
     if (errors) printf("FAIL menu_host: ошибок %d из %d проверок\n", errors, checks);
     else printf("PASS menu_host: %d проверок\n", checks);
     return errors ? 1 : 0;

@@ -29,21 +29,24 @@ extern "C" {
 
 static Vpc_tb2 *q;
 static uint64_t t = 0;                          // время, пс
-static const uint64_t T66 = 15152, TH = 13468;  // периоды clk66 и такта точек HDMI (74,25 МГц), пс
-static uint64_t e66 = T66 / 2, eh = TH / 2;     // когда следующий перепад
+// Такты кратны, как на плате с ядра 0.11: пять периодов такта памяти — это шесть периодов такта точек. Числа чуть
+// округлены (74,24 и 61,87 МГц), чтобы полупериоды были целыми. PC_MODEL_PHASE — сдвиг такта памяти, пс: на плате он
+// постоянный, но заранее не известен, поэтому модель гоняют с несколькими сдвигами.
+static const uint64_t T66 = 16162, TH = 37040, TV = 29632;  // периоды такта памяти (имя clk66 — прежнее) и такта точек HDMI, пс
+static uint64_t e66 = T66 / 2 + (getenv("PC_MODEL_PHASE") ? strtoull(getenv("PC_MODEL_PHASE"), 0, 10) : 700), eh = TH / 2, ev = TV / 2;     // когда следующий перепад
 double sc_time_stamp() { return (double)t; }
 
-// ---- кадр HDMI: 1280x720 по сигналу de
-static const int FW = 1280, FH = 720;
+// ---- кадр HDMI: 720x480 по сигналу de
+static const int FW = 720, FH = 480;
 static std::vector<uint8_t> frame(FW * FH * 3), shot(FW * FH * 3);
 static int px = 0, frames = 0, shot_frame = -1;
 static bool vs_prev = false;
 
 // ---- развёртка по самим словам HDMI (23.12.2026): что увидит монитор. Вне картинки слово канала 0 несёт строчный и кадровый
 // импульсы — управляющим кодом, а внутри пакета AVI — символом TERC4 (младшие два бита). Всё меряется в тактах точек от
-// фронта строчного импульса и сверяется с CTA-861 для 1280x720, 60 Гц (VIC 4): строка 1650, импульс 40, картинка с 260-й
-// точки; кадр 750 строк, кадровый импульс — ровно 5 строк и начинается вместе со строчным, картинка с 25-й строки.
-// Импульсы 720p — высоким уровнем; счёт ниже ведётся в «низких» (1 — импульса нет), поэтому уровни переворачиваются.
+// фронта строчного импульса и сверяется с CTA-861 для 720x480, 59,94 Гц (VIC 2): строка 858, импульс 62, картинка со 122-й
+// точки; кадр 525 строк, кадровый импульс — ровно 6 строк и начинается вместе со строчным, картинка с 36-й строки.
+// На проводе оба импульса активны нулём. На входе передатчика в модели снимаем внутренние активные единицы.
 static struct {
     uint64_t c = 0, hs_at = 0, vs_at = 0, de_at = 0;
     int hs = 1, vs = 1, de = 0, lines = 0, hs_seen = 0, vs_seen = 0;
@@ -68,8 +71,9 @@ static void raster() {
     static const unsigned TERC4[16] = {0x29C, 0x263, 0x2E4, 0x2E2, 0x171, 0x11E, 0x18E, 0x13C, 0x2CC, 0x139, 0x19C, 0x2C6, 0x28E, 0x271, 0x163, 0x2C3};
     const unsigned w[3] = {q->tmds0, q->tmds1, q->tmds2};
     const auto &p = ras.in[(ras.c - TX_DELAY) & 15];
-    if (ras.c > 2000) {
-        if (ras.c == 2001) ras.de = p.de;           // счёт мог начаться посреди строки: её длину не меряем
+    // Отсчёт начинается с hrun в гашении. В 480p первый VS уже на 1614-м
+    // такте, поэтому ждём только заполнения конвейера TMDS.
+    if (ras.c >= TX_DELAY) {
         int hs = ras.hs, vs = ras.vs;
         if (p.de) {
             for (int k = 0; k < 3; k++) if (tmds_decode(w[k]) != (int)(p.rgb >> (8 * k) & 0xff)) ras_bad("слово точки", tmds_decode(w[k]), p.rgb >> (8 * k) & 0xff);
@@ -79,30 +83,45 @@ static void raster() {
             for (int i = 0; i < 4; i++) if (w[0] == CTRL[i]) code = i;
             if (code < 0) for (int i = 0; i < 16; i++) if (w[0] == TERC4[i]) isl = i;
             const bool guard = w[0] == 0x2CC && w[1] == 0x133 && w[2] == 0x2CC;     // защитная полоса перед картинкой
-            if (code >= 0) { hs = !(code & 1); vs = !(code >> 1); }
-            else if (!guard && isl >= 0) { hs = !(isl & 1); vs = !(isl >> 1 & 1); }
+            if (code >= 0) { hs = code & 1; vs = code >> 1; }
+            else if (!guard && isl >= 0) { hs = isl & 1; vs = isl >> 1 & 1; }
             else if (!guard) ras_bad("чужое слово вне картинки", w[0], 0);
-            if (isl >= 0 && !guard) ras.island++;
-            else { if (ras.island >= 32) ras.islands++; ras.island = 0; }
+            if (isl >= 0 && !guard) {
+                // Обе защитные полосы и сам AVI приходятся на задний порог
+                // первой строки VS. Ни один фронт HS/VS не попадает в пакет.
+                ras_bad("HS внутри AVI", hs, 1);
+                ras_bad("VS внутри AVI", vs, 0);
+                if (!ras.island) ras_bad("строка AVI", (long)((ras.c - ras.vs_at) / 858), 0);
+                if (ras.island < 2 || ras.island >= 34) {
+                    ras_bad("защитная полоса AVI, синий", w[0], TERC4[13]);
+                    ras_bad("защитная полоса AVI, зелёный", w[1], 0x133);
+                    ras_bad("защитная полоса AVI, красный", w[2], 0x133);
+                }
+                ras.island++;
+            } else if (ras.island) {
+                ras_bad("длина островка AVI", ras.island, 36);
+                ras.islands++;
+                ras.island = 0;
+            }
             ras.words++;
         }
         if (p.de && !ras.de) {
-            if (ras.hs_seen > 1) ras_bad("картинка от строчного импульса", (long)(ras.c - ras.hs_at), 260);
-            if (ras.vs_seen > 1 && !ras.lines) ras_bad("строк от кадрового импульса до картинки", (long)((ras.c - ras.vs_at) / 1650), 25);
+            if (ras.hs_seen > 1) ras_bad("картинка от строчного импульса", (long)(ras.c - ras.hs_at), 122);
+            if (ras.vs_seen > 1 && !ras.lines) ras_bad("строк от кадрового импульса до картинки", (long)((ras.c - ras.vs_at) / 858), 36);
             ras.lines++; ras.de_at = ras.c;
         }
-        if (!p.de && ras.de && ras.de_at) ras_bad("точек в строке картинки", (long)(ras.c - ras.de_at), 1280);
+        if (!p.de && ras.de && ras.de_at) ras_bad("точек в строке картинки", (long)(ras.c - ras.de_at), 720);
         if (ras.hs && !hs) {
-            if (ras.hs_seen++ > 0) ras_bad("длина строки", (long)(ras.c - ras.hs_at), 1650);
+            if (ras.hs_seen++ > 0) ras_bad("длина строки", (long)(ras.c - ras.hs_at), 858);
             ras.hs_at = ras.c;
         }
-        if (!ras.hs && hs && ras.hs_seen) ras_bad("строчный импульс", (long)(ras.c - ras.hs_at), 40);
+        if (!ras.hs && hs && ras.hs_seen) ras_bad("строчный импульс", (long)(ras.c - ras.hs_at), 62);
         if (ras.vs && !vs) {
-            if (ras.vs_seen++ > 0) { ras_bad("длина кадра", (long)(ras.c - ras.vs_at), 1237500); ras_bad("строк картинки", ras.lines, 720); ras.frames++; }
+            if (ras.vs_seen++ > 0) { ras_bad("длина кадра", (long)(ras.c - ras.vs_at), 450450); ras_bad("строк картинки", ras.lines, 480); ras.frames++; }
             ras_bad("начало кадрового импульса от строчного", (long)(ras.c - ras.hs_at), 0);
             ras.vs_at = ras.c; ras.lines = 0;
         }
-        if (!ras.vs && vs && ras.vs_seen) ras_bad("кадровый импульс", (long)(ras.c - ras.vs_at), 8250);
+        if (!ras.vs && vs && ras.vs_seen) ras_bad("кадровый импульс", (long)(ras.c - ras.vs_at), 5148);
         ras.hs = hs; ras.vs = vs; ras.de = p.de;
     }
     ras.in[ras.c++ & 15] = {(uint32_t)q->h_rgb, (uint8_t)q->h_de, (uint8_t)q->h_hs, (uint8_t)q->h_vs};
@@ -112,6 +131,9 @@ static bool raster_ok(long least) {
     return !ras.bad && ras.frames >= least && ras.islands >= ras.frames;
 }
 static void hclk_rise() {
+    // В стенде hclk принудительно тактируется даже при сброшенном CLKDIV.
+    // OSER10 в этот момент ещё выключен. C0 при RESET не является импульсом.
+    if (!q->h_running) return;
     raster();
     if (q->h_de && px < FW * FH) {
         frame[px * 3] = (q->h_rgb >> 16) & 0xff; frame[px * 3 + 1] = (q->h_rgb >> 8) & 0xff; frame[px * 3 + 2] = q->h_rgb & 0xff;
@@ -124,12 +146,14 @@ static void hclk_rise() {
 static void advance(uint64_t d) {
     const uint64_t end = t + d;
     for (;;) {
-        const uint64_t n = e66 < eh ? e66 : eh;
+        const uint64_t n0 = e66 < eh ? e66 : eh;
+        const uint64_t n = ev < n0 ? ev : n0;
         if (n > end) break;
         t = n;
         bool rh = false;
         if (e66 == n) { q->clk66 = !q->clk66; if (q->clk66) q->clk33 = !q->clk33; e66 += T66 / 2; }
-        if (eh == n) { q->hclk = !q->hclk; rh = q->hclk; eh += TH / 2; if (rh) q->vclk = !q->vclk; }   // vclk — половина hclk
+        if (eh == n) { q->hclk = !q->hclk; rh = q->hclk; eh += TH / 2; }
+        if (ev == n) { q->vclk = !q->vclk; ev += TV / 2; }
         q->eval();
         if (rh) hclk_rise();
     }
@@ -416,6 +440,12 @@ static int m_list(void *, const char *path, const char *, uint32_t skip, pc_menu
 }
 static int m_set(void *, const char *) { return 0; }
 static void m_reset(void *) {}
+static int m_scale(void *, int scale) {
+    uint32_t v = 0x535A0000u | (uint32_t)scale, check = 0;
+    io_write(nullptr, 0x21 * 4, &v, 1);
+    io_read(nullptr, 0x21 * 4, &check, 1);
+    return v == check ? 0 : -1;
+}
 static int m_create(void *, int, int, char *, int) { return 0; }
 // Дождаться трёх кадров и сохранить последний полный
 static void snap(const char *dir, const char *name, double max_ms) {
@@ -435,14 +465,24 @@ int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     q = new Vpc_tb2;
     q->link_cs_n = 1; q->lock = 0; q->lock_h = 0; q->eval();
-    advance(200000); q->lock = 1; q->lock_h = 1;
+    advance(200000); q->lock = 1;
+    // Два ложных захвата по 100 мкс. По отдельности оба короче
+    // порога включения, вместе длиннее. Счётчик обязан начинать заново.
+    for (int i = 0; i < 2; ++i) {
+        q->lock_h = 1; advance(100000000ull);
+        q->lock_h = 0; advance(2000000ull);
+    }
+    if (ras.c || q->h_running || q->h_rst_n) {
+        printf("FAIL pc_model2: ранний пуск при дребезге LOCK\n"); return 1;
+    }
+    q->lock_h = 1;
 
     const pc_link_io_t io = {nullptr, io_read, io_write};
     uint32_t id[2];
     advance(3000000000ull);                                     // 3 мс: сброс ядра после захвата ФАПЧ
     io_read(nullptr, 0, id, 2);
     printf("ядро: метка %08X, версия %08X\n", id[0], id[1]);
-    if (id[0] != 0x56444334 || id[1] != 0x08050000) { printf("FAIL pc_model2: ядро не отвечает по LINK\n"); return 1; }
+    if (id[0] != 0x56444334 || id[1] != 0x080D0003) { printf("FAIL pc_model2: ядро не отвечает по LINK\n"); return 1; }
     if (pc_machine_init(&m, &io, 7680, nullptr, nullptr) != 0) { printf("FAIL pc_model2: сбой обмена\n"); return 1; }
     while (!pc_machine_ram_ready(&m)) {
         advance(2000000000ull);
@@ -502,15 +542,32 @@ int main(int argc, char **argv) {
     // Настоящее меню ядра (esp/main/pc_menu.c) через LINK, как его ведёт слой I386.ELF: главный экран и список
     // образов с подставной карты. Два кадра HDMI — посмотреть глазами, как меню выглядит поверх картинки ПК.
     static pc_menu_t menu;
-    const pc_menu_host_t host = {nullptr, m_row, m_show, m_list, m_set, m_set, m_reset, m_create};
-    pc_menu_init(&menu, &host);
+    const pc_menu_host_t host = {nullptr, m_row, m_show, m_list, m_set, m_set, m_reset, m_create, m_scale};
+    pc_menu_init(&menu, &host, id[1]);
     pc_menu_set_images(&menu, "/PC/HDD.IMG", "/PC/FREEDOS.ISO");
     pc_menu_open(&menu);
     snap(argv[2], "frame_link", max_ms);
+    pc_menu_key(&menu, PC_KEY_UP);
+    if (menu.scale != 1 || menu.scale_count != 2 || m_scale(nullptr, 2) == 0) {
+        printf("FAIL pc_model2: SIZE initial state or invalid 90%% accepted\n"); return 1;
+    }
+    for (int n : {0, 1}) {
+        pc_menu_key(&menu, n == 0 ? PC_KEY_RIGHT : PC_KEY_LEFT);
+        if (menu.scale != n) { printf("FAIL pc_model2: SIZE toggle\n"); return 1; }
+        snap(argv[2], n == 0 ? "size100" : "size95", max_ms);
+    }
+    pc_menu_key(&menu, PC_KEY_DOWN);
+    uint32_t f0 = 0, f1 = 0;
+    io_read(nullptr, 0x5d * 4, &f0, 1);
     pc_menu_key(&menu, PC_KEY_DOWN);
     pc_menu_key(&menu, PC_KEY_ENTER);                           // «CD-ROM» → список образов
     pc_menu_key(&menu, PC_KEY_DOWN);
     snap(argv[2], "frame_list", max_ms);
+    io_read(nullptr, 0x5d * 4, &f1, 1);
+    printf("LINK raster: %03x -> %03x\n", f0, f1);
+    if ((f1 & 0x300) != 0x300 || !((f1 ^ f0) & 255)) {
+        printf("FAIL pc_model2: frame monitor\n"); return 1;
+    }
 
     // LOCK ФАПЧ HDMI пропадает на 40 нс, 1 мкс и 100 мкс — такт при этом идёт. Развёртка не должна сбиться ни на точку,
     // а ядро обязано запомнить провал (слово 50h, бит 28: по нему ESP пишет в журнал).

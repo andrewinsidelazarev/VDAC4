@@ -9,9 +9,9 @@
 module tb_sdram;
     parameter real CLK_DLY = 0.0;
     reg clk2 = 0;
-    always #7.576 clk2 = ~clk2;                  // 66 МГц
+    always #8.081 clk2 = ~clk2;                  // 61,875 МГц
     reg clk = 0;
-    always @(posedge clk2) clk <= ~clk;          // 33 МГц, фронты совпадают с clk2 (как от одной ФАПЧ)
+    always @(posedge clk2) clk <= ~clk;          // 30,94 МГц, фронты совпадают с clk2 (как от одной ФАПЧ)
     reg resetn = 0;
 
     reg         rd = 0, wr = 0, refresh = 0;

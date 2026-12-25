@@ -31,8 +31,8 @@ parameter DYN_SDIV_SEL = 2;
 parameter CLKOUTD_SRC = "CLKOUT";
 parameter CLKOUTD3_SRC = "CLKOUT";
 parameter DEVICE = "GW2AR-18C";
-// FBDIV_SEL 21 — ФАПЧ процессора и памяти (66 и 33 МГц), иначе — HDMI
-generate if (FBDIV_SEL == 21) begin : g_sys
+// FBDIV_SEL 10 — ФАПЧ процессора и памяти (fpga/pc_pll.v), иначе — HDMI
+generate if (FBDIV_SEL == 10) begin : g_sys
     assign CLKOUT = pc_tb2.clk66, CLKOUTD = pc_tb2.clk33, LOCK = pc_tb2.lock;
 end else begin : g_hdmi
     assign CLKOUT = 1'b0, CLKOUTD = pc_tb2.vclk, LOCK = pc_tb2.lock_h;   // свой LOCK: модель роняет его на ходу

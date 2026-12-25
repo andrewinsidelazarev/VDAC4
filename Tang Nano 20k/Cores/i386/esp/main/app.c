@@ -69,7 +69,7 @@
 #include "pc_fat.h"
 #include "pc_cache.h"
 
-#define APP_VERSION "0.11"
+#define APP_VERSION "0.14"
 #define PC_PERSONALITY 0x08u
 #define SILENCE_MS 1500u            /* плагин молчит дольше — Evo сбросилась: назад в слот 0 */
 #define RAM_KB 7680u                /* память ПК: 7,5 МБ (ещё 0,5 МБ SDRAM — видеопамять) */
@@ -98,6 +98,7 @@ static pc_cache_t hdd_cache;                         /* кэш жёсткого 
 static uint8_t *cache_mem;
 static uint32_t cache_bytes;
 static pc_menu_t menu;
+static int screen_scale;
 #define CFG_PATH "/CORES/i386.cfg"
 static char hdd_path[PC_MENU_PATH] = "/PC/HDD.IMG";       /* что подключать; меняются из меню и из i386.cfg */
 static char cd_path[PC_MENU_PATH] = "/PC/CDROM.ISO";
@@ -290,6 +291,9 @@ static int insert_cd(const char *path)
 /* --- настройки: /CORES/i386.cfg, строки «hdd=путь» и «cd=путь» (пустой путь — ничего не подключать) --- */
 static void cfg_load(void)
 {
+    // Для 0.13.3 без настройки стартуем в 95%, как в проверенной 0.13.2.
+    const int two_sizes = pc_menu_scale_count(core_version) == 2;
+    screen_scale = two_sizes ? 1 : 0;
     uint8_t *data = NULL;
     size_t size = 0;
     if (core->sd_read(CFG_PATH, &data, &size, 1024, NULL) != ZM_OK || !data) return;
@@ -299,16 +303,40 @@ static void cfg_load(void)
         const size_t len = end - at;
         if (len >= 4 && !memcmp(data + at, "hdd=", 4) && len - 4 < sizeof hdd_path) { memcpy(hdd_path, data + at + 4, len - 4); hdd_path[len - 4] = 0; }
         if (len >= 3 && !memcmp(data + at, "cd=", 3) && len - 3 < sizeof cd_path) { memcpy(cd_path, data + at + 3, len - 3); cd_path[len - 3] = 0; }
+        if (len == 7 && !memcmp(data + at, "size=95", 7)) screen_scale = 1;
+        if (len == 7 && !memcmp(data + at, "size=90", 7)) screen_scale = two_sizes ? 1 : 2;
+        if (len == 8 && !memcmp(data + at, "size=100", 8)) screen_scale = 0;
         at = end + 1;
     }
     core->free(data);
 }
-static void cfg_save(void)
+static int cfg_save(void)
 {
-    static char text[2 * PC_MENU_PATH + 16];
-    const int len = snprintf(text, sizeof text, "hdd=%s\ncd=%s\n", hdd_path, cd_path);
-    if (len <= 0 || core->sd_write(CFG_PATH, (const uint8_t *)text, (size_t)len, NULL) != ZM_OK)
+    static char text[2 * PC_MENU_PATH + 32];
+    const int len = snprintf(text, sizeof text, "hdd=%s\ncd=%s\nsize=%d\n", hdd_path, cd_path, 100 - 5 * screen_scale);
+    if (len <= 0 || (size_t)len >= sizeof text || core->sd_write(CFG_PATH, (const uint8_t *)text, (size_t)len, NULL) != ZM_OK) {
         core->log("i386: settings were not saved to %s", CFG_PATH);
+        return 1;
+    }
+    return 0;
+}
+
+static int apply_scale(int scale)
+{
+    const uint32_t v = 0x535A0000u | (uint32_t)scale;
+    uint32_t check = 0;
+    if (scale < 0 || scale >= pc_menu_scale_count(core_version)) return -1;
+    if (core->link_write(0x21u * 4u, &v, 1) != ZM_OK ||
+        core->link_read(0x21u * 4u, &check, 1) != ZM_OK || check != v) return -1;
+    return 0;
+}
+
+static int menu_scale(void *ctx, int scale)
+{
+    (void)ctx;
+    if (apply_scale(scale) != 0) return -1;
+    screen_scale = scale;
+    return cfg_save();
 }
 
 /* Перезапуск ПК: процессор в сброс, устройства в начальное состояние, пуск. BIOS остаётся в памяти. */
@@ -512,8 +540,13 @@ static int load_core(void)
     pc_ide_reset(&machine.ide);
     net_start();
     {
-        const pc_menu_host_t host = {NULL, osd_row, osd_show, menu_list, menu_set_hdd, menu_set_cd, menu_reset, menu_create};
-        pc_menu_init(&menu, &host);
+        const pc_menu_host_t host = {NULL, osd_row, osd_show, menu_list, menu_set_hdd, menu_set_cd, menu_reset, menu_create,
+                                     menu_scale};
+        pc_menu_init(&menu, &host, core_version);
+        if (menu.scale_count) {
+            if (apply_scale(screen_scale) == 0) menu.scale = screen_scale;
+            else core->log("i386: SIZE startup LINK error");
+        }
         osd_show(NULL, 0, -1, 0, 0);
     }
 
@@ -566,6 +599,8 @@ static void key_byte(uint8_t b)
         if (up) return;
         if (b == 0x75) key = PC_KEY_UP;
         else if (b == 0x72) key = PC_KEY_DOWN;
+        else if (b == 0x6B) key = PC_KEY_LEFT;
+        else if (b == 0x74) key = PC_KEY_RIGHT;
         else if (b == 0x7D) key = PC_KEY_PGUP;
         else if (b == 0x7A) key = PC_KEY_PGDN;
         else if (b == 0x5A) key = PC_KEY_ENTER;

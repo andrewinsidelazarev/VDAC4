@@ -918,7 +918,7 @@ cut('module nano386_top (', 'always @(posedge clk) reset_n <= lock_sync[1]', '''
  input dma_req, dma_wr, input [22:0] dma_addr, input [31:0] dma_data,
  output dma_grant, dma_done, output [31:0] mem_word
 );
- parameter FREQ = 33000000;
+ parameter FREQ = 30937500;
  parameter CACHE_SET_BITS = 9;''')
 
 # --- память: наш контроллер на удвоенной частоте, без подбора фазы

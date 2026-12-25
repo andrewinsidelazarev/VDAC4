@@ -7,8 +7,9 @@
 // и компакт-дисков), клавиатура и мышь от Evo, часы, звук, BIOS. Порты этих устройств ведёт диспетчер портов
 // внутри pc_core.
 //
-// Такты: одна ФАПЧ даёт 66 МГц памяти и 33 МГц процессора (фронты совпадают), вторая — HDMI 1280x720, 60 Гц
-// (371,25 МГц и 74,25 МГц) и 37,125 МГц, в которых машина рисует строки картинки. До кадра HDMI картинку
+// HDMI 480p59,94. ФАПЧ HDMI выдаёт 135 МГц в сериализатор и 33,75 МГц в VGA.
+// Вторая ФАПЧ даёт 61,875 МГц памяти и 30,9375 МГц процессору. В именах
+// сигналов и тактов остались прежние числа (clk66, clk33) — так их знают сценарии сборки. До кадра HDMI картинку
 // растягивает pc_scaler.sv. Остальное — как у ядер C64 и Mega Drive: LINK, BL616 (возврат в слот 0), сброс Evo.
 `default_nettype none
 module pc_vdac4(
@@ -35,22 +36,18 @@ module pc_vdac4(
 
 // --- такты ---
 wire clk66, clk, lock_sys, hclk5, hclk, vclk, lock_h;
-pc_pll pll_sys(.clkin(clk_27m), .clkout(clk66), .clkoutd(clk), .lock(lock_sys));
 pc_pll_hdmi pll_hdmi(.clkin(clk_27m), .clkout(hclk5), .clkoutd(vclk), .lock(lock_h));
-// ФАПЧ HDMI захватилась — видео включается и больше не сбрасывается (23.12.2026). LOCK может на миг пропасть, хотя такт
-// идёт верно (найдено на плате в ядре Mega Drive). Раньше такой провал сбрасывал делитель, развёртку и передатчик, и
-// монитор терял кадр. Провал запоминается в video_lost: ESP читает его в слове 50h и пишет в журнал.
-reg [2:0] lock_sync = 0;
-reg       video_on = 0, video_lost = 0;
-always @(posedge clk) begin
-    lock_sync <= {lock_sync[1:0], lock_h};
-    if (lock_sync[2]) video_on <= 1'b1;
-    if (video_on && !lock_sync[2]) video_lost <= 1'b1;
-end
+pc_pll pll_sys(.clkin(vclk), .clkout(clk66), .clkoutd(clk), .lock(lock_sys));   // опора — такт от ФАПЧ HDMI
+// Запуск выхода HDMI (fpga/pc_hdmi_start.sv): делитель ждёт устойчивого захвата ФАПЧ, а
+// сериализаторы отпускает триггер на такте точек. Поэтому они при каждой загрузке встают в одно и то же место
+// относительно этого такта — в середину. Раньше место было случайным: развёртка то стояла, то дёргалась.
+wire hrun, video_on, video_lost;
+wire [3:0] hsrst;
+pc_hdmi_start hstart(.clk(clk), .lock(lock_h), .hclk(hclk), .video_on(video_on), .video_lost(video_lost),
+    .hrun(hrun), .srst(hsrst));
 CLKDIV #(.DIV_MODE("5")) div5(.CLKOUT(hclk), .HCLKIN(hclk5), .RESETN(video_on), .CALIB(1'b0));
 // Сброс машины: держится ещё 2 мс после захвата ФАПЧ процессора (счётчик), снимается в такт clk — и больше не
-// возвращается (24.12.2026). С этого дня опора к ФАПЧ процессора идёт через общую сеть ПЛИС (прямой вход отдан
-// ФАПЧ HDMI, см. pcVdac4.cst), и её LOCK может на миг пропасть, хотя такт идёт верно. Раньше такой провал
+// возвращается (24.12.2026). Опора ФАПЧ процессора — vclk. LOCK может на миг пропасть, хотя такт идёт верно. Раньше такой провал
 // перезапустил бы ПК. Теперь он только запоминается в sys_lost: ESP читает его в слове 50h и пишет в журнал.
 reg [2:0]  rst_sync = 0;
 reg [15:0] rst_cnt = 0;
@@ -58,14 +55,11 @@ reg        rst_n = 0, sys_lost = 0;
 always @(posedge clk) begin
     rst_sync <= {rst_sync[1:0], lock_sys};
     if (!rst_n) begin
-        if (!rst_sync[2]) rst_cnt <= 0;
+        if (!rst_sync[2] || !video_on) rst_cnt <= 0;
         else if (!(&rst_cnt)) rst_cnt <= rst_cnt + 16'd1;
         else rst_n <= 1'b1;
     end else if (!rst_sync[2]) sys_lost <= 1'b1;
 end
-reg [2:0] hrst_sync = 0;
-always @(posedge hclk) hrst_sync <= {hrst_sync[1:0], video_on};
-wire hrun = hrst_sync[2];
 
 // --- выходы платы VDAC4 в покое, возврат в слот 0 ---
 assign mux_sel = 0, pa_en = 0, ft_int_n = 1, ft_miso = 0;
@@ -89,7 +83,8 @@ wire buf_ctl_we, buf_st_we, buf_mem_we; wire [31:0] buf_ctl_d, buf_state; wire [
 wire [9:0] buf_mem_wa, buf_ra; wire [15:0] buf_mem_wd, buf_rd;
 wire net_ctl_we, net_mem_we; wire [15:0] net_rd;
 wire dma_req, dma_wr, dma_grant, dma_done; wire [22:0] dma_addr; wire [31:0] dma_data, mem_word;
-pc_link link(.sck(link_sck), .cs_n(link_cs_n), .io_in(link_io), .io_out(link_out), .io_oe(link_oe),
+wire [9:0] raster_diag;
+pc_link link(.raster_diag(raster_diag),.sck(link_sck), .cs_n(link_cs_n), .io_in(link_io), .io_out(link_out), .io_oe(link_oe),
     .clk(clk), .rst_n(rst_n), .boot_req(boot_req),
     .osd_wr(osd_wr), .osd_addr(osd_addr), .osd_data(osd_data), .osd_show(osd_show), .osd_sel(osd_sel),
     .osd_band(osd_band), .osd_rule(osd_rule), .osd_bar(osd_bar), .picture_size(picture_size),
@@ -126,17 +121,14 @@ pc_core core(.clk(clk), .clk2(clk66), .reset_n(rst_n), .pixel_clk(vclk), .pixel_
     .dma_req(dma_req), .dma_wr(dma_wr), .dma_addr(dma_addr), .dma_data(dma_data),
     .dma_grant(dma_grant), .dma_done(dma_done), .mem_word(mem_word));
 
-// --- растяжка до кадра HDMI 1280x720 ---
+// --- кадр HDMI 720×480 ---
 wire [23:0] rgb; wire de, hs, vs;
-pc_scaler scaler(.vclk(vclk), .v_rgb(v_rgb), .v_de(v_de), .v_y(v_y), .v_ny(v_ny), .v_lines(v_lines),
+pc_scaler scaler(.fit_request(picture_size[0]), .vclk(vclk), .v_rgb(v_rgb), .v_de(v_de), .v_y(v_y), .v_ny(v_ny), .v_lines(v_lines),
     .v_wait(v_wait), .v_ready(v_ready), .v_go(v_go),
     .hclk(hclk), .hrun(hrun), .o_rgb(rgb), .o_de(de), .o_hs(hs), .o_vs(vs));
 
 // --- меню поверх картинки ---
-// Блок растяжки отдаёт готовые точки кадра и сигнал de. Координаты видимой точки считаем здесь: cx — номер точки
-// в строке (0…1279), cy — номер строки (0…719). Меню отвечает через три такта, поэтому картинка идёт к нему в ногу
-// через три регистра. Точка меню — квадрат 2x2 точки кадра, как в остальных ядрах VDAC4: меню получает половинные
-// координаты (640x360), а такт начала строки — только на чётных строках кадра.
+// Меню в координатах 720×480. Задержка меню три такта.
 reg        de_d = 0, vs_d = 0;
 reg [10:0] cx = 0;
 reg [9:0]  cy = 0;
@@ -145,14 +137,14 @@ always @(posedge hclk) begin
     de_d <= de;
     vs_d <= vs;
     cx   <= de ? cx + 11'd1 : 11'd0;
-    if (vs) cy <= 10'd0;                                // кадровый импульс 720p — высоким уровнем
+    if (vs) cy <= 10'd0;                                // внутренний VS активен единицей
     else if (de_d && !de) cy <= cy + 10'd1;
     v1 <= {de, hs, vs, rgb}; v2 <= v1; v3 <= v2;
 end
 wire osd_box, osd_hl, osd_band_px, osd_text; wire [23:0] osd_rgb;
-pc_osd #(.FW(640), .FH(360)) osd(.clk(clk), .wr(osd_wr), .wr_addr(osd_addr), .wr_data(osd_data),
+pc_osd #(.FW(720), .FH(480)) osd(.clk(clk), .wr(osd_wr), .wr_addr(osd_addr), .wr_data(osd_data),
     .show(osd_show), .sel(osd_sel), .band_rows(osd_band), .rule_rows(osd_rule), .bar_cfg(osd_bar),
-    .clk_pixel(hclk), .cx(cx[10:1]), .cy({1'b0, cy[9:1]}), .line(de && !de_d && !cy[0]), .frame(vs && !vs_d),
+    .clk_pixel(hclk), .cx(cx[9:0]), .cy(cy), .line(de && !de_d), .frame(vs && !vs_d),
     .box(osd_box), .hl(osd_hl), .band(osd_band_px), .text(osd_text), .text_rgb(osd_rgb));
 wire [23:0] pic = v3[23:0];
 reg  [23:0] o_rgb = 0;
@@ -164,27 +156,48 @@ always @(posedge hclk) begin
              osd_box ? {3'b0, pic[23:19], 3'b0, pic[15:11], 3'b0, pic[7:3]} + 24'h080C28 : pic;
 end
 
-// --- HDMI: 1280x720, 60 Гц по CTA-861 (VIC 4, кадр 16:9): 1650 точек и 750 строк, импульсы высоким уровнем ---
-// Кодер TMDS — с коротким путём (SHORT_TMDS, как в ядре FT): слова на выходе те же, а логики между регистрами меньше.
-// С обычным кодером запас времени на такте точек был 0,015 нс (у Mega Drive — 1,6 нс): под нагрузкой процессора на белом
-// появлялся шум и развёртка на мониторе срывалась (плата, 24.12.2026).
+// Снимок на каждом VS после меню, перед кодером. Шина неизменна до следующего VS.
+reg diag_vs = 0, diag_de = 0, lit = 0;
+reg [9:0] active_lines = 0;
+reg [9:0] frame_status = 0;
+always @(posedge hclk) begin
+    diag_vs <= o_vs;
+    diag_de <= o_de;
+    if (o_vs && !diag_vs) begin
+        frame_status <= {active_lines == 10'd480, lit, frame_status[7:0] + 8'd1};
+        active_lines <= 0;
+        lit <= 0;
+    end else begin
+        if (o_de && !diag_de) active_lines <= active_lines + 1'b1;
+        if (o_de && |o_rgb) lit <= 1;
+    end
+end
+// После синхронизации младшего бита у остальных разрядов есть два такта на установку.
+reg [2:0] frame_sync = 0 /* synthesis syn_preserve = 1 */;
+reg [9:0] frame_read = 0;
+always @(posedge clk) begin
+    frame_sync <= {frame_sync[1:0], frame_status[0]};
+    if (frame_sync[2] != frame_sync[1]) frame_read <= frame_status;
+end
+assign raster_diag = frame_read;
+
 wire [9:0] tmds0, tmds1, tmds2;
-hdmi_tx #(.HDMI(1'b1), .SHORT_TMDS(1'b1), .VS_HIGH(1'b1), .VIC(8'd4), .VIC_ALT(8'd4), .PIC_AR(2'b10)) tx(
+hdmi_tx #(.HDMI(1'b1), .SHORT_TMDS(1'b1), .HS_HIGH(1'b0), .VS_HIGH(1'b0), .VIC(8'd2), .VIC_ALT(8'd2), .PIC_AR(2'b01)) tx(
     .pixel_clk(hclk), .reset_n(hrun), .vic_alt(1'b0), .r(o_rgb[23:16]), .g(o_rgb[15:8]), .b(o_rgb[7:0]),
-    .de(o_de), .hs(o_hs), .vs(o_vs), .tmds_blue(tmds0), .tmds_green(tmds1), .tmds_red(tmds2));
+    .de(o_de), .hs(~o_hs), .vs(~o_vs), .tmds_blue(tmds0), .tmds_green(tmds1), .tmds_red(tmds2));
 wire [2:0] tmds_ser;
 wire tmds_clk_ser;
 OSER10 oser0(.Q(tmds_ser[0]), .D0(tmds0[0]), .D1(tmds0[1]), .D2(tmds0[2]), .D3(tmds0[3]), .D4(tmds0[4]),
-    .D5(tmds0[5]), .D6(tmds0[6]), .D7(tmds0[7]), .D8(tmds0[8]), .D9(tmds0[9]), .PCLK(hclk), .FCLK(hclk5), .RESET(1'b0));
+    .D5(tmds0[5]), .D6(tmds0[6]), .D7(tmds0[7]), .D8(tmds0[8]), .D9(tmds0[9]), .PCLK(hclk), .FCLK(hclk5), .RESET(hsrst[0]));
 OSER10 oser1(.Q(tmds_ser[1]), .D0(tmds1[0]), .D1(tmds1[1]), .D2(tmds1[2]), .D3(tmds1[3]), .D4(tmds1[4]),
-    .D5(tmds1[5]), .D6(tmds1[6]), .D7(tmds1[7]), .D8(tmds1[8]), .D9(tmds1[9]), .PCLK(hclk), .FCLK(hclk5), .RESET(1'b0));
+    .D5(tmds1[5]), .D6(tmds1[6]), .D7(tmds1[7]), .D8(tmds1[8]), .D9(tmds1[9]), .PCLK(hclk), .FCLK(hclk5), .RESET(hsrst[1]));
 OSER10 oser2(.Q(tmds_ser[2]), .D0(tmds2[0]), .D1(tmds2[1]), .D2(tmds2[2]), .D3(tmds2[3]), .D4(tmds2[4]),
-    .D5(tmds2[5]), .D6(tmds2[6]), .D7(tmds2[7]), .D8(tmds2[8]), .D9(tmds2[9]), .PCLK(hclk), .FCLK(hclk5), .RESET(1'b0));
+    .D5(tmds2[5]), .D6(tmds2[6]), .D7(tmds2[7]), .D8(tmds2[8]), .D9(tmds2[9]), .PCLK(hclk), .FCLK(hclk5), .RESET(hsrst[2]));
 // Такт HDMI — тоже через OSER10, с битами 1111100000, тем же путём, что данные (23.12.2026). Раньше он шёл на вывод прямо
 // с общей сети hclk: она проходит через всю ПЛИС, заполненную на 93 %, и собирает помехи, а монитор берёт этот такт
 // за опору. Так же срывалась развёртка в ядре Amiga; там отдельный OSER10 срыв убрал (проверено на плате).
 OSER10 oserc(.Q(tmds_clk_ser), .D0(1'b1), .D1(1'b1), .D2(1'b1), .D3(1'b1), .D4(1'b1),
-    .D5(1'b0), .D6(1'b0), .D7(1'b0), .D8(1'b0), .D9(1'b0), .PCLK(hclk), .FCLK(hclk5), .RESET(1'b0));
+    .D5(1'b0), .D6(1'b0), .D7(1'b0), .D8(1'b0), .D9(1'b0), .PCLK(hclk), .FCLK(hclk5), .RESET(hsrst[3]));
 ELVDS_OBUF tmds_buf [3:0] (.I({tmds_clk_ser, tmds_ser}), .O({O_tmds_clk_p, O_tmds_data_p}), .OB({O_tmds_clk_n, O_tmds_data_n}));
 
 endmodule

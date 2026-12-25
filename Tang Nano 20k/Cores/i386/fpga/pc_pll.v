@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later (взято из ядра C64 VDAC4)
-// Такты ПК VDAC4 (22.12.2026) — как у ядра C64: одна ФАПЧ на процессор и память. У GW2AR-18 в этом корпусе две ФАПЧ: эта и HDMI.
-//   CLKOUT  66 МГц — SDRAM (pc_sdram: такт микросхемы — инверсия через ODDR)
-//   CLKOUTD 33 МГц — процессор ПК; фронты совпадают с фронтами 66 МГц
+// CLKOUT = 33,75 / 6 × 11 = 61,875 МГц, VCO = 990 МГц.
+// CLKOUTD /2 = 30,9375 МГц. Частоты памяти и процессора те же, что в 0.12.
 module pc_pll(input clkin, output clkout, output clkoutd, output lock);
 rPLL rpll_inst(.CLKOUT(clkout), .LOCK(lock), .CLKOUTP(), .CLKOUTD(clkoutd), .CLKOUTD3(),
     .RESET(1'b0), .RESET_P(1'b0), .CLKIN(clkin), .CLKFB(1'b0),
     .FBDSEL(6'b0), .IDSEL(6'b0), .ODSEL(6'b0), .PSDA(4'b0), .DUTYDA(4'b0), .FDLY(4'b0));
-defparam rpll_inst.FCLKIN = "27";
+defparam rpll_inst.FCLKIN = "33.75";
 defparam rpll_inst.DYN_IDIV_SEL = "false";
-defparam rpll_inst.IDIV_SEL = 8;
+defparam rpll_inst.IDIV_SEL = 5;
 defparam rpll_inst.DYN_FBDIV_SEL = "false";
-defparam rpll_inst.FBDIV_SEL = 21;
+defparam rpll_inst.FBDIV_SEL = 10;
 defparam rpll_inst.DYN_ODIV_SEL = "false";
-defparam rpll_inst.ODIV_SEL = 8;
+defparam rpll_inst.ODIV_SEL = 16;
 defparam rpll_inst.PSDA_SEL = "0000";
 defparam rpll_inst.DYN_DA_EN = "false";
 defparam rpll_inst.DUTYDA_SEL = "1000";

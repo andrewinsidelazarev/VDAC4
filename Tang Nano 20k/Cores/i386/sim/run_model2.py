@@ -67,7 +67,7 @@ order = ['z386_pkg.sv', 'alu.sv', 'alu_alt.sv', 'biu.sv', 'decoder.sv', 'dsp_mul
          'ucode_rom.sv', 'z386.sv', 'nano_vga_regs.sv', 'nano_video.sv', 'nano_pit0.sv', 'nano_pic.sv', 'nano_audio.sv',
          'pc_core.sv', 'pc_iodisp.sv', 'pc_sdram.sv', 'pc_opl_stub.sv', 'nes_osd_font.sv', 'pc_osd.sv', 'pc_scaler.sv', 'tmds_encoder.sv',
          'hdmi_tx.sv', 'next_qspi.sv', 'fb_sdspi.sv', 'pc_link.sv', 'cp_spi.sv', 'next_cp.sv', 'next_evo_reset.sv', 'pc_pll.v',
-         'pc_pll_hdmi.v', 'pc_vdac4.sv', 'prims_sim.v', 'sdram_sim.v', 'pc_tb2.sv']
+         'pc_pll_hdmi.v', 'pc_hdmi_start.sv', 'pc_vdac4.sv', 'prims_sim.v', 'sdram_sim.v', 'pc_tb2.sv']
 
 if not args.no_build:
     obj = stage / 'obj'
@@ -112,7 +112,7 @@ def ppm_to_png(source, dest):
                      chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
-for name in ('frame_link', 'frame_list', 'boot_link'):
+for name in ('frame_link', 'frame_list', 'boot_link', 'size95', 'size90', 'size100'):
     if (out / f'{name}.ppm').exists():
         ppm_to_png(out / f'{name}.ppm', out / f'{name}.png')
 print((stage / 'run.log').read_text(encoding='utf-8', errors='replace')[-4000:])

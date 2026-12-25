@@ -5,7 +5,7 @@
 // ЗАЧЕМ HDMI. В DVI приёмник не знает, что за сигнал, и телевизор решает сам: считает RGB
 // видео-диапазоном 16–235 («переконтраст»), обрезает края кадра (overscan) и включает свою
 // обработку (динамическая яркость). AVI InfoFrame говорит прямо: RGB полного диапазона
-// (Q = 2), компьютерный источник (ITC = 1) типа «игра» (CN = 3), картинка без обрезки
+// (Q = 2), компьютерный источник (ITC = 1) с текстом и графикой (CN = 0), картинка без обрезки
 // (S = 2, underscan), формат кадра (VIC). Что из этого выполнит конкретный телевизор —
 // решает он; диапазон RGB телевизоры обычно учитывают.
 //
@@ -13,7 +13,7 @@
 // добавляются:
 //   - перед каждой активной строкой — преамбула видео (8 тактов, CTL0..3 = 1,0,0,0) и
 //     защитная полоса (2 такта); чтобы успеть их выдать, видео задерживается на 10 тактов;
-//   - раз в кадр, по фронту кадрового импульса (в гашении), — островок данных: преамбула
+//   - раз в кадр, после первого строчного импульса внутри VS, — островок данных: преамбула
 //     (8 тактов, CTL = 1,0,1,0), защитная полоса (2), пакет AVI InfoFrame (32 такта, TERC4),
 //     защитная полоса (2). Канал 0 в островке несёт HSYNC и VSYNC, бит заголовка пакета
 //     и признак первого такта; каналы 1 и 2 — по два бита четырёх подпакетов за такт.
@@ -25,6 +25,7 @@
 module hdmi_tx #(
     parameter bit         HDMI     = 1'b1,
     parameter bit         SHORT_TMDS = 1'b0, // 1 — кодер с коротким путём (слот 1)
+    parameter bit         HS_HIGH = 1'b1,
     parameter bit         VS_HIGH  = 1'b1,     // активный уровень VSYNC на входе
     parameter logic [7:0] VIC      = 8'd19,    // 19 — 1280×720p50; 4 — 1280×720p60; 17 — 720×576p50 4:3
     parameter logic [7:0] VIC_ALT  = 8'd19,    // VDAC4 Mega Drive 0.8: VIC при vic_alt = 1 (развёртка 720p50)
@@ -47,12 +48,12 @@ module hdmi_tx #(
     // Пакет AVI InfoFrame (CEA-861, версия 2, 13 байтов)
     // ------------------------------------------------------------------
     localparam logic [7:0] HB0 = 8'h82, HB1 = 8'h02, HB2 = 8'h0D;
-    localparam logic [7:0] PB1 = {1'b0, 2'b00, 1'b0, 2'b00, 2'b10};   // RGB; S = 2: underscan
+    localparam logic [7:0] PB1 = {1'b0, 2'b00, 1'b1, 2'b00, 2'b10};   // RGB, A=1 (R=8 в PB2), S=2 (underscan)
     localparam logic [7:0] PB2 = {2'b00, PIC_AR, 4'b1000};            // кадр PIC_AR, активное = кадр
     localparam logic [7:0] PB3 = {1'b1, 3'b000, 2'b10, 2'b00};        // ITC = 1; Q = 2: полный 0–255
     localparam logic [7:0] PB4 = {1'b0, VIC[6:0]};
     localparam logic [7:0] PB4A = {1'b0, VIC_ALT[6:0]};
-    localparam logic [7:0] PB5 = {2'b00, 2'b11, 4'b0000};             // CN = 3: игра; повтора точек нет
+    localparam logic [7:0] PB5 = {2'b00, 2'b00, 4'b0000};             // ITC=1 и CN=0: графика и текст, без повтора точек
     localparam logic [7:0] SUM = HB0 + HB1 + HB2 + PB1 + PB2 + PB3 + PB4 + PB5;
     localparam logic [7:0] PB0 = 8'd0 - SUM;                          // контрольная сумма
     localparam logic [7:0] PB0A = 8'd0 - (SUM - PB4 + PB4A);
@@ -129,7 +130,10 @@ module hdmi_tx #(
             dl[0] <= {r, g, b, de, hs, vs};
             for (i = 1; i < D; i = i + 1) dl[i] <= dl[i-1];
         end
-        wire [7:0] dr = dl[D-1][26:19], dg = dl[D-1][18:11], db = dl[D-1][10:3];
+        // Отдаём RGB в первую ступень короткого кодера на такт раньше.
+        // DE, синхроимпульсы, преамбула и защитные полосы остаются на своих местах.
+        localparam int RGB_TAP = SHORT_TMDS ? D-2 : D-1;
+        wire [7:0] dr = dl[RGB_TAP][26:19], dg = dl[RGB_TAP][18:11], db = dl[RGB_TAP][10:3];
         wire       dde = dl[D-1][2], dhs = dl[D-1][1], dvs = dl[D-1][0];
 
         // ------------------------------------------------------------------
@@ -141,8 +145,10 @@ module hdmi_tx #(
         wire      v_pre   = de_rise || vp >= 4'd3;
         wire      v_guard = vp == 4'd2 || vp == 4'd1;
 
-        // Островок данных: с фронта кадрового импульса на входе
+        // Островок данных в заднем пороге первой строки VS. Раньше фронт
+        // HS/VS приходился между двумя символами начальной защитной полосы.
         wire      vs_rise = (vs == VS_HIGH) && (vs_q != VS_HIGH);
+        reg       avi_pending;
         reg [5:0] di;                            // такт островка 0…43
         reg       di_on;
         wire      d_pre   = di_on && di < 6'd8;
@@ -152,13 +158,15 @@ module hdmi_tx #(
 
         always_ff @(posedge pixel_clk or negedge reset_n) begin
             if (!reset_n) begin
-                de_q <= 1'b0; vs_q <= !VS_HIGH; vp <= '0; di <= '0; di_on <= 1'b0;
+                de_q <= 1'b0; vs_q <= !VS_HIGH; vp <= '0; di <= '0; di_on <= 1'b0; avi_pending <= 1'b0;
             end else begin
                 de_q <= de;
                 vs_q <= vs;
                 if (de_rise)         vp <= 4'd9;
                 else if (vp != 4'd0) vp <= vp - 4'd1;
-                if (vs_rise) begin
+                if (vs_rise) avi_pending <= 1'b1;
+                if (avi_pending && (dvs == VS_HIGH) && (dhs != HS_HIGH)) begin
+                    avi_pending <= 1'b0;
                     di_on <= 1'b1; di <= '0;
                 end else if (di_on) begin
                     if (di == 6'd43) di_on <= 1'b0;
@@ -169,15 +177,15 @@ module hdmi_tx #(
 
         // Кодеры TMDS: видео и управляющие символы; CTL каналов 1 и 2 — в преамбулах
         wire [9:0] e_blue, e_green, e_red;
-        tmds_encoder #(.SHORT_PATH(SHORT_TMDS)) enc_blue (
+        tmds_encoder #(.SHORT_PATH(SHORT_TMDS), .EARLY_RGB(SHORT_TMDS)) enc_blue (
             .pixel_clk(pixel_clk), .reset_n(reset_n), .video_data(db),
             .control_data({dvs, dhs}), .data_enable(dde), .tmds(e_blue)
         );
-        tmds_encoder #(.SHORT_PATH(SHORT_TMDS)) enc_green (
+        tmds_encoder #(.SHORT_PATH(SHORT_TMDS), .EARLY_RGB(SHORT_TMDS)) enc_green (
             .pixel_clk(pixel_clk), .reset_n(reset_n), .video_data(dg),
             .control_data((v_pre || d_pre) ? 2'b01 : 2'b00), .data_enable(dde), .tmds(e_green)
         );
-        tmds_encoder #(.SHORT_PATH(SHORT_TMDS)) enc_red (
+        tmds_encoder #(.SHORT_PATH(SHORT_TMDS), .EARLY_RGB(SHORT_TMDS)) enc_red (
             .pixel_clk(pixel_clk), .reset_n(reset_n), .video_data(dr),
             .control_data(d_pre ? 2'b01 : 2'b00), .data_enable(dde), .tmds(e_red)
         );

@@ -1,7 +1,7 @@
 // Меню ядра «ПК 386». Описание — в pc_menu.h.
 //
 // Окно — 30 строк по 56 знаков. Строка 0 — шапка, строка 28 — подсказка по клавишам (обе на подложке),
-// строка 27 — сообщение. Главное меню занимает строки 2…5, список файлов — строки 4…26.
+// строка 27 — сообщение. Главное меню занимает строки 2…7, список файлов — строки 4…26.
 // Новый диск создаётся в два шага: сначала размер, потом язык (английский или русский).
 // Знака «*» в текстах нет: в шрифте окна на его месте стрелка.
 #include "pc_menu.h"
@@ -15,7 +15,7 @@
 #define HELP_ROW 28
 #define NOTE_ROW 27
 enum { S_MAIN, S_HDD, S_CD, S_NEW, S_LANG };
-enum { I_HDD, I_CD, I_EJECT, I_NEW, I_RESET, I_COUNT };
+enum { I_HDD, I_CD, I_EJECT, I_NEW, I_RESET, I_SCALE, I_COUNT };
 #define SIZES 4
 static const char *const size_text[SIZES] = {"70 MB", "250 MB", "500 MB", "1 GB"};
 
@@ -38,11 +38,15 @@ static void draw_main(pc_menu_t *m) {
     row(m, 2 + I_EJECT, " EJECT CD", m->cd[0] ? 0 : 3);
     row(m, 2 + I_NEW, " NEW HARD DISK", 0);
     row(m, 2 + I_RESET, " RESET PC", 0);
+    if (m->host.set_scale) {
+        snprintf(line, sizeof line, " SIZE          %d%%   <  >", 100 - 5 * m->scale);
+        row(m, 2 + I_SCALE, line, 0);
+    }
     row(m, 9, " IMAGES ARE TAKEN FROM THE TANG SD CARD", 3);
     row(m, 10, " HARD DISK - .IMG FILES, CD-ROM - .ISO FILES", 3);
     row(m, NOTE_ROW, m->note, 1);
     row(m, HELP_ROW, " ENTER - SELECT   ESC, F11 - CLOSE   F12 - EXIT TO WC", 2);
-    m->host.show(m->host.ctx, 1, 2 + m->item, 1u << 0 | 1u << HELP_ROW, 1u << 7);
+    m->host.show(m->host.ctx, 1, 2 + m->item, 1u << 0 | 1u << HELP_ROW, 1u << 8);
 }
 
 static void draw_new(pc_menu_t *m) {
@@ -196,9 +200,20 @@ static void lang_key(pc_menu_t *m, int key) {
 }
 
 static void main_key(pc_menu_t *m, int key) {
-    if (key == PC_KEY_UP) { m->item = (m->item + I_COUNT - 1) % I_COUNT; m->note[0] = 0; draw(m); }
-    else if (key == PC_KEY_DOWN) { m->item = (m->item + 1) % I_COUNT; m->note[0] = 0; draw(m); }
+    const int count = m->host.set_scale ? I_COUNT : I_SCALE;
+    if (key == PC_KEY_UP) { m->item = (m->item + count - 1) % count; m->note[0] = 0; draw(m); }
+    else if (key == PC_KEY_DOWN) { m->item = (m->item + 1) % count; m->note[0] = 0; draw(m); }
     else if (key == PC_KEY_ESC) pc_menu_close(m);
+    else if (m->item == I_SCALE && m->host.set_scale &&
+             (key == PC_KEY_LEFT || key == PC_KEY_RIGHT || key == PC_KEY_ENTER)) {
+        const int n = m->scale_count;
+        const int next = (m->scale + (key == PC_KEY_LEFT ? n - 1 : 1)) % n;
+        const int result = m->host.set_scale(m->host.ctx, next);
+        if (result >= 0) m->scale = next;
+        snprintf(m->note, sizeof m->note, "%s", result < 0 ? " SIZE IS UNCHANGED - LINK ERROR" :
+                 result > 0 ? " SIZE CHANGED BUT NOT SAVED" : "");
+        draw(m);
+    }
     else if (key == PC_KEY_ENTER) {
         if (m->item == I_HDD) enter_list(m, S_HDD);
         else if (m->item == I_CD) enter_list(m, S_CD);
@@ -210,9 +225,19 @@ static void main_key(pc_menu_t *m, int key) {
     }
 }
 
-void pc_menu_init(pc_menu_t *m, const pc_menu_host_t *host) {
+// 0.13.1 и 0.13.2 работают с фиксированным окном. У 0.16 фиксированное DMT.
+int pc_menu_scale_count(uint32_t version) {
+    if (version == 0x080D0003u) return 2;
+    if (version >= 0x080E0000u && version < 0x08100000u) return 3;
+    return 0;
+}
+
+void pc_menu_init(pc_menu_t *m, const pc_menu_host_t *host, uint32_t version) {
     memset(m, 0, sizeof *m);
     m->host = *host;
+    m->scale_count = pc_menu_scale_count(version);
+    if (!m->scale_count) m->host.set_scale = NULL;
+    m->scale = m->scale_count == 2 ? 1 : 0;
 }
 
 void pc_menu_set_images(pc_menu_t *m, const char *hdd, const char *cd) {

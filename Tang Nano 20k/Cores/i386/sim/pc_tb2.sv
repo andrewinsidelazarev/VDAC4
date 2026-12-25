@@ -4,7 +4,7 @@
 // esp/main/pc_machine.c. Такты ФАПЧ и делителя HDMI — входы стенда (заглушки в prims_sim.v).
 // Кадр HDMI снимается перед кодером TMDS — сети o_rgb, o_de, o_vs обвязки.
 module pc_tb2(
-    input  wire        clk66, clk33, hclk, vclk, lock,   // vclk — такт строк машины, половина hclk
+    input  wire        clk66, clk33, hclk, vclk, lock,   // vclk — такт строк машины, 5/4 hclk
     input  wire        lock_h,           // LOCK ФАПЧ HDMI
     input  wire        link_sck, link_cs_n,
     input  wire        link_oe,          // ESP ведёт линии (команда, адрес, данные записи)
@@ -12,7 +12,7 @@ module pc_tb2(
     output wire [3:0]  link_i,
     output wire [23:0] h_rgb,
     output wire        h_de, h_hs, h_vs,
-    output wire        h_rst_n,          // сброс машины (0 — машина в сбросе)
+    output wire        h_running, h_rst_n,          // сброс машины (0 — машина в сбросе)
     output wire [9:0]  tmds0, tmds1, tmds2   // слова HDMI перед последовательными выходами
 );
 wire [3:0] link_io;
@@ -36,6 +36,7 @@ assign h_rgb = dut.o_rgb;
 assign h_de = dut.o_de;
 assign h_hs = dut.o_hs;
 assign h_vs = dut.o_vs;
+assign h_running = dut.hrun;
 assign h_rst_n = dut.rst_n;
 assign tmds0 = dut.tmds0;
 assign tmds1 = dut.tmds1;

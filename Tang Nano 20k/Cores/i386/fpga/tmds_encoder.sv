@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // DVI/HDMI TMDS 8b/10b video channel encoder.
-module tmds_encoder #(parameter bit SHORT_PATH = 1'b0) (
+module tmds_encoder #(
+    parameter bit SHORT_PATH = 1'b0,
+    // Только для SHORT_PATH. RGB подаётся за такт до соответствующих DE и CTL.
+    parameter bit EARLY_RGB = 1'b0
+) (
     input  wire       pixel_clk,
     input  wire       reset_n,
     input  wire [7:0] video_data,
@@ -15,7 +19,7 @@ module tmds_encoder #(parameter bit SHORT_PATH = 1'b0) (
                              {3'd0, video_data[3]}) +
                             ({3'd0, video_data[4]} + {3'd0, video_data[5]} +
                              {3'd0, video_data[6]} + {3'd0, video_data[7]});
-        wire xn = ones7 >= 4'd4;
+        wire use_xn = ones7 >= 4'd4;
         wire [7:0] px;
         for (genvar b = 0; b < 8; b = b + 1) begin : g_prefix
             assign px[b] = ^video_data[b:0];
@@ -30,8 +34,20 @@ module tmds_encoder #(parameter bit SHORT_PATH = 1'b0) (
                                      $signed({1'b0, odd_ones}) - 4'sd4;
         wire signed [3:0] bal_xnor = $signed({1'b0, even_ones}) -
                                       $signed({1'b0, odd_ones});
-        wire signed [3:0] bal = xn ? bal_xnor : bal_xor;
-        wire [7:0] qm = px ^ (xn ? 8'hAA : 8'h00);
+        // Первая ступень не зависит от накопленного отклонения rd.
+        // Вторая по-прежнему принимает решение о полярности каждый такт.
+        wire signed [3:0] next_bal = use_xn ? bal_xnor : bal_xor;
+        wire [7:0] next_qm = px ^ (use_xn ? 8'hAA : 8'h00);
+        wire xn;
+        wire signed [3:0] bal;
+        wire [7:0] qm;
+        if (EARLY_RGB) begin : g_rgb
+            reg [12:0] stage = '0;
+            always @(posedge pixel_clk) stage <= {use_xn, next_bal, next_qm};
+            assign {xn, bal, qm} = stage;
+        end else begin : g_direct
+            assign {xn, bal, qm} = {use_xn, next_bal, next_qm};
+        end
         reg signed [3:0] rd;
         always @(posedge pixel_clk or negedge reset_n) begin
             if (!reset_n) begin

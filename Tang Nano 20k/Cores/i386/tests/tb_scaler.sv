@@ -3,7 +3,7 @@
 //
 // Вместо машины ПК — её упрощённая копия: рисует строку за 800 тактов vclk и ждёт команду v_go, как nano_video
 // после правки tools/prepare.py. Цвет каждой точки — число от номера строки и номера точки, поэтому стенд сам
-// считает, что должно получиться в каждой точке кадра 1280×720, и сверяет с выходом блока. Любая ошибка в
+// считает, что должно получиться в каждой точке кадра 720×480, и сверяет с выходом блока. Любая ошибка в
 // расписании (строка не готова к сроку или затёрта, пока ещё нужна) даёт неверный цвет.
 //
 // Параметры: LINES — строк в картинке (400, 350, 480); READY — когда «данные строки подкачаны»:
@@ -14,8 +14,8 @@ module tb_scaler;
     parameter READY = 0;
     parameter real PH = 0.0;
     reg hclk = 0, vclk = 0, hrun = 0;
-    always #6.734 hclk = ~hclk;                       // 74,25 МГц
-    initial begin #(PH); forever #13.468 vclk = ~vclk; end   // 37,125 МГц
+    always #18.519 hclk = ~hclk;                       // 27 МГц
+    initial begin #(PH); forever #14.815 vclk = ~vclk; end   // 33,75 МГц
 
     // цвет точки картинки: 6 бит на канал
     function [17:0] color(input [9:0] row, input [9:0] px);
@@ -39,7 +39,7 @@ module tb_scaler;
         go1 <= v_go; go2 <= go1;
         v_wait <= x == 799 && !go_pend;
         since <= x == 799 ? since + 1 : 0;
-        if (x == 0) late <= $urandom_range(0, 2200);                      // до 60 мкс
+        if (x == 0) late <= $urandom_range(0, 2025);                      // до 60 мкс
         v_ready <= READY == 0 ? 1'b1 : READY == 1 ? 1'b0 : since > late;
         if (x >= 799) begin
             if (go_pend) begin x <= 0; y <= next_y; go_seen <= go2; end
@@ -52,31 +52,74 @@ module tb_scaler;
 
     wire [23:0] o_rgb;
     wire        o_de, o_hs, o_vs;
-    pc_scaler dut(.vclk(vclk), .v_rgb(v_rgb), .v_de(v_de), .v_y(y), .v_ny(next_y), .v_lines(v_end),
+    reg fit_request=1;
+    pc_scaler dut(.fit_request(fit_request), .vclk(vclk), .v_rgb(v_rgb), .v_de(v_de), .v_y(y), .v_ny(next_y), .v_lines(v_end),
         .v_wait(v_wait), .v_ready(v_ready), .v_go(v_go),
         .hclk(hclk), .hrun(hrun), .o_rgb(o_rgb), .o_de(o_de), .o_hs(o_hs), .o_vs(o_vs));
 
     // --- сверка ---
-    localparam [11:0] STEP = LINES == 480 ? 12'd2731 : LINES == 350 ? 12'd1991 : 12'd2276;
+    localparam integer FULL_STEP = (LINES * 4096 + 240) / 480;
+    localparam integer STEP = (LINES * 4096 + 228) / 456;
     integer k = 0, px = 0, frames = 0, bad = 0, checked = 0, lines_in_frame = 0, ch;
     reg     de_q = 0, vs_q = 0;
     reg [20:0] pos;
     reg [8:0]  ra, rb;
-    reg [3:0]  w;
+    reg [4:0]  w;
     reg [17:0] ca, cb;
     reg [7:0]  a8, b8, want, got;
-    reg signed [13:0] t;
+    integer dx, dy, sx, frac, t;
+    // Независимый эталон через деление по номеру выходной точки.
+    function automatic integer blend(input integer phase);
+        reg [94:0] lut;
+        begin
+            lut={5'd16,5'd16,5'd16,5'd15,5'd15,5'd14,5'd13,5'd12,5'd10,5'd8,
+                 5'd6,5'd4,5'd3,5'd2,5'd1,5'd1,5'd0,5'd0,5'd0};
+            blend = lut[5*phase+:5];
+        end
+    endfunction
+    function automatic [17:0] sample_x(input integer line_nr, input integer x, input integer u);
+        integer i;
+        reg [17:0] l, r;
+        begin
+            l=color(line_nr,x); r=color(line_nr,x+1);
+            for (i=0;i<18;i=i+6)
+                sample_x[i+:6]=(l[i+:6]*(16-u)+r[i+:6]*u+8)/16;
+        end
+    endfunction
     always @(posedge hclk) begin
         de_q <= o_de; vs_q <= o_vs;
         if (o_de) begin
-            if (frames >= 2) begin                    // первый кадр — разгон: положение строк ещё не выставлено
-                pos = k * STEP; ra = pos[20:12]; w = pos[11:8];
-                rb = ra + 1 >= LINES ? ra : ra + 9'd1;
-                ca = color({1'b0, ra}, px[10:1]); cb = color({1'b0, rb}, px[10:1]);
+            // Меняем запрос в середине кадра. До гашения должен оставаться
+            // прежний режим, включая последние видимые пиксели.
+            if (k == 234 && px == 361 && frames >= 2) fit_request <= !fit_request;
+            if (frames == 0 && px == 0) begin
+                bad = bad + 1;
+                if (bad == 1) $display("ОШИБКА: активная строка до первого VS");
+            end
+            if (frames >= 2) begin                    // на первом кадре проверяем геометрию, на следующих ещё и цвет
+                dx=px-56; dy=k-12;
+                if (frames == 3 && px>=40 && px<680) begin
+                    pos=k*FULL_STEP;
+                    ra=pos[20:12]; w=pos[11:8];
+                    rb=ra+1>=LINES ? ra : ra+1;
+                    ca=color(ra,px-40);
+                    cb=color(rb,px-40);
+                end else if (frames != 3 && dx>=0 && dx<608 && dy>=0 && dy<456) begin
+                    sx=dx*20/19;
+                    frac=blend(dx%19);
+                    pos=dy*STEP;
+                    ra=LINES==480 ? dy*20/19 : pos[20:12];
+                    w=LINES==480 ? blend(dy%19) : pos[11:8];
+                    rb=ra+1>=LINES ? ra : ra+1;
+                    ca=sample_x(ra,sx,frac);
+                    cb=sample_x(rb,sx,frac);
+                end else begin
+                    ca=0; cb=0; w=0;
+                end
                 for (ch = 0; ch < 3; ch = ch + 1) begin
                     a8 = {ca[ch * 6 +: 6], ca[ch * 6 + 4 +: 2]}; b8 = {cb[ch * 6 +: 6], cb[ch * 6 + 4 +: 2]};
-                    t = ($signed({1'b0, b8}) - $signed({1'b0, a8})) * $signed({1'b0, w}) + 14'sd8;
-                    want = a8 + t[11:4];
+                    t = a8 * (16-w) + b8*w;
+                    want = (t+8)/16;
                     got = o_rgb[ch * 8 +: 8];
                     if (got !== want) begin
                         bad = bad + 1;
@@ -88,15 +131,15 @@ module tb_scaler;
             px = px + 1;
         end
         if (de_q && !o_de) begin
-            if (frames >= 1 && px != 1280) begin bad = bad + 1; if (bad <= 6) $display("  в строке %0d точек %0d", k, px); end
+            if (frames >= 1 && px != 720) begin bad = bad + 1; if (bad <= 6) $display("  в строке %0d точек %0d", k, px); end
             k = k + 1; px = 0;
         end
         if (o_vs && !vs_q) begin
-            if (frames >= 1 && k != 720) begin bad = bad + 1; $display("  в кадре строк %0d", k); end
+            if (frames >= 1 && k != 480) begin bad = bad + 1; $display("  в кадре строк %0d", k); end
             frames = frames + 1; k = 0;
-            if (frames == 4) begin
+            if (frames == 5) begin
                 $display("строк картинки %0d, готовность %0d, сдвиг %0.1f нс: сверено точек %0d, ошибок %0d", LINES, READY, PH, checked, bad);
-                if (bad == 0 && checked == 2 * 1280 * 720) $display("PASS tb_scaler"); else $display("FAIL tb_scaler");
+                if (bad == 0 && checked == 3 * 720 * 480) $display("PASS tb_scaler"); else $display("FAIL tb_scaler");
                 $finish;
             end
         end

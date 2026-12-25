@@ -23,6 +23,7 @@
 //   5A  мост памяти, состояние (чтение): [1] команда отвергнута, [0] занят
 //   5B  время (чтение): 24 бита, единица 8 мкс — по нему ESP разворачивает метки событий
 //   5C  буфер сетевой карты (запись) — управление вторым pc_blkbuf, как 56 у диска
+//   5D  кадр перед TMDS, бит 9 — 480 строк, 8 — есть свет, 7:0 — счётчик VS
 // Окна: 1000h…13FFh — таблица портов (запись); 1400h…15FFh — буфер моста памяти, 512 слов;
 //       1800h…19FFh — кольцо событий (чтение); 1C00h…1FFFh — буфер диска, 1024 слова по 16 бит;
 //       буфер сетевой карты, 1024 слова по 16 бит: запись — 2000h…23FFh, чтение — 1000h…13FFh (адрес чтения
@@ -43,7 +44,7 @@ module pc_link (
     output reg  [5:0]  osd_sel = 6'd63,
     output reg  [29:0] osd_band = 30'd0, osd_rule = 30'd0,
     output reg  [31:0] osd_bar = 32'd0,
-    output reg  [2:0]  picture_size = 3'd0,
+    output reg  [2:0]  picture_size = 3'd1,
     // microSD Tang
     output wire        sd_cs_n, sd_sck, sd_mosi,
     input  wire        sd_miso,
@@ -55,6 +56,7 @@ module pc_link (
     output reg  [15:0] esp_irq = 16'd0,
     output reg  [15:0] esp_irq_drop = 16'd0,
     input  wire        ram_ready,
+    input  wire [9:0]  raster_diag,
     input  wire        video_locked,
     input  wire        video_lost,         // 1 — LOCK ФАПЧ HDMI хоть раз пропадал после включения
     input  wire        sys_lost,           // 1 — то же у ФАПЧ процессора и памяти
@@ -107,7 +109,7 @@ module pc_link (
     assign osd_data = wr_data;
 
     wire [31:0] sd_ctrl_rd, sd_ptr_rd, sd_stat, sd_rx_q;
-    fb_sdspi #(.CLK_KHZ(33000)) sdspi(.clk(clk), .rst_n(rst_n),
+    fb_sdspi #(.CLK_KHZ(30938)) sdspi(.clk(clk), .rst_n(rst_n),
         .sd_cs_n(sd_cs_n), .sd_sck(sd_sck), .sd_mosi(sd_mosi), .sd_miso(sd_miso),
         .ctrl_we(wr_stb && wr_addr == 18'h40), .ptr_we(wr_stb && wr_addr == 18'h41),
         .cmd_we(wr_stb && wr_addr == 18'h42), .wdata(wr_data),
@@ -138,7 +140,7 @@ module pc_link (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             scratch <= 32'd0; boot_req <= 1'b0; osd_show <= 1'b0; osd_sel <= 6'd63; osd_band <= 30'd0; osd_rule <= 30'd0;
-            osd_bar <= 32'd0; picture_size <= 3'd0;
+            osd_bar <= 32'd0; picture_size <= 3'd1;
             esp_run <= 1'b0; esp_reset <= 1'b0; kbc_a20 <= 1'b1; video_enabled <= 1'b1; esp_irq <= 16'd0; esp_irq_drop <= 16'd0;
             ring_rp <= 9'd0; resp_stb <= 1'b0; resp_data <= 8'd0;
         end else begin
@@ -148,7 +150,7 @@ module pc_link (
             resp_stb  <= 1'b0;
             if (wr_stb) case (wr_addr)
                 18'h0f: scratch <= wr_data;
-                18'h21: if (wr_data[31:16] == 16'h535a) picture_size <= wr_data[2:0];
+                18'h21: if (wr_data[31:16] == 16'h535a && wr_data[2:1] == 0) picture_size <= wr_data[2:0];
                 18'h30: begin osd_show <= wr_data[0]; osd_sel <= wr_data[13:8]; end
                 18'h34: osd_band <= wr_data[29:0];
                 18'h35: osd_rule <= wr_data[29:0];
@@ -251,9 +253,9 @@ module pc_link (
         else if (rd_addr >= 13'h0800 && rd_addr < 13'h0a00) rd_data = sd_rx_q;
         else case (rd_addr)
             13'h00: rd_data = 32'h56444334;
-            13'h01: rd_data = 32'h08050000;        // ПК 386 (личность 08), ядро 0.5: кадр 1280x720; прямой вход 27 МГц — у ФАПЧ HDMI
+            13'h01: rd_data = 32'h080D0003;        // ПК 386, ядро 0.13.3, 95/100% HDMI Graphics, 480p59,94
             13'h02: rd_data = {30'b0, boot_req, 1'b0};
-            13'h0a: rd_data = 32'd33000;
+            13'h0a: rd_data = 32'd30938;
             13'h0f: rd_data = scratch;
             13'h21: rd_data = {16'h535a, 13'b0, picture_size};
             13'h30: rd_data = {16'h4f53, 2'b0, osd_sel, 7'b0, osd_show};
@@ -271,6 +273,7 @@ module pc_link (
             13'h58: rd_data = {9'b0, br_base};
             13'h59: rd_data = {16'b0, br_done};
             13'h5a: rd_data = {30'b0, br_err, br_busy};
+            13'h5d: rd_data = {22'd0, raster_diag};
             13'h5b: rd_data = {8'b0, now};
             default: ;
         endcase

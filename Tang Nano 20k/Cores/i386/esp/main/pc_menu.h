@@ -41,10 +41,12 @@ typedef struct pc_menu_host {
     // имя файла — в path (cap байт).
     // 0 — готов и загружается; 1 — готов, но DOS на нём нет; −1 — нет места; −2 — не получилось; −3 — прервано.
     int (*create)(void *ctx, int size, int lang, char *path, int cap);
+    // SIZE 0/1/2 = 100/95/90 %. 0 — успех, 1 — не сохранено, -1 — ошибка LINK.
+    int (*set_scale)(void *ctx, int scale);
 } pc_menu_host_t;
 
 // Клавиши меню (слой переводит в них коды клавиатуры)
-enum { PC_KEY_UP = 1, PC_KEY_DOWN, PC_KEY_PGUP, PC_KEY_PGDN, PC_KEY_ENTER, PC_KEY_ESC, PC_KEY_BACK, PC_KEY_MENU };
+enum { PC_KEY_UP = 1, PC_KEY_DOWN, PC_KEY_PGUP, PC_KEY_PGDN, PC_KEY_ENTER, PC_KEY_ESC, PC_KEY_BACK, PC_KEY_MENU, PC_KEY_LEFT, PC_KEY_RIGHT };
 
 typedef struct pc_menu {
     pc_menu_host_t host;
@@ -53,6 +55,8 @@ typedef struct pc_menu {
                                         // 4 — новый диск: язык
     int  size;                          // новый диск: выбранный размер
     int  lang;                          // новый диск: 0 — английский, 1 — русский
+    int  scale_count;                   // 0 = фиксированный, 2 = 100/95, 3 = 100/95/90
+    int  scale;                         // выбранный размер картинки
     int  item;                          // строка главного меню
     char hdd[PC_MENU_PATH], cd[PC_MENU_PATH];       // что подключено сейчас (пустая строка — ничего)
     char path[PC_MENU_PATH];            // открытая папка
@@ -61,7 +65,8 @@ typedef struct pc_menu {
     pc_menu_entry_t list[PC_MENU_MAX];
 } pc_menu_t;
 
-void pc_menu_init(pc_menu_t *m, const pc_menu_host_t *host);
+int pc_menu_scale_count(uint32_t version);
+void pc_menu_init(pc_menu_t *m, const pc_menu_host_t *host, uint32_t version);
 // Что подключено сейчас — для строк главного меню (NULL или "" — ничего).
 void pc_menu_set_images(pc_menu_t *m, const char *hdd, const char *cd);
 void pc_menu_open(pc_menu_t *m);

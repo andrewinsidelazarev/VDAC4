@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding='utf-8')
-T = 1000.0 / 66.0
+T = 1000.0 / 61.875
 TS, TH, TAC, TOH = 1.5, 1.0, 6.0, 2.0
 TRIP = r'\(([\d.\-]+):([\d.\-]+):([\d.\-]+)\)'
 
