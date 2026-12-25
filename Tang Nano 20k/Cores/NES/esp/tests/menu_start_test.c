@@ -208,7 +208,7 @@ int main(void)
     CHECK(menu_open && menu_force && pause_reg == 1 && shown());
     CHECK(strstr(row_text(0), "NES SELECT A GAME") && strstr(row_text(0), ">TANG SD"));
     CHECK(strstr(row_text(MENU_TOP), " > A.NES") == row_text(MENU_TOP) && strstr(row_text(MENU_TOP + 1), "   BAD.NES") == row_text(MENU_TOP + 1));
-    CHECK(strstr(row_text(ROW_HELP + 1), "F12 EXIT") && !strstr(row_text(ROW_HELP + 1), "ESC"));
+    CHECK(strstr(row_text(ROW_HELP + 2), "F12 EXIT") && !strstr(row_text(ROW_HELP + 2), "ESC"));
     CHECK(strstr(log_last, "game from the F1 menu"));
 
     /* Esc и F1 не закрывают: игры нет */
@@ -234,7 +234,7 @@ int main(void)
     CHECK(!rom_data && !menu_loading);
 
     /* дальше меню — обычное: Esc закрывает, внизу прежние клавиши */
-    CHECK(menu_key(HID_F1) && menu_open && !menu_force && strstr(row_text(ROW_HELP + 1), "F7 4:3/16:9") && strstr(row_text(ROW_HELP + 1), "ESC CLOSE"));
+    CHECK(menu_key(HID_F1) && menu_open && !menu_force && strstr(row_text(ROW_HELP + 1), "F7 4:3/16:9") && strstr(row_text(ROW_HELP + 2), "ESC CLOSE"));
     CHECK(menu_key(HID_ESC) && !menu_open && pause_reg == 0);
 
     /* F12 (EXIT) после игры из меню: назад в слот 0, сохранений нет — только nes.cfg */

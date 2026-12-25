@@ -89,6 +89,8 @@ module NES(
 	input         cold_reset,
 	input         pausecore,      // VDAC4: остановить машину (меню), см. «Пауза» ниже
 	output        corepaused,
+	input         pace_ask,       // VDAC4 0.12: просьба придержать машину на 2 такта (темп PAL, nes_pal_pace)
+	output        pace_taken,     // просьба исполнена
 	input         clkref,         // VDAC4: фаза запросов SDRAM (sdram_nes: запрос — при clkref = 1)
 	// VDAC4: шина снимка — регистры всей машины, пока она на паузе (см. nes_vdac4.sv)
 	input   [9:0] ss_addr,
@@ -232,10 +234,28 @@ wire skip_ppu_cycle = (cpu_tick_count == 4) && (ppu_tick == 0);
 // nes2hdmi держит последний кадр. Сброс отменяет паузу.
 reg corepause_active = 0;
 reg pause_ref = 0;
-wire pause_enter = ~corepause_active && pausecore && div_cpu == 5'd1 && div_ppu == 3'd1 &&
-	~freeze_clocks && faux_pixel_cnt == 0;
+// VDAC4 0.12: темп PAL. Наш такт (21,6 МГц) чуть быстрее, чем у европейской приставки, поэтому машину надо
+// понемногу придерживать. Модуль nes_pal_pace просит об этом (pace_ask), и на границе цикла процессора все
+// делители замирают ровно на 2 такта — так же, как на паузе. Именно на 2: clkref меняется каждый такт, и через
+// чётное число тактов он снова тот же, запросы к SDRAM остаются в своей фазе.
+//   pace_state: 0 — ждём просьбу; 1 — второй такт остановки; 2 — машина делает шаг (иначе она встала бы опять).
+// В режиме NTSC просьб нет, и здесь ничего не меняется.
+reg [1:0] pace_state = 0;
+wire at_boundary = div_cpu == 5'd1 && div_ppu == 3'd1 && ~freeze_clocks && faux_pixel_cnt == 0;
+wire pace_start = pace_ask && pace_state == 2'd0 && at_boundary && ~corepause_active && ~pausecore;
+assign pace_taken = pace_start;
+always @(posedge clk) begin
+	if (reset_nes)
+		pace_state <= 2'd0;
+	else if (pace_start)
+		pace_state <= 2'd1;
+	else
+		pace_state <= pace_state == 2'd1 ? 2'd2 : 2'd0;
+end
+// пауза не начинается посреди остановки: pause_ref запомнил бы не ту фазу clkref
+wire pause_enter = ~corepause_active && pausecore && at_boundary && pace_state != 2'd1;
 wire pause_leave = corepause_active && ~pausecore && clkref == pause_ref;
-wire pause_hold = pause_enter | (corepause_active & ~pause_leave);
+wire pause_hold = pause_enter | (corepause_active & ~pause_leave) | pace_start | (pace_state == 2'd1);
 assign corepaused = corepause_active;
 
 // VDAC4: снимок верха машины — слово 0x009 (0x008 — DMA, 0x000…0x005 — процессор)

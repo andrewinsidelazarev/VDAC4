@@ -2,8 +2,8 @@
 /* Меню F1 NES.ELF 0.9 (esp/main/game_menu.h) на модели ядра NES 0.10: окно nes_osd (текст 0x3000, 0xC0 — показ
  * и подсветка, d0/d4/d8 — подложки, разделители, полоса хода), пауза 0xC4, загрузка картриджа 0x44…0x54;
  * карта Tang и плагин WC (карта Evo) — модели каталогов, записи нарочно вразнобой. Проверяются:
- *  - разметка: шапка с вкладками на подложке, путь и страница, разделители 2/24/26, строка состояния на
- *    подложке, подсказки 27…29 (клавиши голубым); значки 0.10: папка, треугольник выбора, многоточие;
+ *  - разметка: шапка с вкладками на подложке, путь и страница, разделители 2/23/25, строка состояния на
+ *    подложке, подсказки 26…29 (клавиши голубым); значки 0.10: папка, треугольник выбора, многоточие;
  *  - сортировка: «..», папки, затем игры — по имени без учёта регистра; у карты Evo READ просит исходный
  *    номер записи выбранной игры;
  *  - курсор: ↑/↓ через страницы, PgUp/PgDn, Home/End; после выхода из папки — на ней;
@@ -239,7 +239,7 @@ int main(int argc, char **argv)
 
     /* F1: окно, пауза, оформление */
     CHECK(menu_key(HID_F1) && menu_open && pause_reg == 1 && shown());
-    CHECK(band_reg == (1u << 0 | 1u << 25) && rule_reg == (1u << 2 | 1u << 24 | 1u << 26) && bar_reg == 0);
+    CHECK(band_reg == (1u << 0 | 1u << 24) && rule_reg == (1u << 2 | 1u << 23 | 1u << 25) && bar_reg == 0);
     CHECK(!strcmp(row_text(0), " NES SELECT A GAME                  >TANG SD   EVO SD"));
     CHECK(color_at(0, 1) == C_YELLOW && color_at(0, 37) == C_YELLOW && color_at(0, 47) == C_GRAY);
     CHECK(strstr(row_text(1), " /") == row_text(1) && strstr(row_text(1), "PAGE 1/1"));
@@ -250,30 +250,31 @@ int main(int argc, char **argv)
     CHECK(strstr(row_text(6), "     CONTRA.NES") && strstr(row_text(6), "27K"));
     CHECK(strstr(row_text(7), "     ZELDA.NES") && strstr(row_text(7), "25K"));
     CHECK(color_at(4, 3) == C_CYAN && color_at(4, 5) == C_CYAN && color_at(5, 5) == C_WHITE && color_at(5, 53) == C_GRAY);
-    CHECK(!strcmp(row_text(25), " 3 GAMES  2 FOLDERS") && color_at(25, 1) == C_GRAY);
-    CHECK(!strcmp(row_text(27), " ENTER OPEN  BKSP BACK  TAB TANG/EVO  PGUP/PGDN PAGE"));
-    CHECK(color_at(27, 1) == C_CYAN && color_at(27, 7) == C_GRAY);
-    CHECK(!strcmp(row_text(28), " F8 SIZE AUTO 95%  F7 4:3/16:9  F5/F6 STATE  ESC CLOSE"));
+    CHECK(!strcmp(row_text(24), " 3 GAMES  2 FOLDERS") && color_at(24, 1) == C_GRAY);
+    CHECK(!strcmp(row_text(26), " ENTER OPEN  BKSP BACK  TAB TANG/EVO  PGUP/PGDN PAGE"));
+    CHECK(color_at(26, 1) == C_CYAN && color_at(26, 7) == C_GRAY);
+    CHECK(!strcmp(row_text(27), " F7 4:3/16:9  F8 SIZE AUTO 95%"));      /* F9 — с ядра 0.12, region_test.c */
+    CHECK(!strcmp(row_text(28), " F5 SAVE STATE  F6 LOAD STATE  ESC CLOSE"));
     CHECK(!strcmp(row_text(29), " GAME  X/Z A/B  SPACE SELECT  ENTER START  F12 WC"));
     CHECK(sel_row() == 3);
     dump("osd_root.hex");
 
-    /* в папку Games: «..», затем 30 игр по порядку (в каталоге — от 30 к 1), страницы по 21 */
+    /* в папку Games: «..», затем 30 игр по порядку (в каталоге — от 30 к 1), страницы по 20 */
     CHECK(press(HID_DOWN) && sel_row() == 4 && press(HID_ENTER));
     CHECK(!strcmp(menu_path[0], "/Games") && strstr(row_text(1), "PAGE 1/2"));
     CHECK(!strcmp(row_text(3), "   # .."));
     CHECK(strstr(row_text(4), " >   GAME 01 (EUROPE).NES") == row_text(4) && sel_row() == 4);
-    CHECK(strstr(row_text(23), "GAME 20 (EUROPE).NES") && strstr(row_text(23), "129K"));
-    CHECK(!strcmp(row_text(25), " 30 GAMES  0 FOLDERS"));
+    CHECK(strstr(row_text(22), "GAME 19 (EUROPE).NES") && strstr(row_text(22), "129K"));
+    CHECK(!strcmp(row_text(24), " 30 GAMES  0 FOLDERS"));
     dump("osd_games.hex");
-    CHECK(press(HID_PGDN) && strstr(row_text(1), "PAGE 2/2") && sel_row() == 4);   /* курсор 22 — Game 22 */
-    CHECK(strstr(row_text(4), ">   GAME 22 (EUROPE).NES") && strstr(row_text(11), "GAME 29") && !row_text(13)[0]);
-    CHECK(press(HID_END) && sel_row() == 12 && strstr(row_text(12), ">   GAME 30"));
-    CHECK(press(HID_DOWN) && sel_row() == 12);       /* дальше некуда */
+    CHECK(press(HID_PGDN) && strstr(row_text(1), "PAGE 2/2") && sel_row() == 4);   /* курсор 21 — Game 21 */
+    CHECK(strstr(row_text(4), ">   GAME 21 (EUROPE).NES") && strstr(row_text(12), "GAME 29") && !row_text(14)[0]);
+    CHECK(press(HID_END) && sel_row() == 13 && strstr(row_text(13), ">   GAME 30"));
+    CHECK(press(HID_DOWN) && sel_row() == 13);       /* дальше некуда */
     CHECK(press(HID_HOME) && strstr(row_text(1), "PAGE 1/2") && sel_row() == 3);
-    for (int i = 0; i < 20; i++) CHECK(press(HID_DOWN));
-    CHECK(sel_row() == 23 && press(HID_DOWN) && strstr(row_text(1), "PAGE 2/2") && sel_row() == 3);   /* ↓ — через страницу */
-    CHECK(press(HID_UP) && strstr(row_text(1), "PAGE 1/2") && sel_row() == 23);
+    for (int i = 0; i < 19; i++) CHECK(press(HID_DOWN));
+    CHECK(sel_row() == 22 && press(HID_DOWN) && strstr(row_text(1), "PAGE 2/2") && sel_row() == 3);   /* ↓ — через страницу */
+    CHECK(press(HID_UP) && strstr(row_text(1), "PAGE 1/2") && sel_row() == 22);
     CHECK(press(HID_PGUP) && sel_row() == 3);
     /* назад: курсор — на папке Games */
     CHECK(press(HID_BKSP) && !strcmp(menu_path[0], "/") && sel_row() == 4 && strstr(row_text(4), "> # GAMES"));
@@ -301,7 +302,7 @@ int main(int argc, char **argv)
         }
         CHECK(grows && last == BAR_COLS * 16 - 14);   /* до 100 % */
     }
-    CHECK(strstr(row_text(25), "LOADING CONTRA.NES") && strstr(row_text(25), "100%"));
+    CHECK(strstr(row_text(24), "LOADING CONTRA.NES") && strstr(row_text(24), "100%"));
 
     /* вкладка Evo: сортировка, READ — исходный номер выбранной игры */
     plugin_on = 1;
@@ -331,7 +332,7 @@ int main(int argc, char **argv)
     menu_set_status("LOADING CONTRA.NES", C_WHITE);
     menu_progress = 62;
     menu_draw();
-    CHECK(strstr(row_text(25), "62%") && (bar_reg >> 31) && (bar_reg & 0x3FF) == (BAR_COLS * 16 - 14) * 62 / 100);
+    CHECK(strstr(row_text(24), "62%") && (bar_reg >> 31) && (bar_reg & 0x3FF) == (BAR_COLS * 16 - 14) * 62 / 100);
     dump("osd_loading.hex");
     menu_progress = -1;
     menu_status[0] = 0;

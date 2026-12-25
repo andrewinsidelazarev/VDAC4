@@ -4,11 +4,13 @@
 // вылета за край на старых HDMI-приёмниках. Окно картинки — по центру кадра 1280x720, вокруг чёрное:
 //   высота 720 / 684 / 648 (сверху 0 / 18 / 36), ширина 4:3 — 960 / 912 / 864 (слева 160 / 184 / 208),
 //   16:9 — 1280 / 1216 / 1152 (слева 0 / 32 / 64).
+// VDAC4 0.12: fifty = 1 — строка 1980 пикселей (720p50, игры PAL) вместо 1650; видимая часть та же, 1280x720.
 // Пропорции и размер меняются с начала кадра. При 100 % — побитно прежняя геометрия.
 module nes_video_scale (
     input clk_nes, input clk_pixel, input resetn, input f6,
     input restore, input restore_wide,
     input [1:0] size,                       // домен clk_nes, меняется редко
+    input fifty,                            // развёртка этого кадра, домен clk_pixel, меняется на его границе
     input [10:0] cx, input [9:0] cy,
     output [15:0] address, output active, output [7:0] xx, output [7:0] yy,
     output reg wide = 0, output reg requested = 0
@@ -47,8 +49,15 @@ module nes_video_scale (
                                   : (s95 ? 11'd1096 : s90 ? 11'd1072 : 11'd1120);
     // BRAM читает за такт, RGB ещё регистрируется. Готовим адрес следующего
     // пикселя; active относится к текущему — данные BRAM приходят именно для него.
-    wire [10:0] nx = cx == 1649 ? 11'd0 : cx + 1'b1;
-    wire [9:0] ny = cx == 1649 ? (cy == 749 ? 10'd0 : cy + 1'b1) : cy;
+    // Последний и предпоследний такт строки (1649 и 1648, а при 720p50 — 1979 и 1978) узнаём тактом раньше:
+    // сравнение cx с числом, которое зависит от развёртки, не удлиняет путь к счётчикам.
+    reg line_end = 0, line_end1 = 0;
+    always @(posedge clk_pixel) begin
+        line_end1 <= cx == (fifty ? 11'd1977 : 11'd1647);
+        line_end <= line_end1;
+    end
+    wire [10:0] nx = line_end ? 11'd0 : cx + 1'b1;
+    wire [9:0] ny = line_end ? (cy == 749 ? 10'd0 : cy + 1'b1) : cy;
     wire next_x_in = nx >= left_edge && nx < right_edge;
     wire next_active = next_x_in && ny >= top_edge && ny < bottom_edge;
     reg [7:0] x_index = 0, y_index = 0;
@@ -57,20 +66,20 @@ module nes_video_scale (
     wire [11:0] x_sum = {1'b0, x_remainder} + 12'd256;
     wire [10:0] y_sum = {1'b0, y_remainder} + 11'd224;
     // Индекс — координата следующего чтения BRAM: шаг, когда следующий пиксель — в окне. Строка
-    // подготавливается в blanking; при левом крае 0 первый пиксель читается при cx=1649.
+    // подготавливается в blanking; при левом крае 0 первый пиксель читается в последний такт строки.
     wire step_x = next_x_in;
     always @(posedge clk_pixel) begin
         if (!resetn) begin
             x_index <= 0; y_index <= 0; x_remainder <= 0; y_remainder <= 0;
         end else begin
-            if (cx == 1648) begin x_index <= 0; x_remainder <= 0; end
+            if (line_end1) begin x_index <= 0; x_remainder <= 0; end
             else if (step_x) begin
                 if (x_sum >= {1'b0, width}) begin
                     x_remainder <= x_sum - {1'b0, width};
                     x_index <= x_index + 1'b1;
                 end else x_remainder <= x_sum[10:0];
             end
-            if (cx == 1648) begin
+            if (line_end1) begin
                 if (cy == 749) begin y_index <= 0; y_remainder <= 0; end
                 else if (cy >= top_edge && cy < bottom_edge) begin
                     if (y_sum >= {1'b0, height}) begin

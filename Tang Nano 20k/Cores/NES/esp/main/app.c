@@ -11,7 +11,7 @@
 #include "ps2_hid.h"
 #include "zm_app.h"
 
-#define APP_VERSION "0.11"
+#define APP_VERSION "0.12"
 
 /* регистры LINK ядра Next (next_link.sv) */
 #define R_STATUS     0x08u
@@ -266,11 +266,15 @@ static int save_restore(void);
 static void nes_cfg_finish(void);
 static void nes_cfg_schedule(void);
 #define NES_BATTERY_SAVE
+static void region_cartridge(const uint8_t *p, uint32_t crc);   /* region.h: NTSC или PAL */
+#define NES_REGION
+static uint32_t game_crc;         /* CRC32 игры в ядре; 0 — игры нет */
 #include "rom_source.h"
 #include "rom_browser.h"
 #include "rom_loader.h"
 #include "battery_save.h"
 #include "core_settings.h"
+#include "region.h"
 #include "game_menu.h"
 #include "snapshot.h"
 
@@ -313,6 +317,8 @@ static int load_core(void)
     if (menu_start) {
         game_crc = 0;                               /* игры в ядре нет: F5/F6 откажут */
     } else {
+        region_file = "";                           /* имя известно только у файла с карты Tang */
+        if (rom_from_sd) region_file = strrchr(rom_path, '/') ? strrchr(rom_path, '/') + 1 : rom_path;
         if (!load_cartridge(rom_data, rom_size)) {
             fail("cartridge transfer failed (length, CRC or parser)");
             core->core_back(10000);

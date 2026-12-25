@@ -10,10 +10,10 @@ add_file upstream/src/game_loader.v
 add_file upstream/src/hdmi2/audio_clock_regeneration_packet.sv
 add_file upstream/src/hdmi2/audio_info_frame.sv
 add_file upstream/src/hdmi2/audio_sample_packet.sv
-add_file upstream/src/hdmi2/auxiliary_video_information_info_frame.sv
-add_file upstream/src/hdmi2/hdmi.sv
+add_file fpga/core/avi_info_frame_720p.sv
+add_file fpga/core/hdmi_720p.sv
 add_file upstream/src/hdmi2/packet_assembler.sv
-add_file upstream/src/hdmi2/packet_picker.sv
+add_file fpga/core/packet_picker_720p.sv
 add_file upstream/src/hdmi2/serializer.sv
 add_file upstream/src/hdmi2/source_product_description_info_frame.sv
 add_file fpga/core/tmds_channel.sv
@@ -29,6 +29,7 @@ add_file upstream/src/mappers/Namco.sv
 add_file upstream/src/mappers/Sachen.sv
 add_file upstream/src/mappers/Sunsoft.sv
 add_file fpga/core/nes.v
+add_file fpga/nes_pal_pace.sv
 add_file fpga/nes_video_scale.sv
 add_file fpga/nes_osd_font.sv
 add_file fpga/nes_osd.sv

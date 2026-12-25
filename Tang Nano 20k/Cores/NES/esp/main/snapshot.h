@@ -19,6 +19,7 @@
 #define SS_HEADER   64u
 #define SS_VERSION  1u
 #define SS_SEEN     0x00Cu        /* байты SDRAM, которые видит NES: пишется последним */
+#define SS_TOP      0x009u        /* такты и режим машины (nes.v, SS_TOP) */
 #define SS_CART     0x05Fu        /* {"SS", …, маппер умеет снимок} — только чтение */
 #define SS_CHUNK    128u          /* байтов в запросе плагину (кадр ESP -> Z80 не длиннее 256) */
 #define EVO_SS_OPEN   3
@@ -152,6 +153,14 @@ static int ss_restore(const uint8_t *p, const char **why)
 {
     uint32_t v = 0;
     if (!ss_word(SS_CART, &v) || (v >> 16) != 0x5353 || !(v & 1)) { *why = "THIS MAPPER HAS NO SNAPSHOTS"; return 0; }
+    /* 0.12: снимок помнит приставку, на которой снят (слово 0x009, биты 18:17: 0 — NTSC, 1 — PAL). Ядро ставим в тот
+       же режим заранее: его смена сбрасывает машину и снимает паузу, поэтому паузу берём заново. */
+    const int pal = ((rom_u32(p + SS_HEADER + 4 * SS_TOP) >> 17) & 3) == 1;
+    if (pal != region_is_pal) {
+        if (!region_apply(pal)) { *why = "THIS SNAPSHOT NEEDS NES CORE 0.12"; return 0; }
+        core->delay(1);
+        if (!ss_pause(1)) { *why = "THE CORE DID NOT PAUSE"; return 0; }
+    }
     if (!ss_bridge(1)) { *why = "SDRAM BRIDGE REFUSED"; return 0; }
     /* слова — при мосте: запросы NES к SDRAM сняты, промежуточное состояние ничего не пишет */
     const uint8_t *words = p + SS_HEADER;

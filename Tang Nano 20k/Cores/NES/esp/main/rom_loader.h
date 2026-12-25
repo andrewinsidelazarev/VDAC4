@@ -114,6 +114,9 @@ static int load_cartridge(const uint8_t *p, size_t size)
 #ifdef NES_BATTERY_SAVE
     if (!save_restore()) return 0;
 #endif
+#ifdef NES_REGION
+    region_cartridge(p, crc);                     /* 0.12: до запуска — игра начнёт сразу в своём режиме */
+#endif
     if (link_wr(0x44, 2) != ZM_OK) return 0;
     core->delay(1);
     if (!rom_status(&s) || (s & 1)) return 0;

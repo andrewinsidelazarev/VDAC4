@@ -9,7 +9,7 @@ Tang Nano 20K на VDAC4 работает с несколькими ядрами
 | **FT812** — видеоускоритель для программ Evo, вывод 1366×768 | flash Tang, слот 1 | 1.45 | [`Firmware/firmware/ts_fb_slot1.fs`](../Firmware/firmware/ts_fb_slot1.fs) |
 | **Видео** — ролики MJPEG плагина FTVIEW4 декодирует ПЛИС | flash Tang, слот 3; слой ESP — карта Evo, `/WC/ESP` | 1.47, слой ESP 0.13 | [`Firmware/firmware/ts_fb_video.bin`](../Firmware/firmware/ts_fb_video.bin), [`VIDEO/esp/dist/VIDEO.ELF`](VIDEO/esp/dist/VIDEO.ELF) |
 | **ZX Spectrum Next** (на основе NextNano) — с часами Evo и картой Evo как второй SD | карта Tang, `CORES` | 0.40, слой ESP 0.10 | [`SD/CORES/NEXT.BIN`](SD/CORES/NEXT.BIN), [`NEXT.ELF`](SD/CORES/NEXT.ELF) |
-| **NES / Денди** (на основе NESTang) | карта Tang, `CORES` | 0.11, слой ESP 0.11 | [`SD/CORES/NES.BIN`](SD/CORES/NES.BIN), [`NES.ELF`](SD/CORES/NES.ELF) |
+| **NES / Денди** (на основе NESTang) | карта Tang, `CORES` | 0.12, слой ESP 0.12 | [`SD/CORES/NES.BIN`](SD/CORES/NES.BIN), [`NES.ELF`](SD/CORES/NES.ELF) |
 | **Amiga / AGA** (на основе NanoMig) — 68020, 2 МиБ chip + 4 МиБ fast, дискета DF0, жёсткий диск HDF, HDMI 576p | карта Tang, `CORES` | 0.13.12, слой ESP 0.30 | [`SD/CORES/AMIGA.BIN`](SD/CORES/AMIGA.BIN), [`AMIGA.ELF`](SD/CORES/AMIGA.ELF) |
 | **Mega Drive / Genesis** (на основе mdtang) — YM2612 и PSG синтезирует ESP, снимки F5/F6, HDMI 720p60/720p50 по стандарту; нужна прошивка ESP 0.1.111 | карта Tang, `CORES` | 0.8, слой ESP 1.9 | [`SD/CORES/MD.BIN`](SD/CORES/MD.BIN), [`MD.ELF`](SD/CORES/MD.ELF) |
 | **Commodore 64** (на основе C64Nano) — SID синтезирует ESP, меню F11 (пропорции, размер 100/95/90 %, PAL/NTSC, 6581/8580), программы .prg .t64 .d64 с карт Tang и Evo (меню F11, плагин 0.23), дисковод 1541 (ядро 0.2: игры с догрузкой, смена дисков; ядро 0.5, слой 0.10 и плагин 0.24: записи дисковода в сам .d64 на картах Tang и Evo, на карту Evo — только изменённые секторы: слой 0.11, плагин 0.25+, прошивка ESP 0.1.196), клавиатура Evo и Kempston, HDMI 720p50/720p60 по стандарту; на плате — ядро 0.1 и BASIC, ядро 0.4 и слой ESP 0.6 (RUN после самотеста дисковода): демо Next Level с D64 запускается (21.11.2026); записи дисковода на карту Evo проверены (22.12.2026). **`C64.BIN` не публикуется — в нём ПЗУ Commodore**: собрать самому, см. [`C64`](C64) | карта Tang, `CORES` | 0.5, слой ESP 0.12 | исходники — [`C64`](C64), [`C64.ELF`](C64/esp/dist/C64.ELF) |
@@ -107,6 +107,7 @@ Evo порциями DMA, рисует «Loading the game», имя файла �
 | F5 / F6 | снимок игры / загрузка снимка (`.sst` рядом с картриджем) |
 | F7 | пропорции 4:3 / 16:9 |
 | F8 (в меню F1) | размер картинки: AUTO (как SIZE в TS-Config) → 100 → 95 → 90 % |
+| F9 (в меню F1) | приставка для загруженной игры: AUTO → NTSC → PAL (европейские картриджи); выбор запоминается для этой игры |
 | F12 | выход в WC; сама игра при этом не сохраняется — для этого F5 |
 
 | Amiga | |
@@ -118,6 +119,10 @@ Evo порциями DMA, рисует «Loading the game», имя файла �
 Джойстик Kempston работает в Next и NES. Мышь Kempston работает в Next.
 
 ## Проверено на плате
+
+2026-12-25, ESP 0.1.198:
+- **NES 0.12, слой ESP 0.12**: европейские картриджи (PAL) — 50 кадров в секунду и HDMI 720p50, без цветных полосок на
+  границах экрана. Приставка выбирается сама по имени и заголовку файла или клавишей F9 в меню F1.
 
 2026-12-24, ESP 0.1.197, плагин VDAC4 Cores 0.28:
 - **NES 0.11, слой ESP 0.11**: маппер MMC5 — игра Dirtyness Racing (1,5 МБ) запускается. Файл с карты Evo из меню F1 идёт

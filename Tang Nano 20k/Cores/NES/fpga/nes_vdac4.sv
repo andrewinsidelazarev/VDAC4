@@ -87,6 +87,9 @@ wire [3:0] link_out;
 wire link_oe, boot_req, evo_reset;
 wire aspect_requested, aspect_restore, aspect_value;
 wire [1:0] picture_size;                        // 0.9: размер картинки 100 / 95 / 90 % (LINK 84)
+wire region_pal;                                // 0.12: 1 — европейская приставка, PAL (LINK 88)
+wire hdmi_frame;                                // меняется в начале каждого кадра HDMI
+wire pace_ask, pace_taken;                      // темп PAL: просьба придержать машину и ответ
 assign link_io=link_oe ? link_out : 4'bzzzz;
 next_evo_reset evo(.clk(clk), .m_sel(m_sel), .req(evo_reset));
 next_cp cp(.sck(cp_sck), .cs_n(cp_cs_n), .mosi(cp_mosi), .miso(cp_miso),
@@ -115,7 +118,7 @@ nes_link link(.sck(link_sck), .cs_n(link_cs_n), .io_in(link_io),
     .io_out(link_out), .io_oe(link_oe), .clk(clk), .rst_n(sys_resetn),
     .keyboard(keys), .joystick0(joystick0), .sample(sample), .boot_req(boot_req),
     .aspect_requested(aspect_requested), .aspect_restore(aspect_restore), .aspect_value(aspect_value),
-    .picture_size(picture_size),
+    .picture_size(picture_size), .region_pal(region_pal),
     .osd_wr(osd_wr), .osd_addr(osd_addr), .osd_data(osd_data), .osd_show(osd_show), .osd_sel(osd_sel),
     .osd_band(osd_band), .osd_rule(osd_rule), .osd_bar(osd_bar),
     .pause(nes_pause), .paused(nes_paused),
@@ -173,7 +176,14 @@ wire loader_write;
 wire [63:0] loader_flags;
 reg [63:0] mapper_flags=0;
 reg loading_r=0, reset_nes=1, clkref=0;
-wire [1:0] system_type=0;
+// 0.12: 0 — NTSC, 1 — PAL (312 строк, 3,2 точки на такт процессора вместо 3, таблицы звука PAL)
+// region_pal приходит из такта LINK, поэтому сначала два триггера: иначе часть схемы увидела бы новый режим на
+// такт раньше другой, и сброс при смене режима мог бы потеряться.
+reg [1:0] region_sync=0;
+always @(posedge clk) region_sync<={region_sync[0],region_pal};
+wire region_nes=region_sync[1];
+wire [1:0] system_type={1'b0,region_nes};
+reg region_d=0;
 wire [2:0] nes_ce;
 wire [5:0] color;
 wire [8:0] cycle, scanline;
@@ -186,7 +196,8 @@ always @(posedge clk) begin
     loading_r<=loading;
     clkref<=~clkref;
     f4_prev<=keys[61];
-    if (keys[61] && !f4_prev) soft_reset<=255;
+    region_d<=region_nes;
+    if ((keys[61] && !f4_prev) || region_nes!=region_d) soft_reset<=255;   // F4 или другой режим — сброс игры
     else if (soft_reset!=0) soft_reset<=soft_reset-1'b1;
     if (!loading && loading_r) begin reset_nes<=0; clkref<=1; end
     else if (loading) reset_nes<=1;
@@ -196,6 +207,7 @@ end
 NES nes(
     .clk(clk), .reset_nes(reset_nes | (soft_reset!=0) | save_hold), .cold_reset(1'b0),
     .pausecore(nes_pause), .corepaused(nes_paused), .clkref(clkref),
+    .pace_ask(pace_ask), .pace_taken(pace_taken),
     .ss_addr(ss_addr), .ss_wdata(ss_wdata), .ss_we(ss_we), .ss_rdata(ss_rdata_nes),
     .sys_type(system_type), .nes_div(nes_ce),
     .mapper_flags(mapper_flags),
@@ -226,6 +238,8 @@ NES nes(
     .apu_ce(), .gg(1'b0), .gg_code(129'b0), .gg_avail(), .gg_reset(1'b0), .emphasis(), .save_written()
 );
 
+nes_pal_pace pace(.clk(clk), .pal(region_nes), .running(!nes_paused && !reset_nes && soft_reset==0 && !save_hold),
+    .hdmi_frame(hdmi_frame), .scanline(scanline), .taken(pace_taken), .ask(pace_ask));
 
 reg loader_write_mem=0, loader_write_r=0;
 reg [7:0] loader_write_data_mem=0;
@@ -258,7 +272,7 @@ nes2hdmi_vdac4 hdmi(.clk(clk), .resetn(sys_resetn), .color(color), .cycle(cycle)
     .osd_wr(osd_wr), .osd_addr(osd_addr), .osd_data(osd_data), .osd_show(osd_show), .osd_sel(osd_sel), .overlay_x(), .overlay_y(), .overlay_color(15'b0),
     .osd_band(osd_band), .osd_rule(osd_rule), .osd_bar(osd_bar),
     .aspect_requested(aspect_requested), .aspect_restore(aspect_restore), .aspect_value(aspect_value),
-    .picture_size(picture_size),
+    .picture_size(picture_size), .pal(region_pal), .frame_toggle(hdmi_frame),
     .clk_pixel(hclk), .clk_5x_pixel(hclk5), .tmds_clk_n(O_tmds_clk_n), .tmds_clk_p(O_tmds_clk_p),
     .tmds_d_n(O_tmds_data_n), .tmds_d_p(O_tmds_data_p));
 endmodule

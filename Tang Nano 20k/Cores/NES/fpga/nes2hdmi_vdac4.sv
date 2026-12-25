@@ -19,6 +19,8 @@ module nes2hdmi_vdac4 (
     input [29:0] osd_band, input [29:0] osd_rule, input [31:0] osd_bar,   // 0.10: оформление меню
     input aspect_restore, input aspect_value, output aspect_requested,
     input [1:0] picture_size,  // VDAC4 0.9: 0 — 100 %, 1 — 95 %, 2 — 90 % (nes_video_scale)
+    input pal,                 // VDAC4 0.12: 1 — выход 720p50 (игра PAL), 0 — 720p60; домен clk
+    output reg frame_toggle = 0,   // меняется в начале каждого кадра HDMI (такт пикселей), для nes_pal_pace
 
     // overlay interface
     input overlay,
@@ -149,9 +151,16 @@ end
 reg [23:0] rgb;
 wire active;
 wire [7:0] xx, yy;
+// VDAC4 0.12: режим PAL — в такт пикселей; hdmi меняет развёртку только на границе кадра (fifty_now)
+reg [1:0] pal_sync = 0;
+wire fifty_now;
+always @(posedge clk_pixel) begin
+    pal_sync <= {pal_sync[0], pal};
+    if (cx == 0 && cy == 0) frame_toggle <= ~frame_toggle;
+end
 nes_video_scale scale(.clk_nes(clk), .clk_pixel(clk_pixel), .resetn(resetn), .f6(f6),
     .restore(aspect_restore), .restore_wide(aspect_value), .requested(aspect_requested),
-    .size(picture_size),
+    .size(picture_size), .fifty(fifty_now),
     .cx(cx), .cy(cy), .address(mem_portB_addr), .active(active), .xx(xx), .yy(yy), .wide());
 assign overlay_x = xx;
 assign overlay_y = yy;
@@ -188,7 +197,7 @@ end
 // HDMI output.
 logic[2:0] tmds;
 
-hdmi #( .VIDEO_ID_CODE(VIDEOID), 
+hdmi_720p #( .VIDEO_ID_CODE(VIDEOID), 
         .DVI_OUTPUT(0), 
         .VIDEO_REFRESH_RATE(VIDEO_REFRESH),
         .IT_CONTENT(1),
@@ -202,6 +211,8 @@ hdmi( .clk_pixel_x5(clk_5x_pixel),
         .clk_audio(clk_audio),
         .rgb(rgb), 
         .reset( 0 ),
+        .fifty(pal_sync[1]),
+        .fifty_now(fifty_now),
         .audio_sample_word(audio_sample_word),
         .tmds(tmds), 
         .tmds_clock(tmdsClk), 

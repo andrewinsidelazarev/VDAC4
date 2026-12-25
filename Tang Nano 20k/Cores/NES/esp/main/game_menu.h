@@ -13,9 +13,10 @@
  * 0.9: каталог читается целиком и сортируется: «..», папки, затем файлы — по имени без учёта регистра
  * (у карты Evo запоминается номер записи: файл плагин отдаёт по номеру). Разметка окна:
  *   0 — шапка на подложке: «NES — SELECT A GAME», вкладки TANG SD / EVO SD;   1 — путь, страница;
- *   2, 24, 26 — разделители;   3…23 — список: значок папки, имя, у игр с карты Tang — размер;
- *   25 — строка состояния на подложке: итог папки, ошибка или ход загрузки с полосой и процентом;
- *   27…29 — подсказки: клавиши голубым, действия серым.
+ *   2, 23, 25 — разделители;   3…22 — список: значок папки, имя, у игр с карты Tang — размер;
+ *   24 — строка состояния на подложке: итог папки, ошибка или ход загрузки с полосой и процентом;
+ *   26…29 — подсказки: клавиши голубым, действия серым (0.12: строка картинки — F7, F8, F9 — отдельно).
+ * 0.12: F9 — приставка игры: AUTO → NTSC → PAL (region.h).
  * Подложки, разделители, полоса и значки (папка, многоточие, треугольник выбора) — у ядра 0.10+;
  * у старого ядра то же — знаками ASCII, без подложек и полосы. */
 #define R_OSD_CTRL  0xC0u         /* W {подсветка[13:8], показ[0]} */
@@ -30,14 +31,15 @@
 #define ROW_TITLE   0
 #define ROW_PATH    1
 #define MENU_TOP    3             /* первая строка списка */
-#define MENU_LINES  21            /* строк списка на странице: 3…23 */
-#define ROW_STATUS  25
-#define ROW_HELP    27
+#define MENU_LINES  20            /* строк списка на странице: 3…22 */
+#define ROW_STATUS  24
+#define ROW_HELP    26            /* четыре строки подсказок: 26…29 */
 #define MENU_MAX_ITEMS 2000u      /* записей папки в списке; дальше — «FIRST 2000 ENTRIES» */
 #define BAR_COL     34            /* полоса хода в строке состояния: столбцы 34…49, процент — 51…54 */
 #define BAR_COLS    16
 #define HID_F1      58
 #define HID_F8      65            /* размер картинки: AUTO → 100 → 95 → 90 % (ядро 0.9+) */
+#define HID_F9      66            /* приставка игры: AUTO → NTSC → PAL (ядро 0.12+) */
 #define HID_ENTER   40
 #define HID_ESC     41
 #define HID_BKSP    42
@@ -83,7 +85,6 @@ static int menu_truncated;
 /* snapshot.h: F5/F6; образ в ядре — для снимков (CRC32, 0 — игры нет) */
 static int snap_key(unsigned code, unsigned up);
 static void snap_game(const uint8_t *rom, size_t size, uint32_t crc);
-static uint32_t game_crc;
 
 static int osd_fancy(void) { return core_version >= OSD_FANCY_CORE; }
 
@@ -435,6 +436,15 @@ static void menu_size_text(char *out, size_t cap)
     else snprintf(out, cap, "SIZE AUTO");
 }
 
+/* «REGION AUTO PAL»: выбор для игры и то, в каком режиме ядро сейчас */
+static void menu_region_text(char *out, size_t cap)
+{
+    if (core_version < REGION_CORE) { out[0] = 0; return; }
+    const unsigned choice = game_crc ? region_choice : REGION_AUTO;
+    snprintf(out, cap, "~F9~ REGION %s%s", choice == REGION_AUTO ? "AUTO " : "",
+             !game_crc ? "" : region_is_pal ? "PAL" : "NTSC");
+}
+
 static void menu_size_human(uint32_t size, char *out, size_t cap)
 {
     if (size < 1024) snprintf(out, cap, "%uB", (unsigned)size);
@@ -543,13 +553,15 @@ static void menu_draw(void)
     }
     menu_put_status();
     /* подсказки */
-    char size[24], line[OSD_COLS * 2];
+    char size[24], region[40], line[OSD_COLS * 2];
     menu_size_text(size, sizeof size);
+    menu_region_text(region, sizeof region);
     osd_help(ROW_HELP, "~ENTER~ OPEN  ~BKSP~ BACK  ~TAB~ TANG/EVO  ~PGUP/PGDN~ PAGE");
-    snprintf(line, sizeof line, "%s%s%s~F7~ 4:3/16:9  ~F5/F6~ STATE  %s", size[0] ? "~F8~ " : "", size,
-             size[0] ? "  " : "", menu_force ? "~F12~ EXIT" : "~ESC~ CLOSE");
+    snprintf(line, sizeof line, "~F7~ 4:3/16:9%s%s%s%s", size[0] ? "  ~F8~ " : "", size, region[0] ? "  " : "", region);
     osd_help(ROW_HELP + 1, line);
-    osd_help(ROW_HELP + 2, "GAME  ~X/Z~ A/B  ~SPACE~ SELECT  ~ENTER~ START  ~F12~ WC");
+    snprintf(line, sizeof line, "~F5~ SAVE STATE  ~F6~ LOAD STATE  %s", menu_force ? "~F12~ EXIT" : "~ESC~ CLOSE");
+    osd_help(ROW_HELP + 2, line);
+    osd_help(ROW_HELP + 3, "GAME  ~X/Z~ A/B  ~SPACE~ SELECT  ~ENTER~ START  ~F12~ WC");
     if (!fancy) {                                 /* старое ядро: разделители — чёрточками */
         static const unsigned rules[] = {2, MENU_TOP + MENU_LINES, ROW_STATUS + 1};
         for (unsigned k = 0; k < sizeof rules / sizeof rules[0]; k++)
@@ -666,6 +678,7 @@ static void menu_load_file(const menu_item_t *it)
     memcpy(path, dir, a);
     if (a > 1) path[a] = '/';
     memcpy(path + (a > 1 ? a + 1 : a), it->name, b + 1);
+    region_file = it->name;                       /* region.h: пометка (E) или (Europe) в имени — PAL */
     snprintf(text, sizeof text, "LOADING %s", it->name);
     menu_set_status(text, C_WHITE);
     menu_progress = 0;
@@ -791,6 +804,15 @@ static int menu_key(uint16_t ev)
         }
         menu_draw();
         break;
+    case HID_F9: {                                /* приставка игры: сразу в ядро и в nes.cfg (запись — при выходе) */
+        int bad = 0;
+        if (core_version >= REGION_CORE) {
+            const char *text = region_next(&bad);
+            menu_set_status(text, bad ? C_YELLOW : C_CYAN);
+        }
+        menu_draw();
+        break;
+    }
     case HID_TAB: case HID_LEFT: case HID_RIGHT:
         menu_card ^= 1;
         menu_set_status("READING FOLDER...", C_WHITE);
