@@ -1,8 +1,9 @@
 // Стенд обновлятора платы VDAC4 (VDAC4 Online Update 2) на ПК.
 //
 // НАСТОЯЩИЕ Vdac4Updater, VfsFileStore, VfsBridge, VfsClient и двоичный протокол — те же
-// файлы, что в прошивке. Подменены края: вместо GitHub — папка с ответами API (_ref.json,
-// _tree.json) и файлами репозитория; вместо платы — модель в папке «tang»; вместо Z80 — эмулятор
+// файлы, что в прошивке. Подменены края: вместо Git-сервера (с 0.1.201 — Gitea автора платы, прежде
+// GitHub) — папка с ответами API (_ref.json, _trees/) и файлами репозитория; вместо платы — модель в
+// папке «tang»; вместо Z80 — эмулятор
 // Wild Commander поверх папки карты Evo (tools/host_smb/z80_sim).
 //
 // host_vup.exe <evo|-> <github> <tang> <check|apply|auto|sync>
@@ -25,7 +26,8 @@
 //   TANGSD <путь> <длина>, RESULT <0|1> <ошибка>.
 // Помехи (переменные среды):
 //   ZIFI_VUP_CORRUPT=<подстрока пути> — первое скачивание испорчено (ZIFI_VUP_CORRUPT_TIMES=N);
-//   ZIFI_VUP_API_STATUS=<код> — ответ API GitHub (403 — лимит);
+//   ZIFI_VUP_API_STATUS=<код> — ответ API Git-сервера (403 — сервер не пускает);
+//   ZIFI_VUP_TREE_STATUS=<код> — ответ на запрос дерева папки, с пустым телом (ветка — как обычно);
 //   ZIFI_VUP_FAIL_SLOT=<слот> — запись слота не проходит сверку;
 //   ZIFI_VUP_FAIL_SD=<подстрока> — запись на карту Tang не проходит;
 //   ZIFI_VUP_STOP_AFTER=<N> — STOP после N-го события строки.
@@ -51,6 +53,7 @@
 
 #include "host_serial_link.hpp"
 #include "zifi/bl616_push.hpp"
+#include "zifi/board.hpp"
 #include "zifi/vdac4_updater.hpp"
 #include "zifi/vfs_bridge.hpp"
 #include "zifi/z80_transport.hpp"
@@ -159,14 +162,22 @@ bool writeFile(const fs::path& path, const uint8_t* data, size_t size) {
   return static_cast<bool>(output);
 }
 
-// Файл репозитория по пути raw: /<владелец>/<репозиторий>/<коммит>/<путь>
+// Файл репозитория по пути файла на Git-сервере (Gitea):
+// /<владелец>/<репозиторий>/raw/commit/<коммит>/<путь>. Путь другого вида — пустая строка: стенд
+// ответит на него 404, как ответил бы сервер (так ловится прошивка, которая спросила по-старому).
 std::string rawFile(const std::string& root, const char* path) {
   const std::string text(path);
   size_t slash = 0;
-  for (int part = 0; part < 4 && slash != std::string::npos; ++part) {
+  for (int part = 0; part < 3 && slash != std::string::npos; ++part) {
     slash = text.find('/', slash + (part == 0 ? 0 : 1));
   }
-  return slash == std::string::npos ? std::string() : root + "/" + decodePercent(text.substr(slash + 1));
+  static const char kRaw[] = "/raw/commit/";
+  const size_t rawLength = sizeof(kRaw) - 1;
+  if (slash == std::string::npos || text.compare(slash, rawLength, kRaw) != 0) {
+    return std::string();
+  }
+  const size_t after = text.find('/', slash + rawLength);          // конец номера коммита
+  return after == std::string::npos ? std::string() : root + "/" + decodePercent(text.substr(after + 1));
 }
 
 // --- SHA-256 (FIPS 180-4) для модели ESP: на ПК нет mbedTLS ----------------------------------
@@ -256,7 +267,8 @@ class Sha256 {
   uint64_t total_ = 0;
 };
 
-// «GitHub» из папки: ответы API лежат файлами, raw-запрос отдаёт файл репозитория.
+// Git-сервер из папки: ответы API лежат файлами, запрос файла отдаёт файл репозитория. Форма запросов
+// и ответов — Gitea (0.1.201): API — пути /api/v1/..., остальные пути этого же сервера — файлы.
 class FolderFetcher : public zifi::WcFetcher {
  public:
   explicit FolderFetcher(std::string root) : root_(std::move(root)) {
@@ -266,6 +278,8 @@ class FolderFetcher : public zifi::WcFetcher {
     corruptTimes_ = times == nullptr ? 1 : std::atoi(times);
     const char* api = std::getenv("ZIFI_VUP_API_STATUS");
     apiStatus_ = api == nullptr ? 0 : static_cast<uint16_t>(std::atoi(api));
+    const char* tree = std::getenv("ZIFI_VUP_TREE_STATUS");
+    treeStatus_ = tree == nullptr ? 0 : static_cast<uint16_t>(std::atoi(tree));
     // обрыв связи (как «body timeout» NetClient) на первых N запросах, где в пути есть подстрока
     const char* drop = std::getenv("ZIFI_VUP_DROP");
     drop_ = drop == nullptr ? "" : drop;
@@ -288,33 +302,55 @@ class FolderFetcher : public zifi::WcFetcher {
       return false;
     }
     std::string file;
-    if (std::strcmp(host, "api.github.com") == 0) {
+    // Другой сервер стенду не знаком: 404 (file остаётся пустым).
+    const bool known = std::strcmp(host, ZIFI_UPDATE_HOST) == 0;
+    if (known && std::strncmp(path, "/api/v1/", 8) == 0) {
       if (apiStatus_ != 0) {
         status = apiStatus_;
         return true;
       }
-      if (std::strstr(path, "/git/ref/heads/") != nullptr) {
+      if (std::strstr(path, "/branches/") != nullptr) {
         file = root_ + "/_ref.json";
       } else if (std::strstr(path, "/git/trees/") != nullptr) {
-        // trees/{commit}:{папка}?recursive=1 — поддерево (0.1.161): файл _trees/<папка, '/' -> '#'>.json
+        // trees/{commit}:{папка}?recursive=1[&page=N] — поддерево: файл _trees/<папка, '/' -> '#'>.json,
+        // страница N > 1 — _trees/<папка>@N.json. «{commit}:{папка}» — одна часть пути URL: '/' внутри
+        // папки идёт как %2F. С '/' как есть Gitea отвечает 404 «page not found» — и стенд тоже.
+        if (treeStatus_ != 0) {
+          status = treeStatus_;
+          return true;
+        }
         const char* colon = std::strchr(std::strstr(path, "/git/trees/"), ':');
-        if (colon == nullptr) {
-          file = root_ + "/_tree.json";
-        } else {
-          std::string dir;
-          for (const char* p = colon + 1; *p != 0 && *p != '?'; ++p) {
-            if (*p == '%' && p[1] != 0 && p[2] != 0) {
-              const char hex[3] = {p[1], p[2], 0};
-              dir += static_cast<char>(std::strtol(hex, nullptr, 16));
-              p += 2;
-            } else {
-              dir += *p == '/' ? '#' : *p;
-            }
+        std::string dir;
+        bool plainSlash = colon == nullptr;
+        for (const char* p = colon == nullptr ? "" : colon + 1; *p != 0 && *p != '?'; ++p) {
+          char symbol = *p;
+          if (*p == '/') {
+            plainSlash = true;
+          } else if (*p == '%' && p[1] != 0 && p[2] != 0) {
+            const char hex[3] = {p[1], p[2], 0};
+            symbol = static_cast<char>(std::strtol(hex, nullptr, 16));
+            p += 2;
           }
-          file = root_ + "/_trees/" + dir + ".json";
+          dir += symbol == '/' ? '#' : symbol;
+        }
+        if (!plainSlash) {
+          const char* page = std::strstr(path, "&page=");
+          const int number = page == nullptr ? 1 : std::atoi(page + 6);
+          file = root_ + "/_trees/" + dir + (number > 1 ? "@" + std::to_string(number) : std::string()) +
+                 ".json";
+          // Папки (или такой её страницы) нет: Gitea отвечает кодом 400 и словами «sha not found».
+          std::error_code ignored;
+          if (!fs::exists(fs::u8path(file), ignored)) {
+            const std::string body = "{\"message\":\"sha not found [" + dir +
+                                     "]\",\"url\":\"https://" ZIFI_UPDATE_HOST "/api/swagger\"}";
+            length = body.size() < capacity ? body.size() : capacity;
+            std::memcpy(buffer, body.data(), length);
+            status = 400;
+            return true;
+          }
         }
       }
-    } else if (std::strcmp(host, "raw.githubusercontent.com") == 0) {
+    } else if (known) {
       file = rawFile(root_, path);
     }
     std::FILE* input = nullptr;
@@ -346,6 +382,7 @@ class FolderFetcher : public zifi::WcFetcher {
   int dropTimes_ = 1;
   std::string dropText_;
   uint16_t apiStatus_ = 0;
+  uint16_t treeStatus_ = 0;
 };
 
 // Модель платы: ESP, Tang (LINK, flash, BL616), карта Tang — в папке tang.
@@ -395,7 +432,7 @@ class FolderBoard : public zifi::Vdac4Board {
 
   bool espInstall(const char* rawPath, const uint8_t sha256[32], zifi::VupProgress progress,
                   void* context, char* error, size_t errorSize) override {
-    printLine(std::string("HTTP raw.githubusercontent.com ") + rawPath);
+    printLine(std::string("HTTP " ZIFI_UPDATE_HOST " ") + rawPath);
     std::vector<uint8_t> image;
     if (!readFile(rawFile(github_.root(), rawPath), image)) {
       std::snprintf(error, errorSize, "firmware: http 404");

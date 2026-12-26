@@ -18,7 +18,8 @@ enum OnlineUpdateStage : uint8_t {
 using OnlineUpdateProgress = bool (*)(void* context, uint8_t stage,
                                       uint8_t percent);
 
-// Загружает firmware.sha256 и firmware.bin из опубликованной ветки GitHub.
+// Загружает firmware.sha256 и firmware.bin опубликованной ветки с сервера обновлений (board.hpp:
+// ZIFI_UPDATE_HOST — с 0.1.201 Git-сервер автора платы, до того GitHub).
 // Образ пишется только в неактивный OTA-раздел, а загрузочным становится после
 // проверки ESP32-S3 application-заголовка и полного SHA-256.
 class OnlineUpdater {
@@ -34,7 +35,7 @@ class OnlineUpdater {
                OnlineUpdateProgress progress, void* progressContext,
                char* error, size_t errorSize);
 
-  // Образ firmwarePath (путь на raw.githubusercontent.com, %-заменами) в
+  // Образ firmwarePath (путь на сервере обновлений, с %-заменами) в
   // свободный OTA-раздел; загрузочным он становится, только если SHA-256
   // совпал с expectedSha. Опись читает и сверяет вызывающий: обновлятор
   // VDAC4 берёт её и образ из одного коммита (vdac4_updater).

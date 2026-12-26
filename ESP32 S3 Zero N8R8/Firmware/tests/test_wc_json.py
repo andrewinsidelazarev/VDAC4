@@ -82,6 +82,45 @@ class WcJsonTest(unittest.TestCase):
                              'object': {'sha': 'B' * 40, 'type': 'commit', 'url': 'x'}})
         self.assertEqual(self.host.ask('ref', answer.encode()), 'ok ' + 'B' * 40)
 
+    def test_branch_gives_commit(self) -> None:
+        """Ответ Gitea о ветке (0.1.201): commit.id; длинные ключи и чужие "id" рядом не мешают."""
+        person = {'name': 'x', 'email': 'x@example.com', 'username': 'x', 'id': 'C' * 40}
+        answer = json.dumps({
+            'name': 'main', 'id': 'D' * 40,
+            'commit': {'id': 'B' * 40, 'message': 'текст "в кавычках" {и скобках}', 'url': 'x',
+                       'author': person, 'committer': person,
+                       'verification': {'verified': False, 'reason': 'x', 'signer': None},
+                       'timestamp': '2026-12-26T13:53:36+01:00', 'added': None},
+            'protected': False, 'required_approvals': 0, 'enable_status_check': False,
+            'status_check_contexts': [], 'user_can_push': False,
+            'effective_branch_protection_name': ''})
+        self.assertEqual(self.host.ask('branch', answer.encode()), 'ok ' + 'B' * 40)
+
+    def test_branch_rejects_garbage(self) -> None:
+        self.assertEqual(self.host.ask('branch', b'{"message":"not found","url":"x"}'), 'fail')
+        self.assertEqual(self.host.ask('branch', b'{"name":"main","commit":{"id":"' + b'a' * 39 +
+                                       b'"}}'), 'fail')
+        self.assertEqual(self.host.ask('branch', b'{"name":"main","commit":{"sha":"' + b'a' * 40 +
+                                       b'"}}'), 'fail')
+        self.assertEqual(self.host.ask('branch', b'{"name":"main","commit":{"id":"' + b'a' * 40 +
+                                       b'"}'), 'fail')                      # оборван
+        self.assertEqual(self.host.ask('branch', b'404 page not found'), 'fail')
+        # ответ GitHub на свой запрос ветки сюда не подходит
+        github = json.dumps({'ref': 'refs/heads/main', 'object': {'sha': SHA, 'type': 'commit'}})
+        self.assertEqual(self.host.ask('branch', github.encode()), 'fail')
+
+    def test_long_foreign_key_is_skipped(self) -> None:
+        """Ключ длиннее места под ключ — чужой: его значение пропускается, разбор идёт дальше
+        (до 0.1.201 это был отказ). В дереве Gitea — "page" и "total_count", длинный добавлен нарочно."""
+        answer = json.dumps({'sha': SHA, 'a_very_long_key_of_another_server': {'x': [1, 2]},
+                             'tree': [{'path': 'a.bin', 'mode': '100644', 'type': 'blob', 'sha': SHA,
+                                       'size': 5, 'a_very_long_key_of_another_server': 'x'}],
+                             'truncated': False, 'page': 1, 'total_count': 1})
+        self.assertEqual(self.host.ask('tree', answer.encode()), f'ok 1 0 f 5 {SHA} a.bin')
+        ref = json.dumps({'ref': 'refs/heads/main', 'a_very_long_key_of_another_server': 1,
+                          'object': {'sha': SHA, 'type': 'commit'}})
+        self.assertEqual(self.host.ask('ref', ref.encode()), 'ok ' + SHA)
+
     def test_ref_rejects_tag_and_garbage(self) -> None:
         tag = json.dumps({'object': {'sha': SHA, 'type': 'tag'}})
         self.assertEqual(self.host.ask('ref', tag.encode()), 'fail')

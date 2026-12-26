@@ -41,8 +41,10 @@ class HttpChunksTest(unittest.TestCase):
     def test_fetcher_asks_the_api_in_http11(self) -> None:
         body = body_of(text('src', 'wc_update_service.cpp'), 'bool NetWcFetcher::get(')
         self.assertIn('client_.setHttp11(api);', body)
-        # до запроса, и только для API: файлы raw.githubusercontent.com идут как прежде
-        self.assertLess(body.index('const bool api = strcmp(host, "api.github.com") == 0;'), body.index('client_.setHttp11(api);'))
+        # до запроса, и только для API: файлы идут как прежде. API — это api.github.com (WC Update) и
+        # пути /api/v1/ Git-сервера автора (0.1.201: обновление платы; у него API и файлы — один сервер)
+        self.assertLess(body.index('const bool api = strcmp(host, "api.github.com") == 0 || '
+                                   'strncmp(path, "/api/v1/", 8) == 0;'), body.index('client_.setHttp11(api);'))
         self.assertLess(body.index('client_.setHttp11(api);'), body.index('client_.httpGet('))
         self.assertEqual(body.count('setHttp11'), 1)
 

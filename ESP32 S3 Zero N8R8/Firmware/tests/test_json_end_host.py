@@ -32,7 +32,9 @@ class JsonEndTest(unittest.TestCase):
         src = text('src', 'wc_update_service.cpp')
         start = src.index('bool NetWcFetcher::get(')
         body = src[start:src.index('\n}\n', start)]
-        self.assertIn('const bool api = strcmp(host, "api.github.com") == 0;', body)
+        # API — это api.github.com (WC Update) и пути /api/v1/ Git-сервера автора (0.1.201)
+        self.assertIn('const bool api = strcmp(host, "api.github.com") == 0 || '
+                      'strncmp(path, "/api/v1/", 8) == 0;', body)
         self.assertIn('jsonEnd.feed(buffer + length - received, received, used)', body)
         self.assertLess(body.index('jsonEnd.feed'), body.index('if (received == 0 && !eof)'))
 

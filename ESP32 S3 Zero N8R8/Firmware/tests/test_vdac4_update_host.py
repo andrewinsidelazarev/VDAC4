@@ -27,6 +27,9 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXE = ROOT / '.test-build' / 'host_vup' / 'host_vup.exe'
 COMMIT = '9139a30f2b6e0c1d4a5b6c7d8e9f00112233aabb'
+# Сервер обновлений (0.1.201, board.hpp: ZIFI_UPDATE_HOST) и начало строки стенда о запросе к его API
+HOST = 'git.andrew-lazarev.com'
+API = f'HTTP {HOST} /api/v1/'
 # Стадии — на E:, не в %TEMP% диска C:
 STAGE = pathlib.Path(os.environ.get('ZIFI_TEST_STAGE', r'E:\zx\cache\tmp\vup\host_runs'))
 
@@ -103,7 +106,11 @@ class Stand:
             folder.mkdir(parents=True)
         self.board = {'esp': 'vdac4-0.1.123', 'version': '0101012E', 'cpinfo': 'C0290000'}
         self.flash = bytearray(b'\xFF' * 0x400000)
-        self.truncated = False
+        # сколько записей дерева сервер кладёт на страницу (у Gitea — 1000); меньше — дерево папки
+        # расходится по страницам, как у настоящего сервера при большой папке
+        self.page_size = 1000
+        # последняя страница каждого дерева потеряна: сервер обещал её ("truncated":true) и не отдал
+        self.lose_last_page = False
 
     # --- репозиторий ---
     def remote(self, path: str, data: bytes) -> bytes:
@@ -136,14 +143,23 @@ class Stand:
                 tree.append({'path': relative, 'mode': '100644', 'type': 'blob',
                              'sha': git_sha(data), 'size': len(data),
                              'url': 'https://api.github.com/x'})
+        # ответ Gitea о ветке (GET /api/v1/repos/{repo}/branches/main) — тот же набор ключей, что у
+        # настоящего сервера 26.12.2026; длинные ключи — в конце
+        person = {'name': 'x', 'email': 'x@example.com', 'username': 'x'}
         (self.github / '_ref.json').write_text(json.dumps({
-            'ref': 'refs/heads/main', 'node_id': 'X', 'url': 'https://api.github.com/x',
-            'object': {'sha': COMMIT, 'type': 'commit', 'url': 'https://api.github.com/x'}}),
-            encoding='utf-8')
-        (self.github / '_tree.json').write_text(json.dumps(
-            {'sha': 'f' * 40, 'url': 'https://api.github.com/x', 'tree': tree,
-             'truncated': self.truncated}, indent=1), encoding='utf-8')
-        # поддеревья (0.1.161: прошивка берёт trees/{commit}:{папка}): пути — от папки; нет папки — 404
+            'name': 'main',
+            'commit': {'id': COMMIT, 'message': 'x "y" {z}', 'url': 'https://git.example/x',
+                       'author': person, 'committer': person,
+                       'verification': {'verified': False, 'reason': 'x', 'signature': '',
+                                        'signer': None, 'payload': ''},
+                       'timestamp': '2026-12-26T13:53:36+01:00',
+                       'added': None, 'removed': None, 'modified': None},
+            'protected': False, 'required_approvals': 0, 'enable_status_check': False,
+            'status_check_contexts': [], 'user_can_push': False, 'user_can_merge': False,
+            'effective_branch_protection_name': ''}), encoding='utf-8')
+        # поддеревья (прошивка берёт trees/{commit}:{папка}): пути — от папки; нет папки — стенд отвечает
+        # 400 «sha not found», как Gitea. Дерево — страницами по page_size записей: на каждой, кроме
+        # последней, "truncated":true; файл страницы N > 1 — <папка>@N.json
         trees = self.github / '_trees'
         if trees.exists():
             shutil.rmtree(trees)
@@ -151,9 +167,15 @@ class Stand:
         for folder in (entry['path'] for entry in tree if entry['type'] == 'tree'):
             sub = [dict(entry, path=entry['path'][len(folder) + 1:]) for entry in tree
                    if entry['path'].startswith(folder + '/')]
-            (trees / (folder.replace('/', '#') + '.json')).write_text(json.dumps(
-                {'sha': 'e' * 40, 'url': 'https://api.github.com/x', 'tree': sub,
-                 'truncated': self.truncated}, indent=1), encoding='utf-8')
+            pages = [sub[at:at + self.page_size] for at in range(0, len(sub), self.page_size)] or [[]]
+            for number, part in enumerate(pages, 1):
+                if self.lose_last_page and number == len(pages) and number > 1:
+                    continue
+                name = folder.replace('/', '#') + ('' if number == 1 else f'@{number}') + '.json'
+                (trees / name).write_text(json.dumps(
+                    {'sha': 'e' * 40, 'url': 'https://git.example/x', 'tree': part,
+                     'truncated': number < len(pages), 'page': number, 'total_count': len(sub)},
+                    indent=1), encoding='utf-8')
 
     # --- плата ---
     def esp_running(self, image: bytes) -> None:
@@ -346,11 +368,17 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         self.assertEqual(text, '10 to update - mark and press Enter')
         # запросы API: ссылка на ветку и десять деревьев папок правил (0.1.161 — девять, 0.1.189 — и
         # папка плагинов WC; прежде — одно дерево всего репозитория); файлы описей — с того же коммита
-        api = [line for line in run.lines if line.startswith('HTTP api.github.com')]
+        api = [line for line in run.lines if line.startswith(API)]
         self.assertEqual(len(api), 11)
+        # 0.1.201: вопросы — Git-серверу автора в форме Gitea. Ветка — /branches/main, файл — по
+        # /raw/commit/{коммит}/; серверы GitHub не спрашиваются вовсе
+        self.assertEqual(api[0], API + 'repos/andrewinsidelazarev/VDAC4/branches/main')
         self.assertTrue(all(f'/git/trees/{COMMIT}:' in line for line in api[1:]), api)
-        self.assertIn(f'/andrewinsidelazarev/VDAC4/{COMMIT}/ESP32%20S3%20Zero%20N8R8/Firmware/'
-                      'firmware/vdac4/firmware.sha256', run.output)
+        self.assertIn(f'HTTP {HOST} /andrewinsidelazarev/VDAC4/raw/commit/{COMMIT}/'
+                      'ESP32%20S3%20Zero%20N8R8/Firmware/firmware/vdac4/firmware.sha256', run.lines)
+        self.assertFalse([line for line in run.lines if line.startswith('HTTP ') and
+                          not line.startswith(f'HTTP {HOST} ')], run.output)
+        self.assertNotIn('github', run.output.lower())
 
     def test_everything_up_to_date(self) -> None:
         s = self.stand
@@ -515,15 +543,64 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         run = self.stand.run('check', {'ZIFI_VUP_API_STATUS': '403'})
         self.assertEqual(run.code, 1)
         self.assertEqual(run.last_state()[0], 255)
-        self.assertIn('API limit', run.last_state()[4])
+        self.assertEqual(run.last_state()[4], 'Git server refuses (http 403) - try later')
 
-    def test_truncated_tree_is_refused(self) -> None:
+    def test_tree_in_pages(self) -> None:
+        """0.1.201: Gitea отдаёт дерево папки страницами ("truncated":true — есть следующая, &page=N).
+        Итог проверки — тот же, что одной страницей, а запросов больше на число лишних страниц."""
         self.scenario()
-        self.stand.truncated = True
+        whole = self.stand.run('check')
+        self.assertEqual(whole.code, 0, whole.output)
+        self.stand.page_size = 3
+        self.stand.publish()
+        run = self.stand.run('check')
+        self.assertEqual(run.code, 0, run.output)
+        self.assertEqual(run.last_state(), whole.last_state())
+        self.assertEqual(run.order, whole.order)
+        for name in whole.order:
+            self.assertEqual(run.row(name), whole.row(name), name)
+        pages = [line for line in run.lines if line.startswith(API) and '&page=' in line]
+        self.assertTrue(pages, run.output)
+        self.assertTrue(all(line.endswith(('&page=2', '&page=3', '&page=4', '&page=5', '&page=6',
+                                           '&page=7', '&page=8')) for line in pages), pages)
+        requests = len([line for line in run.lines if line.startswith(API)])
+        self.assertEqual(requests, 11 + len(pages))
+        self.assertIn(f'TIMES requests={requests} repeats=0', run.lines)
+
+    def test_lost_tree_page_is_refused(self) -> None:
+        """Сервер обещал следующую страницу дерева и не отдал её: неполный список — не эталон."""
+        self.scenario()
+        self.stand.page_size = 3
+        self.stand.lose_last_page = True
         self.stand.publish()
         run = self.stand.run('check')
         self.assertEqual(run.code, 1)
-        self.assertEqual(run.last_state(), (255, 0, 0, 0, 'GitHub tree: truncated'))
+        self.assertEqual(run.last_state(), (255, 0, 0, 0, 'Git tree: bad answer (http 400)'))
+
+    def test_too_many_tree_pages_is_refused(self) -> None:
+        """Страниц у дерева одной папки больше восьми — отказ, а не чтение без конца."""
+        self.scenario()
+        self.stand.page_size = 1
+        self.stand.publish()
+        run = self.stand.run('check')
+        self.assertEqual(run.code, 1)
+        self.assertEqual(run.last_state(), (255, 0, 0, 0, 'Git tree: too many pages'))
+
+    def test_absent_folder_is_not_an_error(self) -> None:
+        """Папки правил в коммите нет (Gitea: код 400 и «sha not found») — нет её файлов, остальное
+        сверяется. Тот же код 400 без этих слов — отказ: сервер не понял запрос."""
+        self.scenario()
+        self.assertIn('WC/ESP/VIDEO.ELF', self.stand.run('check').order)
+        shutil.rmtree(self.stand.repo / 'Tang Nano 20k' / 'Cores' / 'VIDEO')
+        self.stand.publish()
+        run = self.stand.run('check')
+        self.assertEqual(run.code, 0, run.output)
+        self.assertNotIn('WC/ESP/VIDEO.ELF', run.order)
+        self.assertIn('WC/COREMENU.WMF', run.order)
+        for code in ('400', '404'):
+            run = self.stand.run('check', {'ZIFI_VUP_TREE_STATUS': code})
+            self.assertEqual(run.code, 1)
+            self.assertEqual(run.last_state(), (255, 0, 0, 0, f'Git tree: bad answer (http {code})'))
 
     def test_tree_only_of_needed_folders(self) -> None:
         """0.1.161: дерево — по папкам правил (trees/{commit}:{папка}), а не всего репозитория (981 КБ
@@ -532,9 +609,13 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         self.stand.remote('Tang Nano 20k/Cores/AMIGA/sim/big.bin', payload(9, 5000))
         self.stand.publish()
         run = self.stand.run('check')
-        trees = [line for line in run.lines if line.startswith('HTTP api.github.com') and '/git/trees/' in line]
+        trees = [line for line in run.lines if line.startswith(API) and '/git/trees/' in line]
         self.assertTrue(trees)
         self.assertTrue(all(':' in line.split('/git/trees/', 1)[1] for line in trees), trees)
+        # «{коммит}:{папка}» — одна часть пути: '/' внутри папки — %2F (с '/' как есть Gitea отвечает 404)
+        self.assertFalse([line for line in trees
+                          if '/' in line.split('/git/trees/', 1)[1].split('?', 1)[0]], trees)
+        self.assertTrue([line for line in trees if '%2F' in line], trees)
         self.assertLessEqual(len(trees), 10, trees)
         self.assertFalse([line for line in trees if 'AMIGA' in line or '%3A' in line], trees)
         self.assertNotEqual(run.last_state()[0], 255, run.last_state())
@@ -573,13 +654,13 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         """Обрыв связи посреди ответа API — повтор (до 3 раз), проверка доходит до конца."""
         self.scenario()
         run = self.stand.run('check', {'ZIFI_VUP_DROP': 'Network', 'ZIFI_VUP_DROP_TIMES': '2'})
-        drops = [line for line in run.lines if line.startswith('HTTP api.github.com') and 'Network' in line]
+        drops = [line for line in run.lines if line.startswith(API) and 'Network' in line]
         self.assertEqual(len(drops), 3, drops)
         self.assertNotEqual(run.last_state()[0], 255, run.last_state())
         self.assertIn('TIMES requests=13 repeats=2', run.lines)       # 11 запросов и два повтора — в журнал
         run = self.stand.run('check', {'ZIFI_VUP_DROP': 'Network', 'ZIFI_VUP_DROP_TIMES': '3'})
         self.assertEqual(run.last_state()[0], 255)
-        self.assertIn('GitHub tree: body timeout', run.last_state()[4])
+        self.assertIn('Git tree: body timeout', run.last_state()[4])
 
     def test_cut_api_answer_is_retried(self) -> None:
         """Оборванный ответ API (0.1.199: GitHub закрыл соединение раньше конца) — тоже повтор, а не
@@ -591,7 +672,7 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         self.assertIn('TIMES requests=13 repeats=2', run.lines)
         run = self.stand.run('check', cut | {'ZIFI_VUP_DROP_TIMES': '3'})
         self.assertEqual(run.last_state()[0], 255)
-        self.assertIn('GitHub tree: answer cut short', run.last_state()[4])
+        self.assertIn('Git tree: answer cut short', run.last_state()[4])
         run = self.stand.run('check')
         self.assertIn('TIMES requests=11 repeats=0', run.lines)
 

@@ -9,13 +9,22 @@
 //
 // Номера выводов VDAC4 взяты из Tang Nano 20k/Docs/a3-interface-pinmap.md.
 
-// Каталог публикации образа VDAC4 на raw.githubusercontent.com: репозиторий VDAC4,
-// ветка main, папка Firmware/firmware/vdac4 (firmware.sha256 и firmware.bin; пробелы
-// в пути — %20, строка запроса уходит как есть). Обновление из сети берёт образ
-// только для своей платы. Вне блока платы — чтобы тот же адрес брала программа
-// ESP для Unreal (tools/unreal), которая собирается без ZIFI_BOARD_VDAC4.
+// Сервер, с которого плата берёт обновления. До 0.1.200 это был GitHub: список файлов — с
+// api.github.com, сами файлы — с raw.githubusercontent.com. Без входа GitHub отвечает на 60 запросов
+// API в час с одного адреса, а одна проверка обновления — это 11 запросов: обновление упиралось в
+// лимит. С 0.1.201 всё берётся с Git-сервера автора платы. На нём стоит Gitea, а репозиторий VDAC4 —
+// зеркало репозитория GitHub: сервер сам забирает из него новые коммиты — сразу после публикации, а
+// про запас ещё и раз в 6 часов.
+// И список, и файлы отдаёт этот один сервер.
+#define ZIFI_UPDATE_HOST "git.andrew-lazarev.com"
+
+// Каталог публикации образа VDAC4 на этом сервере. Файл ветки main Gitea отдаёт по пути
+// /{репозиторий}/raw/branch/main/{путь в репозитории}. Папка — Firmware/firmware/vdac4
+// (firmware.sha256 и firmware.bin; пробелы в пути — %20, строка запроса уходит как есть).
+// Обновление из сети берёт образ только для своей платы. Вне блока платы — чтобы тот же адрес
+// брала программа ESP для Unreal (tools/unreal), которая собирается без ZIFI_BOARD_VDAC4.
 #define ZIFI_UPDATE_DIRECTORY \
-  "/andrewinsidelazarev/VDAC4/refs/heads/main/ESP32%20S3%20Zero%20N8R8/Firmware/firmware/vdac4/"
+  "/andrewinsidelazarev/VDAC4/raw/branch/main/ESP32%20S3%20Zero%20N8R8/Firmware/firmware/vdac4/"
 
 #if defined(ZIFI_BOARD_VDAC4) && ZIFI_BOARD_VDAC4
 

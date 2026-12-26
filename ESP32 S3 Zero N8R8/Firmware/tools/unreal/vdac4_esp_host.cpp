@@ -1970,7 +1970,8 @@ void handleWcu(const PacketView& packet) {
 // отказ — доклад #EE «update-check:…» / «update:…» и ответ [0]. Ответ CHECK —
 // [1][отношение][версия], ONLINE_UPDATE — [1][SHA-256 образа]. Образ проверяется
 // целиком, но не пишется никуда; затем — модель перезапуска (как SYS_RESET).
-constexpr char kGithubRawHost[] = "raw.githubusercontent.com";
+// Сервер обновлений — тот же, что у прошивки (board.hpp): с 0.1.201 — Git-сервер автора платы.
+constexpr char kUpdateRawHost[] = ZIFI_UPDATE_HOST;
 
 std::string& installedVersionSlot() {
   static std::string version = getenv("VDAC4_FW_VERSION") ? getenv("VDAC4_FW_VERSION") : "vdac4-unreal";
@@ -2063,7 +2064,7 @@ bool onlineLoadManifest(std::string& version, uint8_t digest[32], char* error, s
   static uint8_t buffer[4096];
   size_t length = 0;
   uint16_t status = 0;
-  if (!wcuHttpGet(kGithubRawHost, ZIFI_UPDATE_DIRECTORY "firmware.sha256", buffer, sizeof(buffer) - 1,
+  if (!wcuHttpGet(kUpdateRawHost, ZIFI_UPDATE_DIRECTORY "firmware.sha256", buffer, sizeof(buffer) - 1,
                   length, status, error, size, nullptr)) {
     return false;
   }
@@ -2083,7 +2084,7 @@ bool onlineLoadManifest(std::string& version, uint8_t digest[32], char* error, s
 bool onlineDownload(const uint8_t expected[32], uint8_t digest[32], char* error, size_t size) {
   onlineProgress(2, 0);
   char url[512];
-  snprintf(url, sizeof(url), "https://%s%sfirmware.bin", kGithubRawHost, ZIFI_UPDATE_DIRECTORY);
+  snprintf(url, sizeof(url), "https://%s%sfirmware.bin", kUpdateRawHost, ZIFI_UPDATE_DIRECTORY);
   int code = 0;
   HostNet* net = netOpen(url, "Accept-Encoding: identity", 60000, &code, true);
   if (net == nullptr) {

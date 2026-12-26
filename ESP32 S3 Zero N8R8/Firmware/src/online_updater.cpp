@@ -13,7 +13,10 @@
 namespace zifi {
 namespace {
 
-constexpr char kGithubHost[] = "raw.githubusercontent.com";
+// Сервер обновлений (board.hpp): с 0.1.201 — Git-сервер автора платы, до того —
+// raw.githubusercontent.com. Пути на нём: описи — ZIFI_UPDATE_DIRECTORY, образа при обновлении всей
+// платы — тот, что дал Vdac4Updater::rawPath.
+constexpr char kUpdateHost[] = ZIFI_UPDATE_HOST;
 // У каждой платы свой образ: каталог публикации задан в board.hpp.
 constexpr char kManifestPath[] = ZIFI_UPDATE_DIRECTORY "firmware.sha256";
 constexpr char kFirmwarePath[] = ZIFI_UPDATE_DIRECTORY "firmware.bin";
@@ -50,7 +53,7 @@ bool OnlineUpdater::loadManifest(uint8_t* scratch, size_t scratchSize,
   notify(progress, progressContext, kOnlineUpdateManifest, 0);
   uint16_t status = 0;
   uint32_t contentLength = 0;
-  if (!client_.httpGet(kGithubHost, kHttpsPort, kManifestPath, status,
+  if (!client_.httpGet(kUpdateHost, kHttpsPort, kManifestPath, status,
                        contentLength, error, errorSize)) {
     return false;
   }
@@ -126,7 +129,7 @@ bool OnlineUpdater::installImage(const char* firmwarePath,
   notify(progress, progressContext, kOnlineUpdateFirmware, 0);
   uint16_t status = 0;
   uint32_t contentLength = 0;
-  if (!client_.httpGet(kGithubHost, kHttpsPort, firmwarePath, status,
+  if (!client_.httpGet(kUpdateHost, kHttpsPort, firmwarePath, status,
                        contentLength, error, errorSize)) {
     return false;
   }

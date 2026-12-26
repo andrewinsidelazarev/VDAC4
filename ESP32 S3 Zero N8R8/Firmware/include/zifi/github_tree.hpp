@@ -17,15 +17,25 @@ struct GitTreeEntry {
   bool directory = false;
 };
 
-// GET /repos/{repo}/git/ref/heads/{branch}:
+// GitHub, GET /repos/{repo}/git/ref/heads/{branch}:
 // {"ref":"refs/heads/main","object":{"sha":"<40 hex>","type":"commit",...}}
 bool parseGitRefCommit(const char* json, size_t length, char commit[41]);
+
+// Gitea (0.1.201), GET /api/v1/repos/{repo}/branches/{branch} — тот же вопрос «на каком коммите
+// ветка», но запрос и ответ у Gitea свои:
+// {"name":"main","commit":{"id":"<40 hex>","message":...,...},"protected":false,...}
+// Запроса git/ref/heads/{branch} у Gitea нет (404), а git/refs/heads/{branch} отдаёт список всех
+// веток, чьё имя начинается так же, — поэтому берётся ответ о самой ветке.
+bool parseGitBranchCommit(const char* json, size_t length, char commit[41]);
 
 // GET /repos/{repo}/git/trees/{commit}:{dir}?recursive=1:
 // {"sha":...,"tree":[{"path":...,"type":"blob","sha":...,"size":N},...],
 //  "truncated":false}. Берутся записи "blob" и "tree"; подмодули ("commit")
 // пропускаются. Слишком длинный путь или лишняя запись — отказ целиком:
 // неполный список нельзя выдавать за эталон.
+// У Gitea ответ такой же (плюс "page" и "total_count"), но "truncated":true значит другое: дерево
+// отдаётся страницами по 1000 записей, и это не последняя — следующую просят тем же запросом с
+// &page=N. У GitHub "truncated":true — дерево не поместилось в ответ, и страниц нет.
 bool parseGitTree(const char* json, size_t length, GitTreeEntry* entries,
                   size_t capacity, size_t& count, bool& truncated);
 

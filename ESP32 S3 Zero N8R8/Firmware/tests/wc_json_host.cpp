@@ -46,6 +46,13 @@ int main() {
       } else {
         std::cout << "fail" << std::endl;
       }
+    } else if (command == "branch") {
+      char commit[41] = {};
+      if (zifi::parseGitBranchCommit(data.data(), data.size(), commit)) {
+        std::cout << "ok " << commit << std::endl;
+      } else {
+        std::cout << "fail" << std::endl;
+      }
     } else if (command == "tree") {
       static zifi::GitTreeEntry entries[64];
       size_t count = 0;

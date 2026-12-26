@@ -98,7 +98,7 @@ void Vdac4UpdateService::run() {
   // ни строки, и на вопрос «почему долго» или «какой была ошибка» ответить по нему было нельзя.
   const Vdac4Updater::CheckTimes& times = updater_->checkTimes();
   bringupLog("zifi-vup",
-             "check: GitHub list %u ms (%u requests, %u repeated), notes %u ms, board %u ms, Evo card %u ms: %s",
+             "check: Git list %u ms (%u requests, %u repeated), notes %u ms, board %u ms, Evo card %u ms: %s",
              static_cast<unsigned>(times.treeMs), static_cast<unsigned>(times.apiRequests),
              static_cast<unsigned>(times.apiRepeats), static_cast<unsigned>(times.notesMs),
              static_cast<unsigned>(times.boardMs), static_cast<unsigned>(times.evoMs),

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "zifi/bl616_push.hpp"
+#include "zifi/board.hpp"
 #include "zifi/protocol.hpp"
 
 #if defined(ESP_PLATFORM)
@@ -15,8 +16,15 @@
 namespace zifi {
 namespace {
 
-constexpr const char* kApiHost = "api.github.com";
-constexpr const char* kRawHost = "raw.githubusercontent.com";
+// Сервер обновлений — ZIFI_UPDATE_HOST из board.hpp: с 0.1.201 это Git-сервер автора платы (Gitea),
+// и список файлов (API), и сами файлы отдаёт он один. До 0.1.200 это были два сервера GitHub:
+// api.github.com и raw.githubusercontent.com. Запрос API от запроса файла загрузчик отличает по пути:
+// у API он начинается с /api/v1/ (NetWcFetcher::get).
+constexpr const char* kApiHost = ZIFI_UPDATE_HOST;
+constexpr const char* kRawHost = ZIFI_UPDATE_HOST;
+// Сколько страниц дерева одной папки читать самое большее. Gitea отдаёт дерево страницами по 1000
+// записей; в самой большой папке правил (Network) 26.12.2026 их 390, то есть страница одна.
+constexpr unsigned kMaxTreePages = 8;
 constexpr uint8_t kEventState = 0x67;
 constexpr uint8_t kEventEntry = 0x68;
 constexpr size_t kEventMax = 63;               // событие ESP -> Z80 длиннее не доходит
@@ -123,7 +131,10 @@ void sizeText(uint32_t size, char* output, size_t capacity) {
 // загрузка обрывалась «GitHub tree: body timeout» (30 с без байта посреди ответа). Эти папки — ~95 КБ
 // (почти всё — Network, 89 КБ), запросов API — 10 на проверку вместо 2 (без входа GitHub даёт 60 в час).
 // Новое правило — сюда и его папку; test_vdac4_update_host сверяет, что каждое правило покрыто.
-// kEspSums, kBl616Main и kTangReadme берутся с raw.githubusercontent.com по пути — дерево им не нужно.
+// kEspSums, kBl616Main и kTangReadme берутся файлами по пути (rawGet) — дерево им не нужно.
+// С 0.1.201 те же запросы идут не GitHub, а Git-серверу автора платы (Gitea, board.hpp). Лимита
+// запросов у него нет, но дерево всего репозитория он отдаёт страницами по 1000 записей (26.12.2026
+// их 4292 — пять страниц, 1,4 МБ), а дерево папки — так же, как GitHub: эти десять папок — 137 КБ.
 constexpr const char* kTreeDirs[] = {
     "ESP32 S3 Zero N8R8/Firmware/firmware/vdac4",
     "Tang Nano 20k/BL616/firmware",
@@ -137,13 +148,15 @@ constexpr const char* kTreeDirs[] = {
     "Tang Nano 20k/Cores/VIDEO/esp/dist",
 };
 
-// Путь в URL: пробел и прочее — %XX, '/' остаётся (как WcUpdater::urlEncodePath).
-bool encodePath(const char* path, char* output, size_t capacity) {
+// Папка для запроса дерева: пробел, '/' и прочее — %XX. У Gitea «{коммит}:{папка}» — одна часть
+// пути URL, и '/' внутри неё должен идти как %2F: с '/' как есть сервер отвечает 404 «page not found»
+// (проверено на сервере 26.12.2026). GitHub принимал '/' как есть.
+bool encodeTreeDir(const char* path, char* output, size_t capacity) {
   static const char kDigits[] = "0123456789ABCDEF";
   size_t used = 0;
   for (const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p != 0; ++p) {
     const bool plain = (*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-                       *p == '-' || *p == '_' || *p == '.' || *p == '~' || *p == '/';
+                       *p == '-' || *p == '_' || *p == '.' || *p == '~';
     if (used + (plain ? 1 : 3) >= capacity) {
       return false;
     }
@@ -157,6 +170,24 @@ bool encodePath(const char* path, char* output, size_t capacity) {
   }
   output[used] = 0;
   return true;
+}
+
+// Папки в этом коммите нет. Gitea отвечает на запрос её дерева кодом 400 и телом
+// {"message":"sha not found [<коммит>:<папка>]",...} (проверено на сервере 26.12.2026; GitHub отвечал
+// 404). Примета — слова «sha not found» в теле: сам по себе код 400 или 404 может значить и другое
+// (сервер не понял запрос), и тогда это отказ проверки, а не пустая папка.
+bool treeDirAbsent(uint16_t status, const char* body, size_t length) {
+  if (status != 400 && status != 404) {
+    return false;
+  }
+  static const char kMark[] = "sha not found";
+  const size_t mark = sizeof(kMark) - 1;
+  for (size_t at = 0; at + mark <= length; ++at) {
+    if (memcmp(body + at, kMark, mark) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Отбор записей поддерева: context — его папка, путь в ответе — от неё.
@@ -553,10 +584,13 @@ void Vdac4Updater::storeProgress(void* context, uint32_t bytes) {
   static_cast<Vdac4Updater*>(context)->addProgress(bytes);
 }
 
-// --- GitHub ---------------------------------------------------------------------------------
+// --- Git-сервер -------------------------------------------------------------------------------
 
+// Путь файла на сервере: Gitea отдаёт файл коммита по /{репозиторий}/raw/commit/{коммит}/{путь}
+// (у GitHub было /{репозиторий}/{коммит}/{путь} на raw.githubusercontent.com). Файл берётся по
+// коммиту, а не по ветке: все файлы одной проверки — из того же коммита, что и дерево.
 bool Vdac4Updater::rawPath(const char* repoPath, char* output, size_t capacity) const {
-  int written = snprintf(output, capacity, "/%s/%s/", kRepo, commit_);
+  int written = snprintf(output, capacity, "/%s/raw/commit/%s/", kRepo, commit_);
   if (written <= 0 || static_cast<size_t>(written) >= capacity) {
     return false;
   }
@@ -583,7 +617,7 @@ bool Vdac4Updater::rawPath(const char* repoPath, char* output, size_t capacity) 
 
 bool Vdac4Updater::rawGet(const char* repoPath, uint8_t* buffer, size_t capacity,
                           size_t& length) {
-  char path[GitTreeEntry::kPathSize * 3 + 80];
+  char path[GitTreeEntry::kPathSize * 3 + 96];
   if (!rawPath(repoPath, path, sizeof(path))) {
     snprintf(error_, sizeof(error_), "path too long");
     return false;
@@ -611,7 +645,7 @@ bool Vdac4Updater::fetchText(const char* repoPath, char* buffer, size_t capacity
   return true;
 }
 
-// Запрос API GitHub в json_. Обрыв связи («body timeout», «recv failed», нет соединения) — ещё раз, до
+// Запрос API Git-сервера в json_. Обрыв связи («body timeout», «recv failed», нет соединения) — ещё раз, до
 // kApiAttempts (0.1.161); так же и оборванный ответ («answer cut short», «connection lost», 0.1.199).
 // Ответ HTTP любой — как есть, его разбирает вызывающий.
 bool Vdac4Updater::apiGet(const char* path, size_t& length, uint16_t& status, char* problem,
@@ -632,76 +666,89 @@ bool Vdac4Updater::apiGet(const char* path, size_t& length, uint16_t& status, ch
   }
 }
 
+// Список файлов репозитория: на каком коммите ветка, затем дерево каждой папки правил в этом коммите.
+// Запросы — в форме API Gitea (0.1.201); чем она отличается от GitHub — у github_tree.hpp.
 bool Vdac4Updater::fetchTree() {
-  sendState(kPhaseGithub, 0, 0, "GitHub: %s", kRepo);
+  sendState(kPhaseGithub, 0, 0, "Git: %s", kApiHost);
   char path[256];
-  snprintf(path, sizeof(path), "/repos/%s/git/ref/heads/%s", kRepo, kBranch);
+  snprintf(path, sizeof(path), "/api/v1/repos/%s/branches/%s", kRepo, kBranch);
   size_t length = 0;
   uint16_t status = 0;
   char problem[64] = {};
   if (!apiGet(path, length, status, problem, sizeof(problem))) {
-    fail("GitHub: %s", problem);
+    fail("Git: %s", problem);
     return false;
   }
+  // 403 и 429 — сервер не пускает (у GitHub так выглядел лимит запросов в час)
   if (status == 403 || status == 429) {
-    fail("GitHub API limit - try again in an hour");
+    fail("Git server refuses (http %u) - try later", static_cast<unsigned>(status));
     return false;
   }
-  if (status != 200 || !parseGitRefCommit(json_, length, commit_)) {
-    fail("GitHub branch: http %u", static_cast<unsigned>(status));
+  if (status != 200 || !parseGitBranchCommit(json_, length, commit_)) {
+    fail("Git branch: http %u", static_cast<unsigned>(status));
     return false;
   }
   if (stop_) {
     fail("stopped");
     return false;
   }
-  sendState(kPhaseGithub, 0, 0, "GitHub: commit %.7s", commit_);
+  sendState(kPhaseGithub, 0, 0, "Git: commit %.7s", commit_);
   treeCount_ = 0;
   for (const char* dir : kTreeDirs) {
-    if (stop_) {
-      fail("stopped");
-      return false;
-    }
     char encoded[128];
-    if (!encodePath(dir, encoded, sizeof(encoded))) {
-      fail("GitHub tree: folder name too long");
+    if (!encodeTreeDir(dir, encoded, sizeof(encoded))) {
+      fail("Git tree: folder name too long");
       return false;
     }
-    snprintf(path, sizeof(path), "/repos/%s/git/trees/%s:%s?recursive=1", kRepo, commit_, encoded);
-    if (!apiGet(path, length, status, problem, sizeof(problem))) {
-      fail("GitHub tree: %s", problem);
-      return false;
-    }
-    if (status == 403 || status == 429) {
-      fail("GitHub API limit - try again in an hour");
-      return false;
-    }
-    if (status == 404) {
-      continue;                                // папки в этом коммите нет — нет и её файлов
-    }
-    bool truncated = false;
-    size_t count = 0;
-    if (status != 200 || !parseGitTree(json_, length, tree_ + treeCount_, kMaxTreeEntries - treeCount_,
-                                       count, truncated, treeFilter, const_cast<char*>(dir))) {
-      fail("GitHub tree: bad answer (http %u)", static_cast<unsigned>(status));
-      return false;
-    }
-    if (truncated) {
-      fail("GitHub tree: truncated");
-      return false;
-    }
-    // пути поддерева — от его папки: в таблице — от корня репозитория, как правила
-    for (size_t i = 0; i < count; ++i) {
-      GitTreeEntry& entry = tree_[treeCount_ + i];
-      char full[GitTreeEntry::kPathSize];
-      const int written = snprintf(full, sizeof(full), "%s/%s", dir, entry.path);
-      if (written <= 0 || static_cast<size_t>(written) >= sizeof(full)) {
-        fail("GitHub tree: path too long");
+    // Дерево папки — страницами: Gitea кладёт в ответ не больше 1000 записей и словом
+    // "truncated":true говорит, что есть следующая страница. Обычно страница одна.
+    bool more = true;
+    for (unsigned page = 1; more; ++page) {
+      if (stop_) {
+        fail("stopped");
         return false;
       }
-      memcpy(entry.path, full, static_cast<size_t>(written) + 1);
+      if (page > kMaxTreePages) {
+        fail("Git tree: too many pages");
+        return false;
+      }
+      if (page == 1) {
+        snprintf(path, sizeof(path), "/api/v1/repos/%s/git/trees/%s:%s?recursive=1", kRepo, commit_,
+                 encoded);
+      } else {
+        snprintf(path, sizeof(path), "/api/v1/repos/%s/git/trees/%s:%s?recursive=1&page=%u", kRepo,
+                 commit_, encoded, page);
+      }
+      if (!apiGet(path, length, status, problem, sizeof(problem))) {
+        fail("Git tree: %s", problem);
+        return false;
+      }
+      if (status == 403 || status == 429) {
+        fail("Git server refuses (http %u) - try later", static_cast<unsigned>(status));
+        return false;
+      }
+      if (page == 1 && treeDirAbsent(status, json_, length)) {
+        break;                                 // папки в этом коммите нет — нет и её файлов
+      }
+      size_t count = 0;
+      if (status != 200 || !parseGitTree(json_, length, tree_ + treeCount_, kMaxTreeEntries - treeCount_,
+                                         count, more, treeFilter, const_cast<char*>(dir))) {
+        fail("Git tree: bad answer (http %u)", static_cast<unsigned>(status));
+        return false;
+      }
+      // пути поддерева — от его папки: в таблице — от корня репозитория, как правила
+      for (size_t i = 0; i < count; ++i) {
+        GitTreeEntry& entry = tree_[treeCount_ + i];
+        char full[GitTreeEntry::kPathSize];
+        const int written = snprintf(full, sizeof(full), "%s/%s", dir, entry.path);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(full)) {
+          fail("Git tree: path too long");
+          return false;
+        }
+        memcpy(entry.path, full, static_cast<size_t>(written) + 1);
+      }
+      treeCount_ += count;
     }
-    treeCount_ += count;
   }
   return true;
 }
@@ -782,7 +829,7 @@ bool Vdac4Updater::buildRows() {
       uint8_t slot = 0;
       if (classify(tree_[index].path, kind, target, sizeof(target), slot) && kind == want &&
           !addRow(tree_[index], kind, target, slot)) {
-        fail("too many files on GitHub (more than %u)", static_cast<unsigned>(kMaxRows));
+        fail("too many files on Git (more than %u)", static_cast<unsigned>(kMaxRows));
         return false;
       }
     }
@@ -796,7 +843,7 @@ bool Vdac4Updater::buildRows() {
     }
   }
   if (rowCount_ == 0) {
-    fail("GitHub: no VDAC4 board files in %.7s", commit_);
+    fail("Git: no VDAC4 board files in %.7s", commit_);
     return false;
   }
   return true;
@@ -813,7 +860,7 @@ bool Vdac4Updater::download(VupRow& row, uint8_t* buffer) {
       continue;
     }
     if (length != row.size) {
-      snprintf(error_, sizeof(error_), "%s: %lu bytes, GitHub tree says %lu", baseName(row.repo),
+      snprintf(error_, sizeof(error_), "%s: %lu bytes, Git tree says %lu", baseName(row.repo),
                static_cast<unsigned long>(length), static_cast<unsigned long>(row.size));
       continue;
     }
@@ -1290,7 +1337,7 @@ bool Vdac4Updater::installEsp(VupRow& row) {
     setReason(row, "published %s is older", manifest_.version);
     return false;
   }
-  char path[GitTreeEntry::kPathSize * 3 + 80];
+  char path[GitTreeEntry::kPathSize * 3 + 96];
   if (!rawPath(row.repo, path, sizeof(path))) {
     setReason(row, "path too long");
     return false;

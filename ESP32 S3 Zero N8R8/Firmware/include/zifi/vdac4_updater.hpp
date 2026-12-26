@@ -11,8 +11,11 @@
 
 namespace zifi {
 
-// Обновлятор всей платы VDAC4 с GitHub (плагин VDAC4 Online Update 2, устройство —
-// Network/Online Update/DESIGN.md). Эталон — git-SHA-1 файлов одного коммита ветки main
+// Обновлятор всей платы VDAC4 из сети (плагин VDAC4 Online Update 2, устройство —
+// Network/Online Update/DESIGN.md). Откуда: до 0.1.200 — с GitHub, с 0.1.201 — с Git-сервера автора
+// платы (Gitea, ZIFI_UPDATE_HOST в board.hpp), где лежит зеркало того же репозитория; запросы к нему —
+// в vdac4_updater.cpp, отличия от GitHub — в github_tree.hpp. Сам способ с тех пор тот же. Эталон —
+// git-SHA-1 файлов одного коммита ветки main
 // репозитория andrewinsidelazarev/VDAC4: ссылка на ветку и дерево всего репозитория — два запроса
 // к API. Каждая строка списка — часть платы:
 //   1 ESP     — прошивка ESP (раздел OTA), версия и SHA-256 из firmware.sha256;
@@ -67,7 +70,7 @@ class Vdac4Board {
   // SHA-256 первых size байтов работающего раздела приложения: образ ESP целиком, как
   // firmware.bin (OTA и прошивальщик пишут его как есть).
   virtual bool espImageSha256(uint32_t size, uint8_t digest[32]) = 0;
-  // firmware.bin (путь на raw.githubusercontent.com) — в свободный раздел OTA со сверкой SHA-256;
+  // firmware.bin (rawPath — путь файла на сервере обновлений) — в свободный раздел OTA со сверкой SHA-256;
   // загрузочным он становится только при совпадении. Перезапуск — отдельно (espRestart).
   virtual bool espInstall(const char* rawPath, const uint8_t sha256[32], VupProgress progress,
                           void* context, char* error, size_t errorSize) = 0;
@@ -135,7 +138,7 @@ class Vdac4Updater {
   static constexpr uint8_t kStartEvo = 1;          // флаг START: проверять и карту Evo
 
   // Этапы события #67: как у WC Update, плюс 7 — ESP перезапускается своей новой прошивкой.
-  static constexpr uint8_t kPhaseGithub = 1;
+  static constexpr uint8_t kPhaseGithub = 1;      // список файлов с Git-сервера (имя — с времён GitHub)
   static constexpr uint8_t kPhaseLocal = 2;
   static constexpr uint8_t kPhaseCheck = 3;
   static constexpr uint8_t kPhaseReady = 4;
@@ -157,7 +160,7 @@ class Vdac4Updater {
 
   // [флаги]: бит 0 — и карта Evo.
   bool configure(const uint8_t* payload, uint16_t length, char* error, size_t errorSize);
-  // Эталон с GitHub, опись платы, сверка; события строк и итог kPhaseReady.
+  // Эталон с Git-сервера, опись платы, сверка; события строк и итог kPhaseReady.
   bool check();
   // Поставить строки с указанными номерами (неподходящие пропускаются) в безопасном порядке:
   // карта Evo, карта Tang, BL616, слоты 1, 3, 0, ESP. ESP поставлена — restartPending().
@@ -171,7 +174,7 @@ class Vdac4Updater {
   const VupRow* row(size_t index) const { return index < rowCount_ ? &rows_[index] : nullptr; }
   const char* commit() const { return commit_; }
   const char* lastError() const { return error_; }
-  // Сколько заняли этапы последней проверки, мс (0.1.199): дерево с GitHub; три файла описей и версий;
+  // Сколько заняли этапы последней проверки, мс (0.1.199): дерево с Git-сервера; три файла описей и версий;
   // чтение платы (ESP, BL616, слоты, карта Tang); файлы карты Evo. И сколько запросов API ушло и сколько
   // из них — повторы после обрыва. Служба пишет это в журнал: где проверка тратит время, видно по нему.
   struct CheckTimes {

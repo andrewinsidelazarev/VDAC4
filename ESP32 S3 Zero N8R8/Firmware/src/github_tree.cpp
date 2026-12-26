@@ -315,10 +315,19 @@ class JsonCursor {
   const char* end_;
 };
 
-// Прочитать ключ объекта. Ключи ответов GitHub короткие; длинный — чужой,
-// его значение всё равно пропускается.
+// Прочитать ключ объекта. Нужные здесь ключи короткие. Ключ длиннее места — чужой: он читается до
+// конца и возвращается пустым, так что ни с одним нужным не совпадёт, а его значение вызывающий
+// пропустит. До 0.1.201 длинный ключ был отказом всего разбора: у GitHub таких не было, а у Gitea в
+// ответе о ветке есть «effective_branch_protection_name».
 bool readKey(JsonCursor& json, char* key, size_t capacity) {
-  return json.string(key, capacity) && json.take(':');
+  bool overflow = false;
+  if (!json.string(key, capacity, &overflow)) {
+    return false;
+  }
+  if (overflow) {
+    key[0] = 0;
+  }
+  return json.take(':');
 }
 
 bool isHex40(const char* text) {
@@ -406,6 +415,57 @@ bool parseGitRefCommit(const char* json, size_t length, char commit[41]) {
         return false;
       }
       memcpy(commit, sha, 41);
+      found = true;
+    } while (cursor.take(','));
+  }
+  return cursor.take('}') && cursor.atEnd() && found;
+}
+
+// Ответ Gitea о ветке: нужен только commit.id. Остальное (имя ветки, текст и автор коммита, защита
+// ветки) пропускается, но синтаксис JSON проверяется весь — как и у остальных разборов.
+bool parseGitBranchCommit(const char* json, size_t length, char commit[41]) {
+  if (json == nullptr || commit == nullptr) {
+    return false;
+  }
+  JsonCursor cursor(json, length);
+  if (!cursor.take('{')) {
+    return false;
+  }
+  bool found = false;
+  char key[16];
+  if (!cursor.peek('}')) {
+    do {
+      if (!readKey(cursor, key, sizeof(key))) {
+        return false;
+      }
+      if (strcmp(key, "commit") != 0) {
+        if (!cursor.skipValue()) {
+          return false;
+        }
+        continue;
+      }
+      if (!cursor.take('{')) {
+        return false;
+      }
+      char id[48] = {};
+      if (!cursor.peek('}')) {
+        do {
+          if (!readKey(cursor, key, sizeof(key))) {
+            return false;
+          }
+          if (strcmp(key, "id") == 0) {
+            if (!cursor.string(id, sizeof(id))) {
+              return false;
+            }
+          } else if (!cursor.skipValue()) {
+            return false;
+          }
+        } while (cursor.take(','));
+      }
+      if (!cursor.take('}') || !isHex40(id)) {
+        return false;
+      }
+      memcpy(commit, id, 41);
       found = true;
     } while (cursor.take(','));
   }
