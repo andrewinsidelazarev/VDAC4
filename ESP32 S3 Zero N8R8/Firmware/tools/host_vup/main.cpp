@@ -271,6 +271,9 @@ class FolderFetcher : public zifi::WcFetcher {
     drop_ = drop == nullptr ? "" : drop;
     const char* dropTimes = std::getenv("ZIFI_VUP_DROP_TIMES");
     dropTimes_ = dropTimes == nullptr ? 1 : std::atoi(dropTimes);
+    // каким словом загрузчик сообщил об отказе: «answer cut short» — оборванный ответ (0.1.199)
+    const char* dropText = std::getenv("ZIFI_VUP_DROP_TEXT");
+    dropText_ = dropText == nullptr ? "body timeout" : dropText;
   }
 
   const std::string& root() const { return root_; }
@@ -281,7 +284,7 @@ class FolderFetcher : public zifi::WcFetcher {
     length = 0;
     if (!drop_.empty() && dropTimes_ > 0 && std::strstr(path, drop_.c_str()) != nullptr) {
       --dropTimes_;
-      std::snprintf(error, errorSize, "body timeout");
+      std::snprintf(error, errorSize, "%s", dropText_.c_str());
       return false;
     }
     std::string file;
@@ -341,6 +344,7 @@ class FolderFetcher : public zifi::WcFetcher {
   int corruptTimes_ = 1;
   std::string drop_;
   int dropTimes_ = 1;
+  std::string dropText_;
   uint16_t apiStatus_ = 0;
 };
 
@@ -621,6 +625,8 @@ int main(int argc, char** argv) {
   bool ok = false;
   std::thread worker([&] {
     ok = updater.check();
+    printLine("TIMES requests=" + std::to_string(updater.checkTimes().apiRequests) +
+              " repeats=" + std::to_string(updater.checkTimes().apiRepeats));
     if (ok && mode == "sync") {
       ok = updater.resend();
     } else if (ok && mode != "check") {

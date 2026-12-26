@@ -222,7 +222,8 @@ Vdac4Updater::Vdac4Updater(VfsBridge* bridge, WcFetcher& fetcher, Vdac4Board& bo
       progressAt_(0),
       currentRow_(0),
       applyIndex_(0),
-      applyTotal_(0) {
+      applyTotal_(0),
+      times_() {
   rows_ = static_cast<VupRow*>(allocateLarge(sizeof(VupRow) * kMaxRows));
   tree_ = static_cast<GitTreeEntry*>(allocateLarge(sizeof(GitTreeEntry) * kMaxTreeEntries));
   buffer_ = static_cast<uint8_t*>(allocateLarge(kMaxFile + 1));
@@ -611,10 +612,15 @@ bool Vdac4Updater::fetchText(const char* repoPath, char* buffer, size_t capacity
 }
 
 // Запрос API GitHub в json_. Обрыв связи («body timeout», «recv failed», нет соединения) — ещё раз, до
-// kApiAttempts (0.1.161); ответ HTTP любой — как есть, его разбирает вызывающий.
+// kApiAttempts (0.1.161); так же и оборванный ответ («answer cut short», «connection lost», 0.1.199).
+// Ответ HTTP любой — как есть, его разбирает вызывающий.
 bool Vdac4Updater::apiGet(const char* path, size_t& length, uint16_t& status, char* problem,
                           size_t problemSize) {
   for (unsigned attempt = 1;; ++attempt) {
+    ++times_.apiRequests;
+    if (attempt > 1) {
+      ++times_.apiRepeats;
+    }
     if (fetcher_.get(kApiHost, path, reinterpret_cast<uint8_t*>(json_), kMaxTreeJson, length, status,
                      problem, problemSize)) {
       return true;
@@ -1064,7 +1070,19 @@ bool Vdac4Updater::check() {
   manifestOk_ = false;
   rowCount_ = 0;
   memset(slotVersions_, 0, sizeof(slotVersions_));
-  if (!fetchTree() || !buildRows()) {
+  // сколько занял каждый этап — в times_ (служба пишет в журнал)
+  times_ = CheckTimes();
+  const auto now = [this]() { return clock_ != nullptr ? clock_() : 0U; };
+  uint32_t mark = now();
+  const auto lap = [&mark, &now]() {
+    const uint32_t at = now();
+    const uint32_t passed = at - mark;
+    mark = at;
+    return passed;
+  };
+  const bool listed = fetchTree() && buildRows();
+  times_.treeMs = lap();
+  if (!listed) {
     return false;
   }
   // описи и версии — с того же коммита
@@ -1085,6 +1103,7 @@ bool Vdac4Updater::check() {
     }
   }
   error_[0] = 0;
+  times_.notesMs = lap();
   for (size_t index = 0; index < rowCount_; ++index) {
     if (rows_[index].kind == VupKind::kBl616) {
       rows_[index].bl616Version = bl616 > 0 ? static_cast<unsigned>(bl616) : 0;
@@ -1126,11 +1145,14 @@ bool Vdac4Updater::check() {
     }
     sendEntry(index);
   }
+  times_.boardMs = lap();
   if (stop_) {
     fail("stopped");
     return false;
   }
-  if (!checkEvoFiles()) {
+  const bool evoRead = checkEvoFiles();
+  times_.evoMs = lap();
+  if (!evoRead) {
     fail("stopped");
     return false;
   }

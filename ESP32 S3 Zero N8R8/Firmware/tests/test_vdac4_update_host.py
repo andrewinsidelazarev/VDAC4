@@ -576,9 +576,24 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         drops = [line for line in run.lines if line.startswith('HTTP api.github.com') and 'Network' in line]
         self.assertEqual(len(drops), 3, drops)
         self.assertNotEqual(run.last_state()[0], 255, run.last_state())
+        self.assertIn('TIMES requests=13 repeats=2', run.lines)       # 11 запросов и два повтора — в журнал
         run = self.stand.run('check', {'ZIFI_VUP_DROP': 'Network', 'ZIFI_VUP_DROP_TIMES': '3'})
         self.assertEqual(run.last_state()[0], 255)
         self.assertIn('GitHub tree: body timeout', run.last_state()[4])
+
+    def test_cut_api_answer_is_retried(self) -> None:
+        """Оборванный ответ API (0.1.199: GitHub закрыл соединение раньше конца) — тоже повтор, а не
+        «bad answer»: загрузчик сообщает о нём «answer cut short»."""
+        self.scenario()
+        cut = {'ZIFI_VUP_DROP': 'Network', 'ZIFI_VUP_DROP_TEXT': 'answer cut short'}
+        run = self.stand.run('check', cut | {'ZIFI_VUP_DROP_TIMES': '2'})
+        self.assertNotEqual(run.last_state()[0], 255, run.last_state())
+        self.assertIn('TIMES requests=13 repeats=2', run.lines)
+        run = self.stand.run('check', cut | {'ZIFI_VUP_DROP_TIMES': '3'})
+        self.assertEqual(run.last_state()[0], 255)
+        self.assertIn('GitHub tree: answer cut short', run.last_state()[4])
+        run = self.stand.run('check')
+        self.assertIn('TIMES requests=11 repeats=0', run.lines)
 
     def test_rules_covered_by_tree_folders(self) -> None:
         """Каждое правило (ESP, BL616, слоты, файлы) лежит в одной из папок kTreeDirs."""

@@ -71,6 +71,9 @@ NetClient::NetClient()
       bodyExpected_(0),
       bodyReceived_(0),
       bodyLastActivityMs_(0),
+      http11_(false),
+      chunked_(false),
+      chunks_(),
       proxyHost_{},
       proxyPort_(0),
       proxyEnabled_(false),
@@ -78,15 +81,11 @@ NetClient::NetClient()
       httpHost_{},
       httpPath_{},
       httpRequest_{},
-      redirectLocation_{},
-      pending_{},
-      pendingOffset_(0),
-      pendingLength_(0) {}
+      redirectLocation_{} {}
 
 bool NetClient::active() {
-  return pendingLength_ > pendingOffset_ ||
-         (transport_ != nullptr &&
-          (transport_->connected() || transport_->available() > 0));
+  return transport_ != nullptr &&
+         (transport_->connected() || transport_->available() > 0);
 }
 
 void NetClient::close() {
@@ -99,8 +98,7 @@ void NetClient::close() {
   bodyExpected_ = 0;
   bodyReceived_ = 0;
   bodyLastActivityMs_ = 0;
-  pendingOffset_ = 0;
-  pendingLength_ = 0;
+  chunked_ = false;
 }
 
 bool NetClient::open(const char* host, uint16_t port,
@@ -211,25 +209,10 @@ bool NetClient::receive(uint8_t* output, size_t limit, size_t& received,
     setError(error, errorSize, "");
     return true;
   }
-
-  if (pendingOffset_ < pendingLength_) {
-    const size_t pending = pendingLength_ - pendingOffset_;
-    received = limit < pending ? limit : pending;
-    if (bodyActive_ && bodyLengthKnown_) {
-      const uint32_t remaining = bodyExpected_ - bodyReceived_;
-      if (received > remaining) {
-        received = static_cast<size_t>(remaining);
-      }
-    }
-    memcpy(output, pending_ + pendingOffset_, received);
-    pendingOffset_ += received;
-    if (pendingOffset_ == pendingLength_) {
-      pendingOffset_ = pendingLength_ = 0;
-    }
-    if (bodyActive_) {
-      bodyReceived_ += static_cast<uint32_t>(received);
-      bodyLastActivityMs_ = millis();
-    }
+  // Тело кусками (0.1.199): последний кусок получен — это и есть конец тела.
+  if (bodyActive_ && chunked_ && chunks_.done()) {
+    eof = true;
+    close();
     setError(error, errorSize, "");
     return true;
   }
@@ -254,6 +237,18 @@ bool NetClient::receive(uint8_t* output, size_t limit, size_t& received,
       bodyReceived_ += static_cast<uint32_t>(received);
       bodyLastActivityMs_ = millis();
     }
+    if (bodyActive_ && chunked_ && received != 0) {
+      // из принятого остаются только байты тела: длины кусков и CR LF между ними — не тело.
+      // Вышло 0 байтов тела — не конец: вызывающий спросит ещё раз.
+      size_t body = 0;
+      if (!chunks_.feed(output, received, body)) {
+        close();
+        received = 0;
+        setError(error, errorSize, "bad chunk");
+        return false;
+      }
+      received = body;
+    }
     setError(error, errorSize, "");
     return true;
   }
@@ -263,7 +258,15 @@ bool NetClient::receive(uint8_t* output, size_t limit, size_t& received,
   eof = transport_ == nullptr || !transport_->connected() ||
         (transportTls_ && tlsPeerClosed());
   if (eof) {
+    // Тело кусками, а последнего куска не было: соединение оборвалось посреди ответа (0.1.199).
+    // Это отказ, а не конец тела: оборванный ответ нельзя принять за целый.
+    const bool cut = bodyActive_ && chunked_ && !chunks_.done();
     close();
+    if (cut) {
+      eof = false;
+      setError(error, errorSize, "connection lost");
+      return false;
+    }
     setError(error, errorSize, "");
     return true;
   }
@@ -342,6 +345,7 @@ bool NetClient::readHttpHeader(uint16_t& statusCode, uint32_t& contentLength,
   statusCode = 0;
   contentLength = 0;
   bodyLengthKnown_ = false;
+  chunked_ = false;
   const char* firstSpace = strchr(header, ' ');
   if (firstSpace != nullptr) {
     statusCode = static_cast<uint16_t>(strtoul(firstSpace + 1, nullptr, 10));
@@ -395,12 +399,18 @@ bool NetClient::readHttpHeader(uint16_t& statusCode, uint32_t& contentLength,
     line = next + 2;
   }
   if (chunked && !isRedirectStatus(statusCode)) {
-    setError(error, errorSize, "chunked unsupported");
-    return false;
+    if (!http11_) {
+      setError(error, errorSize, "chunked unsupported");
+      return false;
+    }
+    // Тело кусками — только в ответ на наш запрос HTTP/1.1 (0.1.199). Длина куска главнее
+    // Content-Length (RFC 9112, 6.3): если сервер прислал оба, длину не слушаем.
+    chunked_ = true;
+    chunks_.reset();
+    bodyLengthKnown_ = false;
+    contentLength = 0;
   }
 
-  pendingOffset_ = 0;
-  pendingLength_ = 0;
   setError(error, errorSize, "");
   return true;
 }
@@ -568,48 +578,51 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
     }
 
     int length = -1;
+    // HTTP/1.1 — только по setHttp11 (обновление, api.github.com); иначе запрос прежний, HTTP/1.0.
+    // «Connection: close» остаётся: соединение — на один запрос.
+    const char* const version = http11_ ? "1.1" : "1.0";
     if (useProxy && port != 80 && port != 0) {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
-          "GET http://%s:%u%s HTTP/1.0\r\n"
+          "GET http://%s:%u%s HTTP/%s\r\n"
           "Host: %s:%u\r\n"
           "Proxy-Authorization: Basic eng6eng=\r\n"
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
           "Connection: close\r\n\r\n",
-          httpHost_, port, httpPath_, httpHost_, port);
+          httpHost_, port, httpPath_, version, httpHost_, port);
     } else if (useProxy) {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
-          "GET http://%s%s HTTP/1.0\r\n"
+          "GET http://%s%s HTTP/%s\r\n"
           "Host: %s\r\n"
           "Proxy-Authorization: Basic eng6eng=\r\n"
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
           "Connection: close\r\n\r\n",
-          httpHost_, httpPath_, httpHost_);
+          httpHost_, httpPath_, version, httpHost_);
     } else if (port != (useTls ? 443 : 80) && port != 0) {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
-          "GET %s HTTP/1.0\r\n"
+          "GET %s HTTP/%s\r\n"
           "Host: %s:%u\r\n"
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
           "Connection: close\r\n\r\n",
-          httpPath_, httpHost_, port);
+          httpPath_, version, httpHost_, port);
     } else {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
-          "GET %s HTTP/1.0\r\n"
+          "GET %s HTTP/%s\r\n"
           "Host: %s\r\n"
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
           "Connection: close\r\n\r\n",
-          httpPath_, httpHost_);
+          httpPath_, version, httpHost_);
     }
 
     if (length < 0 || static_cast<size_t>(length) >= sizeof(httpRequest_)) {

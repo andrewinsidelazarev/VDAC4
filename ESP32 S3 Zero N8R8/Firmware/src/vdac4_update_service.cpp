@@ -93,7 +93,16 @@ void Vdac4UpdateService::taskEntry(void* context) {
 
 void Vdac4UpdateService::run() {
   // Итог проверки плагину уже сообщён событиями; сеанс ждёт команд до STOP.
-  updater_->check();
+  const bool checked = updater_->check();
+  // В журнал (0.1.199): сколько занял каждый этап и чем кончилось. До этого о проверке в журнале не было
+  // ни строки, и на вопрос «почему долго» или «какой была ошибка» ответить по нему было нельзя.
+  const Vdac4Updater::CheckTimes& times = updater_->checkTimes();
+  bringupLog("zifi-vup",
+             "check: GitHub list %u ms (%u requests, %u repeated), notes %u ms, board %u ms, Evo card %u ms: %s",
+             static_cast<unsigned>(times.treeMs), static_cast<unsigned>(times.apiRequests),
+             static_cast<unsigned>(times.apiRepeats), static_cast<unsigned>(times.notesMs),
+             static_cast<unsigned>(times.boardMs), static_cast<unsigned>(times.evoMs),
+             checked ? "ready" : updater_->lastError());
   Command command{};
   while (!*updater_->stopFlag() &&
          xQueueReceive(commands_, &command, portMAX_DELAY) == pdTRUE) {

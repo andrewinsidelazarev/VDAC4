@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "zifi/http_chunks.hpp"
+
 namespace zifi {
 
 // Один исходящий TCP-клиент. HTTP-заголовок разбирается на ESP, а тело остаётся
@@ -23,6 +25,11 @@ class NetClient {
   bool httpGet(const char* host, uint16_t port, const char* path,
                uint16_t& statusCode, uint32_t& contentLength,
                char* error, size_t errorSize);
+  // Спрашивать по HTTP/1.1 и принимать тело кусками (0.1.199, http_chunks.hpp). Включает его только
+  // обновление для api.github.com: на HTTP/1.0 GitHub обрывает большие свежие ответы. У всех прочих —
+  // программ Z80, файлов raw.githubusercontent.com — запрос прежний, HTTP/1.0, байт в байт.
+  // С HTTP/1.1 оборванное тело — отказ «connection lost», а не «конец тела».
+  void setHttp11(bool on) { http11_ = on; }
   bool probe(const char* host, uint16_t port, uint16_t& elapsedMs);
   void setProxy(const char* host, uint16_t port);
   void clearProxy();
@@ -51,6 +58,9 @@ class NetClient {
   uint32_t bodyExpected_;
   uint32_t bodyReceived_;
   uint32_t bodyLastActivityMs_;
+  bool http11_;                 // запросы — HTTP/1.1 (setHttp11)
+  bool chunked_;                // тело этого ответа идёт кусками
+  HttpChunks chunks_;
   char proxyHost_[128];
   uint16_t proxyPort_;
   bool proxyEnabled_;
@@ -61,9 +71,6 @@ class NetClient {
   char httpPath_[384];
   char httpRequest_[640];
   char redirectLocation_[512];
-  uint8_t pending_[256];
-  size_t pendingOffset_;
-  size_t pendingLength_;
 };
 
 }  // namespace zifi

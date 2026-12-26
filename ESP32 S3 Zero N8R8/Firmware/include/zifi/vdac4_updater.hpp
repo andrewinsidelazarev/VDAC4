@@ -127,7 +127,8 @@ class Vdac4Updater {
   static constexpr size_t kMaxFile = 2U * 1024U * 1024U;
   static constexpr size_t kMaxTreeEntries = 128;   // отобранных правилами записей
   static constexpr unsigned kDownloadAttempts = 3;
-  static constexpr unsigned kApiAttempts = 3;      // запрос API: повтор при обрыве связи (0.1.161)
+  static constexpr unsigned kApiAttempts = 3;      // запрос API: повтор при обрыве связи (0.1.161) и
+                                                   // при оборванном ответе (0.1.199)
   static constexpr uint32_t kProgressIntervalMs = 250;
   static constexpr const char* kRepo = "andrewinsidelazarev/VDAC4";
   static constexpr const char* kBranch = "main";
@@ -170,6 +171,14 @@ class Vdac4Updater {
   const VupRow* row(size_t index) const { return index < rowCount_ ? &rows_[index] : nullptr; }
   const char* commit() const { return commit_; }
   const char* lastError() const { return error_; }
+  // Сколько заняли этапы последней проверки, мс (0.1.199): дерево с GitHub; три файла описей и версий;
+  // чтение платы (ESP, BL616, слоты, карта Tang); файлы карты Evo. И сколько запросов API ушло и сколько
+  // из них — повторы после обрыва. Служба пишет это в журнал: где проверка тратит время, видно по нему.
+  struct CheckTimes {
+    uint32_t treeMs = 0, notesMs = 0, boardMs = 0, evoMs = 0;
+    uint16_t apiRequests = 0, apiRepeats = 0;
+  };
+  const CheckTimes& checkTimes() const { return times_; }
 
   static bool canInstall(const VupRow& row);
   static uint8_t flagsOf(const VupRow& row);
@@ -254,6 +263,7 @@ class Vdac4Updater {
   size_t currentRow_;          // строка, которую ставит installEvo (для storeDownload)
   uint16_t applyIndex_;
   uint16_t applyTotal_;
+  CheckTimes times_;
 };
 
 }  // namespace zifi

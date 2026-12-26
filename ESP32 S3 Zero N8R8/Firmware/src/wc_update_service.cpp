@@ -28,6 +28,13 @@ bool NetWcFetcher::get(const char* host, const char* path, uint8_t* buffer,
     snprintf(error, errorSize, "stopped");
     return false;
   }
+  // API GitHub спрашиваем по HTTP/1.1 (0.1.199). На запрос HTTP/1.0 свежий большой ответ идёт без длины,
+  // до закрытия соединения, и 26.12.2026 GitHub стал закрывать его раньше конца: дерево папки Network
+  // (95 КБ) приходило оборванным на 62–74 КБ с кодом 200 — «GitHub tree: bad answer (http 200)». На
+  // HTTP/1.1 тот же ответ приходит целиком, кусками (http_chunks.hpp). Файлы с
+  // raw.githubusercontent.com — как прежде, HTTP/1.0: у них длина есть всегда.
+  const bool api = strcmp(host, "api.github.com") == 0;
+  client_.setHttp11(api);
   uint32_t contentLength = 0;
   if (!client_.httpGet(host, 443, path, status, contentLength, error,
                        errorSize)) {
@@ -36,9 +43,7 @@ bool NetWcFetcher::get(const char* host, const char* path, uint8_t* buffer,
   }
   const uint32_t started = millis();
   // Ответ API GitHub — один JSON: чтение кончается на его последней скобке (0.1.162), не ожидая
-  // закрытия соединения — свежий большой ответ приходит без Content-Length (json_end.hpp). Файлы с
-  // raw.githubusercontent.com — как прежде, по длине или до закрытия.
-  const bool api = strcmp(host, "api.github.com") == 0;
+  // закрытия соединения (json_end.hpp). Файлы — по длине или до закрытия.
   JsonEnd jsonEnd;
   bool eof = false;
   while (!eof) {
@@ -74,6 +79,12 @@ bool NetWcFetcher::get(const char* host, const char* path, uint8_t* buffer,
     }
   }
   client_.close();
+  // Ответ API с кодом 200, а JSON не дошёл до последней скобки: его оборвали по дороге (0.1.199).
+  // Это отказ связи, а не ответ: вызывающий спросит ещё раз, а не станет разбирать обрывок.
+  if (api && status == 200 && !jsonEnd.done()) {
+    snprintf(error, errorSize, "answer cut short");
+    return false;
+  }
   return true;
 }
 
