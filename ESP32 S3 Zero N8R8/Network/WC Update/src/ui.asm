@@ -1030,7 +1030,10 @@ UiHeadText:
         db " Upd File"
         ds UI_COL_SD-($-UiHeadText),' '
         db "     SD"
-        db "  GitHub"
+        ; Размер файла на сервере, с которого берётся Wild Commander. До v1.1 колонка называлась
+        ; «GitHub»; с прошивки ESP 0.1.202 это зеркало того же репозитория на Git-сервере автора платы.
+        ; Длина заголовка та же — 8 знаков: остальные колонки стоят на своих местах.
+        db "     Git"
         db " State"
         ds UI_IW-($-UiHeadText),' '
         ASSERT $-UiHeadText == UI_IW

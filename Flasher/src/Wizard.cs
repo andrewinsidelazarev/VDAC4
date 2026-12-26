@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Окно «Первая прошивка VDAC4»: мастер по шагам. Начало (прошивки скачиваются с GitHub сразу при запуске;
+// Окно «Первая прошивка VDAC4»: мастер по шагам. Начало (прошивки скачиваются из сети сразу при запуске;
 // что будет записано, предупреждение о питании) → 1 ESP32-S3 Zero → 2 BL616 модуля Tang → 3 flash ПЛИС Tang (ядра,
 // слоты 0, 1, 3) → 4 шрифты FT812 (слот 2 flash Tang) → готово. На каждом шаге — что подключить, найдено ли
 // устройство (проверка раз в секунду), кнопка «Прошить», «Пропустить шаг», ход и журнал. Шаг сначала сохраняет
@@ -49,7 +49,7 @@ namespace Vdac4Flasher
         bool busy, detecting, found;
         UiReport report;
 
-        // загрузка с GitHub: идёт / итог (null — ещё не было) / ошибка
+        // загрузка из сети (Git-сервер автора платы, Download.cs): идёт / итог (null — ещё не было) / ошибка
         readonly IFetch fetch = new HttpFetch();
         bool downloading;
         DownloadResult downloaded;
@@ -298,14 +298,14 @@ namespace Vdac4Flasher
                                  "Before writing, each step saves the old firmware into the Backup folder next to the program, then erases what it writes."));
             sb.AppendLine();
             if (downloading)
-                sb.AppendLine(Lang.T("Скачиваю прошивки с GitHub (", "Downloading the firmware from GitHub (") + Github.Repo + ")…");
+                sb.AppendLine(Lang.T("Скачиваю прошивки с ", "Downloading the firmware from ") + GitServer.Host + " (" + GitServer.Repo + ")…");
             else if (fw.Commit.Length > 0)
-                sb.AppendLine(Lang.T("Прошивки с GitHub: ", "Firmware from GitHub: ") + Github.Repo + ", " +
+                sb.AppendLine(Lang.T("Прошивки с ", "Firmware from ") + GitServer.Host + ": " + GitServer.Repo + ", " +
                               (fw.Commit.StartsWith("refs/") ? fw.Commit : Lang.T("коммит ", "commit ") + fw.Commit.Substring(0, Math.Min(7, fw.Commit.Length))) +
                               (fw.Downloaded.Length > 0 ? Lang.T(", скачаны ", ", downloaded ") + fw.Downloaded : ""));
             else
-                sb.AppendLine(Lang.T("Прошивки — из папки firmware рядом с программой (с GitHub не скачивались).",
-                                     "Firmware from the firmware folder next to the program (not downloaded from GitHub)."));
+                sb.AppendLine(Lang.T("Прошивки — из папки firmware рядом с программой (из сети не скачивались).",
+                                     "Firmware from the firmware folder next to the program (not downloaded from the network)."));
             sb.AppendLine();
             sb.AppendLine(Line("1. ESP32-S3 Zero", fw.Esp, fw.EspVersion));
             sb.AppendLine(Line(Lang.T("2. BL616 модуля Tang", "2. Tang BL616"), fw.Bl616, fw.Bl616Version) +
@@ -334,7 +334,7 @@ namespace Vdac4Flasher
                 "is unpowered — never run Evo power and USB at the same time. Use a USB cable with data lines (not a charge-only one).");
             var msg = new StringBuilder();
             if (!downloading && downloadError != null) {
-                msg.AppendLine(Lang.T("Не удалось скачать прошивки с GitHub: ", "Could not download the firmware from GitHub: ") + downloadError);
+                msg.AppendLine(Lang.T("Не удалось скачать прошивки: ", "Could not download the firmware: ") + downloadError);
                 msg.AppendLine(HasAnyImage()
                     ? Lang.T("Прежние файлы в папке firmware целы — прошить можно ими, или нажмите «Скачать снова».",
                              "The previous files in the firmware folder are intact — you can flash them or press “Download again”.")
@@ -351,10 +351,10 @@ namespace Vdac4Flasher
             } else if (!downloading && downloaded != null) {
                 message.ForeColor = Good;
                 message.Text = "✓  " + string.Format(downloaded.GitChecked
-                    ? Lang.T("Скачано с GitHub: {0} файлов, {1}; каждый файл сверен с git.",
-                             "Downloaded from GitHub: {0} files, {1}; every file checked against git.")
-                    : Lang.T("Скачано с GitHub: {0} файлов, {1}; API GitHub не ответил — сверены SHA-256 образа ESP и форматы.",
-                             "Downloaded from GitHub: {0} files, {1}; the GitHub API did not answer — ESP SHA-256 and formats checked."),
+                    ? Lang.T("Скачано: {0} файлов, {1}; каждый файл сверен с git.",
+                             "Downloaded: {0} files, {1}; every file checked against git.")
+                    : Lang.T("Скачано: {0} файлов, {1}; список файлов сервер не отдал — сверены SHA-256 образа ESP и форматы.",
+                             "Downloaded: {0} files, {1}; the server gave no file list — ESP SHA-256 and formats checked."),
                     downloaded.Files, Util.Size(downloaded.Bytes));
             }
         }
@@ -374,7 +374,7 @@ namespace Vdac4Flasher
             return n;
         }
 
-        // ---- загрузка с GitHub ---------------------------------------------------------------------
+        // ---- загрузка из сети ----------------------------------------------------------------------
 
         void StartDownload()
         {
@@ -383,7 +383,7 @@ namespace Vdac4Flasher
             downloadError = null;
             report.Reset();
             ShowPage(Welcome);
-            report.Log("==== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " GitHub " + Github.Repo);
+            report.Log("==== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + GitServer.Host + " " + GitServer.Repo);
             var th = new Thread(() => {
                 DownloadResult r = null;
                 string err = null;
@@ -790,7 +790,7 @@ namespace Vdac4Flasher
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (busy && MessageBox.Show(this, downloading ? Lang.T("Идёт загрузка с GitHub. Прервать и закрыть?", "Downloading from GitHub. Stop and close?")
+            if (busy && MessageBox.Show(this, downloading ? Lang.T("Идёт загрузка прошивок. Прервать и закрыть?", "Downloading the firmware. Stop and close?")
                                                           : Lang.T("Идёт прошивка. Прервать и закрыть?", "Flashing is in progress. Stop and close?"),
                                         Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) {
                 e.Cancel = true;

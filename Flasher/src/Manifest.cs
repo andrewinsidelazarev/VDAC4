@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Что программа берёт с GitHub и как пишет опись firmware.ini в папке firmware.
+// Что программа берёт из сети (с 26.12.2026 — с Git-сервера автора платы, прежде с GitHub; Download.cs) и как
+// пишет опись firmware.ini в папке firmware.
 //
 // Списка прошивок на GitHub нет (10.11.2026): опись, которую надо было обновлять при каждом пуше образов,
 // отставала от них — и программа отказывалась качать. Теперь пути образов в репозитории VDAC4 — здесь, в
-// программе; целость каждого скачанного файла сверяется с хэшем git того же коммита (API GitHub), версии
+// программе; целость каждого скачанного файла сверяется с хэшем git того же коммита (API сервера), версии
 // читаются из файлов репозитория того же коммита:
 //   ESP   — строка VERSION в firmware.sha256 (там же SHA-256 образа firmware.factory.bin);
 //   BL616 — последний #define FW_VERSION в Tang Nano 20k/BL616/app/main.c;
@@ -128,7 +129,7 @@ namespace Vdac4Flasher
         {
             var sb = new StringBuilder();
             sb.Append("; Прошивки VDAC4 для «Первой прошивки VDAC4»: что и куда записывать. Опись пишет сама программа, скачав\r\n");
-            sb.Append("; комплект с GitHub (" + Github.Repo + "): пути file/slotN — от папки firmware рядом с программой, repo — путь\r\n");
+            sb.Append("; комплект с " + GitServer.Host + " (" + GitServer.Repo + "): пути file/slotN — от папки firmware рядом с программой, repo — путь\r\n");
             sb.Append("; в репозитории. По суммам sha256 программа сверяет файлы перед прошивкой (у .fs — по байтам битстрима).\r\n\r\n");
             FirmwareEntry esp = ByRepo(entries, EspRepo), bl = ByRepo(entries, Bl616Repo), bl3921 = ByRepo(entries, Bl616Repo3921);
             sb.Append("[esp]\r\n");

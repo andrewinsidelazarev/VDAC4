@@ -6,7 +6,7 @@
 
 Прошивки
 --------
-При запуске программа сама скачивает свежие прошивки с GitHub (репозиторий andrewinsidelazarev/VDAC4)
+При запуске программа сама скачивает свежие прошивки с сервера git.andrew-lazarev.com (репозиторий andrewinsidelazarev/VDAC4)
 в папку firmware рядом с собой и сверяет каждый файл с git (хэш того же коммита). Нет интернета — можно прошить тем, что уже
 лежит в папке firmware (окно скажет, откуда эти файлы), или нажать «Скачать снова».
 
@@ -48,7 +48,7 @@ VDAC4 first flashing
 
 A Windows 10/11 program that writes the VDAC4 board firmware over USB: the ESP32-S3 Zero module, the
 BL616 of the Tang Nano 20K and the Tang FPGA flash. Nothing to install (no Python, ESP-IDF or Gowin).
-At start it downloads the current firmware from GitHub (andrewinsidelazarev/VDAC4) into the firmware
+At start it downloads the current firmware from git.andrew-lazarev.com (andrewinsidelazarev/VDAC4) into the firmware
 folder and checks every file against git (its hash in the same commit). Before writing, each step saves what it will erase into the Backup
 folder next to the program (see Backup\backup.txt), then erases (the whole ESP32-S3 flash, the BL616
 firmware partition, the checked FPGA slots), writes and verifies. In step 2 choose the Tang Nano 20K board

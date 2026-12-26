@@ -53,6 +53,15 @@ int main() {
       } else {
         std::cout << "fail" << std::endl;
       }
+    } else if (command == "dir") {
+      // содержимое файла — имя папки; ответ — оно же для запроса дерева Gitea (encodeGitTreeDir)
+      const std::string name(data.begin(), data.end());
+      char encoded[64];
+      if (zifi::encodeGitTreeDir(name.c_str(), encoded, sizeof(encoded))) {
+        std::cout << "ok " << encoded << std::endl;
+      } else {
+        std::cout << "fail" << std::endl;
+      }
     } else if (command == "tree") {
       static zifi::GitTreeEntry entries[64];
       size_t count = 0;

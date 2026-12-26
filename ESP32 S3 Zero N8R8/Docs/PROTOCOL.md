@@ -206,11 +206,15 @@ Commander Improved. Всю работу ведёт ESP; Z80 только отв�
 ESP останавливает FTP, SMB и прежний сеанс, требует подключённый Wi-Fi и
 запускает задачу; ответ `A5 [1]` означает, что задача идёт. Дальше без команд:
 
-1. `GET /repos/{repo}/git/ref/heads/{branch}` — коммит ветки;
-   `GET /repos/{repo}/git/trees/{commit}:{dir}?recursive=1` — список
-   (api.github.com, HTTPS, до 96 файлов, JSON до 64 КиБ; неполный или
-   испорченный ответ — отказ целиком, как и пути, различающиеся только
-   регистром: на FAT это один файл). Ответ 403/429 — `GitHub API limit`.
+1. `GET /api/v1/repos/{repo}/branches/{branch}` — коммит ветки (`commit.id`);
+   `GET /api/v1/repos/{repo}/git/trees/{commit}:{dir}?recursive=1` — список
+   (с 0.1.202 — Git-сервер автора платы `git.andrew-lazarev.com`, Gitea, где лежит
+   зеркало репозитория Wild Commander; `/` в `{dir}` — `%2F`. До 0.1.201 —
+   `api.github.com`: `/repos/{repo}/git/ref/heads/{branch}` и
+   `/repos/{repo}/git/trees/{commit}:{dir}?recursive=1`. HTTPS, до 96 файлов,
+   JSON до 64 КиБ; неполный или испорченный ответ — отказ целиком, как и пути,
+   различающиеся только регистром: на FAT это один файл). Ответ 403/429 —
+   `Git server refuses (HTTP N), retry later` (до 0.1.201 — `GitHub API limit`).
 2. Опись SD по каталогам из списка (`OPENDIR`/`READDIR`). Файлы, которых нет
    на GitHub, показываются только внутри каталогов WC (не в корне карты);
    не влезшие в таблицу отмечаются в итоге (`SD list cut`). Отказ `OPENDIR`
@@ -222,7 +226,8 @@ ESP останавливает FTP, SMB и прежний сеанс, требу
    без чтения. Каждая строка уходит событием сразу после сверки.
 
 `WCU_APPLY` (`26`): номера строк по байту. Для каждого файла, который можно
-обновить: скачать с `raw.githubusercontent.com/{repo}/{commit}/{dir}/{path}`
+обновить: скачать с `git.andrew-lazarev.com/{repo}/raw/commit/{commit}/{dir}/{path}`
+(до 0.1.201 — с `raw.githubusercontent.com/{repo}/{commit}/{dir}/{path}`)
 (до трёх раз, пока SHA не совпадёт) → создать недостающие каталоги (`STAT`,
 `MKDIR`) → записать во временный `WCUPD.TMP` того же каталога и прочитать
 обратно (до трёх раз, пока SHA не совпадёт) → заменить файл копией →

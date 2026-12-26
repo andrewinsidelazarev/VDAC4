@@ -71,7 +71,7 @@ enum Command : uint8_t {
   kVdiskWrite = 0x18,  // [lba LE32][данные 512]: только SD2 = карта Tang
   kVdiskMode = 0x19,   // [0 — том VFS, 1 — карта Tang посекторно]
   kVdiskReadN = 0x1E,  // (0.1.127) [lba LE32][секторов 1…255][режим] -> по сектору два кадра 0x9E
-  // Обновление всей платы VDAC4 с GitHub (плагин VDAC4 Online Update 2, VDAC4UPD.WMF; устройство —
+  // Обновление всей платы VDAC4 из сети (с 0.1.201 — с Git-сервера автора платы, прежде с GitHub; плагин VDAC4 Online Update 2, VDAC4UPD.WMF; устройство —
   // Network/Online Update/DESIGN.md): прошивки ESP и BL616, слоты flash ПЛИС, CORES на карте Tang,
   // плагины и модули ESP на карте Evo. START: [флаги] (бит 0 — и карта Evo); APPLY: номера строк
   // по байту; STOP; SYNC — список и последнее состояние заново. События — коды kEventWcuState и
@@ -87,7 +87,8 @@ enum Command : uint8_t {
   // Запись погоды для заставки WC: место из zifi.ini (country:, zip:),
   // payload пуст. Ответ kRespWeatherGet, формат в weather_parse.hpp.
   kWeatherGet = 0x24,
-  // Проверка и обновление Wild Commander по каталогу на GitHub (плагин
+  // Проверка и обновление Wild Commander по каталогу его репозитория (с 0.1.202 — зеркало на Git-сервере
+  // автора платы, прежде GitHub; плагин
   // VDAC4WCU.WMF). START: [repo]\0[ветка]\0[каталог]\0[защищённые пути]\0\0;
   // затем ESP сам читает SD через VFS-запросы и шлёт kEventWcuState/Entry.
   // APPLY: номера файлов по байту; STOP завершает сеанс.
@@ -203,13 +204,13 @@ enum Command : uint8_t {
   // Ход текущей передачи файла отдельной строкой. Идёт редко и с готовым
   // текстом, поэтому плагину не нужно ни считать байты, ни делить их.
   kEventSmbProgress = 0x64,
-  // [этап][проценты] автономной загрузки firmware.bin с GitHub.
+  // [этап][проценты] автономной загрузки firmware.bin с сервера обновлений.
   kEventOnlineUpdateProgress = 0x65,
   // Готовая ASCII-шкала уровня Wi-Fi для поля Status FTP/SMB-плагина. Отдельное
   // событие не вызывает SYS_INFO и не смешивается с его диагностическим текстом.
   kEventWifiSignal = 0x66,
   // Обновлятор WC: [этап][текущий LE16][всего LE16][процент][текст] и запись
-  // файла [номер][состояние][флаги][длина на SD LE24][длина на GitHub LE24]
+  // файла [номер][состояние][флаги][длина на SD LE24][длина на сервере LE24]
   // [путь]; путь длиннее события — его хвост. Формат — Docs/PROTOCOL.md.
   kEventWcuState = 0x67,
   kEventWcuEntry = 0x68,

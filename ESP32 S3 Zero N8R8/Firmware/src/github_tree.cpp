@@ -617,4 +617,28 @@ bool parseGitTree(const char* json, size_t length, GitTreeEntry* entries,
   return cursor.take('}') && cursor.atEnd() && haveTree && haveTruncated;
 }
 
+bool encodeGitTreeDir(const char* path, char* output, size_t capacity) {
+  if (path == nullptr || output == nullptr || capacity == 0) {
+    return false;
+  }
+  static const char kDigits[] = "0123456789ABCDEF";
+  size_t used = 0;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p != 0; ++p) {
+    const bool plain = (*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                       *p == '-' || *p == '_' || *p == '.' || *p == '~';
+    if (used + (plain ? 1 : 3) >= capacity) {
+      return false;
+    }
+    if (plain) {
+      output[used++] = static_cast<char>(*p);
+    } else {
+      output[used++] = '%';
+      output[used++] = kDigits[*p >> 4];
+      output[used++] = kDigits[*p & 0x0F];
+    }
+  }
+  output[used] = 0;
+  return true;
+}
+
 }  // namespace zifi

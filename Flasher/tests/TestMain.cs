@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Проверки «Первой прошивки VDAC4» на ПК: опись и версии по файлам репозитория, загрузка с GitHub (подменой —
+// Проверки «Первой прошивки VDAC4» на ПК: опись и версии по файлам репозитория, загрузка из сети (подменой —
 // без сети: API коммита, списки каталогов с хэшами git, raw), бэкап, стирание и прошивка ESP32-S3, BL616 и flash
 // ПЛИС на моделях устройств (Models.cs) настоящими образами из репозитория VDAC4; разбор .fs и шрифтов.
 // Ожидается «ВСЁ ВЕРНО».
 // Запуск: FlasherTests.exe [папка VDAC4]
 //         FlasherTests.exe --make-ini <папка VDAC4> <файл>  — опись комплекта выпуска по рабочей копии (build.ps1)
-//         FlasherTests.exe --online                         — скачать комплект с настоящего GitHub во временную папку
+//         FlasherTests.exe --online                         — скачать комплект с настоящего сервера во временную папку
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -29,14 +29,16 @@ namespace FlasherTests
         }
     }
 
-    /// <summary>Подмена GitHub из файлов репозитория на диске: API коммита, списки каталогов с хэшами git (как
-    /// отдаёт API: объекты с вложенным «_links») и raw.githubusercontent.com.</summary>
+    /// <summary>Подмена Git-сервера (Gitea) из файлов репозитория на диске: ответ о ветке, списки каталогов с
+    /// хэшами git (как отдаёт API: объекты с вложенным «_links» и с «last_commit_sha») и файлы по
+    /// /raw/commit/<номер>/ или, когда номера коммита нет, по /raw/branch/main/.</summary>
     class FakeGithub : IFetch
     {
         public const string Commit = "0123456789abcdef0123456789abcdef01234567";
         readonly string v4;
         public bool ApiDown;                       // API не отвечает вовсе: ни коммита, ни списков
-        public bool ListingDown;                   // коммит есть, списки каталогов — 403 (предел запросов)
+        public bool ListingDown;                   // коммит есть, списки каталогов — 403 (сервер не пускает)
+        public bool BadBranchAnswer;               // на вопрос о ветке сервер ответил не то (JSON без commit.id)
         public string CorruptRepo;                 // этот файл отдать испорченным
         public string WrongBlobRepo;               // у этого файла в списке каталога чужой хэш
         public string MissingRepo;                 // этого файла в коммите нет
@@ -57,15 +59,23 @@ namespace FlasherTests
         public byte[] Get(string url, string accept, Action<long, long> progress, Func<bool> cancelled)
         {
             Urls.Add(url);
-            if (url == Github.CommitUrl) {
-                if (ApiDown) throw new FlashException("GitHub ответил 403 на " + url);
-                if (accept != "application/vnd.github.sha") throw new ModelError("API: без Accept vnd.github.sha");
-                return Encoding.ASCII.GetBytes(Commit + "\n");
+            if (!url.StartsWith("https://" + GitServer.Host + "/")) throw new ModelError("чужой сервер: " + url);
+            if (url == GitServer.BranchUrl) {
+                if (ApiDown) throw new FlashException("сервер ответил 403 на " + url);
+                if (accept != "application/json") throw new ModelError("API: без Accept application/json");
+                if (BadBranchAnswer) return Encoding.UTF8.GetBytes("{\"message\":\"not found\",\"url\":\"x\"}");
+                // ответ Gitea о ветке: тот же набор ключей, что у настоящего сервера; чужие «id» рядом — нарочно
+                string person = "{\"name\":\"x\",\"email\":\"x@example.com\",\"username\":\"x\",\"id\":\"" + new string('c', 40) + "\"}";
+                return Encoding.UTF8.GetBytes("{\"name\":\"main\",\"id\":\"" + new string('d', 40) + "\",\"commit\":{\"author\":" + person +
+                    ",\"id\":\"" + Commit + "\",\"message\":\"x \\\"y\\\" {z}, [w]: \",\"url\":\"x\",\"committer\":" + person +
+                    ",\"verification\":{\"verified\":false,\"reason\":\"x\",\"signer\":null},\"timestamp\":\"2026-12-26T13:53:36+01:00\"," +
+                    "\"added\":null,\"removed\":null,\"modified\":null},\"protected\":false,\"required_approvals\":0," +
+                    "\"status_check_contexts\":[],\"user_can_push\":false,\"effective_branch_protection_name\":\"\"}\n");
             }
-            string api = "https://api.github.com/repos/" + Github.Repo + "/contents/";
+            string api = "https://" + GitServer.Host + "/api/v1/repos/" + GitServer.Repo + "/contents/";
             if (url.StartsWith(api)) {
-                if (ApiDown || ListingDown) throw new FlashException("GitHub ответил 403 на " + url);
-                if (accept != "application/vnd.github+json") throw new ModelError("API: без Accept vnd.github+json");
+                if (ApiDown || ListingDown) throw new FlashException("сервер ответил 403 на " + url);
+                if (accept != "application/json") throw new ModelError("API: без Accept application/json");
                 int q = url.IndexOf("?ref=");
                 if (q < 0 || url.Substring(q + 5) != Commit) throw new ModelError("список каталога не по коммиту: " + url);
                 string dir = Uri.UnescapeDataString(url.Substring(api.Length, q - api.Length));
@@ -74,22 +84,23 @@ namespace FlasherTests
                     string path = dir + "/" + Path.GetFileName(f);
                     byte[] blob = Blob(path);
                     if (blob == null) continue;
-                    string sha = path == WrongBlobRepo ? new string('0', 40) : Github.GitBlobSha1(blob);
+                    string sha = path == WrongBlobRepo ? new string('0', 40) : GitServer.GitBlobSha1(blob);
                     sb.Append("  {\"name\": \"" + Path.GetFileName(f) + "\", \"path\": \"" + path + "\", \"sha\": \"" + sha +
-                              "\", \"size\": " + blob.Length + ", \"type\": \"file\", \"_links\": {\"self\": \"x\", \"git\": " +
-                              "\"https://api.github.com/repos/x/git/blobs/" + new string('f', 40) + "\"}},\n");
+                              "\", \"last_commit_sha\": \"" + new string('9', 40) + "\", \"size\": " + blob.Length +
+                              ", \"type\": \"file\", \"encoding\": null, \"content\": null, \"_links\": {\"self\": \"x\", \"git\": " +
+                              "\"https://git.example/api/v1/repos/x/git/blobs/" + new string('f', 40) + "\"}},\n");
                 }
                 sb.Append("  {\"name\": \"sub\", \"path\": \"" + dir + "/sub\", \"sha\": \"" + new string('e', 40) + "\", \"type\": \"dir\"}\n]");
                 return Encoding.UTF8.GetBytes(sb.ToString());
             }
-            string prefix = "https://raw.githubusercontent.com/" + Github.Repo + "/";
+            string prefix = "https://" + GitServer.Host + "/" + GitServer.Repo + "/raw/";
             if (!url.StartsWith(prefix)) throw new ModelError("чужой адрес: " + url);
             string rest = url.Substring(prefix.Length);
-            string reference = ApiDown ? "refs/heads/main/" : Commit + "/";
+            string reference = ApiDown || BadBranchAnswer ? "branch/main/" : "commit/" + Commit + "/";
             if (!rest.StartsWith(reference)) throw new ModelError("не тот коммит: " + url);
             string p = Uri.UnescapeDataString(rest.Substring(reference.Length));
             byte[] data = Blob(p);
-            if (data == null) throw new FlashException("GitHub ответил 404 на " + url);
+            if (data == null) throw new FlashException("сервер ответил 404 на " + url);
             if (p == CorruptRepo) { data = (byte[])data.Clone(); data[data.Length / 2] ^= 1; }
             if (progress != null) { progress(data.Length / 2, data.Length); progress(data.Length, data.Length); }
             return data;
@@ -154,7 +165,7 @@ namespace FlasherTests
             return errors == 0 ? 0 : 1;
         }
 
-        /// <summary>Настоящий GitHub: образы ветки main во временную папку, как это делает программа.</summary>
+        /// <summary>Настоящий сервер: образы ветки main во временную папку, как это делает программа.</summary>
         static int Online()
         {
             string folder = Path.Combine(Environment.GetEnvironmentVariable("TEMP") ?? ".", "flasher_online", "firmware");
@@ -199,13 +210,37 @@ namespace FlasherTests
                   System.Text.RegularExpressions.Regex.IsMatch(vers.Get("tang", "version", ""), @"^\d+\.\d+ / \d+\.\d+ / \d+\.\d+ / \d+\.\d+$"),
                   "версии из репозитория: ESP " + vers.Get("esp", "version", "") + ", BL616 " + vers.Get("bl616", "version", "") +
                   ", ПЛИС " + vers.Get("tang", "version", ""));
-            Check(Github.GitBlobSha1(Encoding.ASCII.GetBytes("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a",
+            Check(GitServer.GitBlobSha1(Encoding.ASCII.GetBytes("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a",
                   "хэш git: «hello\\n» — ce01362… (как git hash-object)");
-            var listing = Github.ParseListing("[{\"name\":\"a b.fs\",\"path\":\"x\\/a b.fs\",\"sha\":\"" + new string('A', 40) +
+            var listing = GitServer.ParseListing("[{\"name\":\"a b.fs\",\"path\":\"x\\/a b.fs\",\"sha\":\"" + new string('A', 40) +
                                               "\",\"_links\":{\"sha\":\"" + new string('1', 40) + "\",\"path\":\"no\"}}," +
                                               "{\"_links\":{},\"sha\":\"" + new string('2', 40) + "\",\"path\":\"y\"}]");
             Check(listing.Count == 2 && listing["x/a b.fs"] == new string('a', 40) && listing["y"] == new string('2', 40),
                   "список каталога API: «path» и «sha» объекта, не вложенного «_links»; «\\/» в пути");
+            listing = GitServer.ParseListing("[{\"name\":\"a\",\"path\":\"x/a\",\"last_commit_sha\":\"" + new string('9', 40) +
+                                             "\",\"sha\":\"" + new string('3', 40) + "\",\"type\":\"file\",\"content\":null}]");
+            Check(listing.Count == 1 && listing["x/a"] == new string('3', 40),
+                  "список каталога Gitea: берётся «sha» файла, а не «last_commit_sha»");
+            // ответ сервера о ветке: commit.id, а не «id» рядом или глубже; скобки и запятые в тексте коммита не мешают
+            string id = new string('B', 40);
+            Check(GitServer.ParseBranchCommit("{\"name\":\"main\",\"id\":\"" + new string('1', 40) + "\",\"commit\":{\"author\":{\"id\":\"" +
+                      new string('2', 40) + "\"},\"message\":\"a {b}, \\\"id\\\":\\\"x\\\" [c]\",\"id\":\"" + id + "\",\"added\":null},\"protected\":false}") ==
+                  id.ToLowerInvariant(), "ответ о ветке: номер коммита — commit.id");
+            Check(GitServer.ParseBranchCommit("{\"commit\":{\"id\":\"" + id + "\"}}") == id.ToLowerInvariant() &&
+                  GitServer.ParseBranchCommit(" {\"x\":[1,{\"commit\":{\"id\":\"" + id + "\"}}],\"commit\": { \"id\" : \"" + id + "\" } }") == id.ToLowerInvariant(),
+                  "ответ о ветке: «commit» последним ключом, с пробелами");
+            Check(GitServer.ParseBranchCommit("{\"message\":\"not found\",\"url\":\"x\"}") == "" &&
+                  GitServer.ParseBranchCommit("404 page not found") == "" && GitServer.ParseBranchCommit("") == "" &&
+                  GitServer.ParseBranchCommit("[{\"commit\":{\"id\":\"" + id + "\"}}]") == "" &&
+                  GitServer.ParseBranchCommit("{\"commit\":{\"id\":\"" + id.Substring(1) + "\"}}") == "" &&
+                  GitServer.ParseBranchCommit("{\"commit\":{\"sha\":\"" + id + "\"}}") == "" &&
+                  GitServer.ParseBranchCommit("{\"commit\":\"" + id + "\"}") == "" &&
+                  GitServer.ParseBranchCommit("{\"ref\":\"refs/heads/main\",\"object\":{\"sha\":\"" + id + "\",\"type\":\"commit\"}}") == "",
+                  "ответ о ветке не тот (ошибка, список, короткий номер, ответ GitHub) — номера нет");
+            Check(GitServer.RawUrl(new string('a', 40), "A b/c.bin") == "https://git.andrew-lazarev.com/andrewinsidelazarev/VDAC4/raw/commit/" +
+                      new string('a', 40) + "/A%20b/c.bin" &&
+                  GitServer.RawUrl("", "A b/c.bin") == "https://git.andrew-lazarev.com/andrewinsidelazarev/VDAC4/raw/branch/main/A%20b/c.bin",
+                  "адрес файла: с коммита — /raw/commit/<номер>/, без номера — /raw/branch/main/");
 
             // комплект из настоящих файлов
             string folder = Path.Combine(tmp, "firmware");
@@ -303,11 +338,11 @@ namespace FlasherTests
             return font;
         }
 
-        // ---- загрузка с GitHub ---------------------------------------------------------------------------
+        // ---- загрузка из сети ----------------------------------------------------------------------------
 
         static void TestDownload()
         {
-            Console.WriteLine("== загрузка с GitHub (подмена: файлы репозитория, текст — с LF, как в git; описи на GitHub нет)");
+            Console.WriteLine("== загрузка с Git-сервера (подмена: файлы репозитория, текст — с LF, как в git; описи на сервере нет)");
             string folder = Path.Combine(tmp, "dl", "firmware");
             Directory.CreateDirectory(Path.Combine(folder, "tang"));
             byte[] oldFont = MakeFont(0x200000);
@@ -325,7 +360,12 @@ namespace FlasherTests
             Check(gh.Urls.Skip(1).All(u => u.Contains("/" + FakeGithub.Commit + "/") || u.EndsWith("?ref=" + FakeGithub.Commit)),
                   "списки каталогов, версии и образы — по номеру коммита, не по ветке");
             Check(gh.Urls.Count(u => u.Contains("/contents/")) == 3, "три списка каталогов (ESP, BL616, ПЛИС)");
-            Check(!gh.Urls.Any(u => u.Contains("Flasher/")), "описи с GitHub не берётся");
+            Check(!gh.Urls.Any(u => u.Contains("Flasher/")), "описи с сервера не берётся");
+            Check(gh.Urls[0] == "https://git.andrew-lazarev.com/api/v1/repos/andrewinsidelazarev/VDAC4/branches/main" &&
+                  gh.Urls.All(u => u.StartsWith("https://git.andrew-lazarev.com/") && !u.ToLowerInvariant().Contains("github")),
+                  "все запросы — Git-серверу автора: первый — о ветке; GitHub не спрашивается");
+            Check(gh.Urls.Count(u => u.Contains("/raw/commit/" + FakeGithub.Commit + "/")) == 8 + 3,
+                  "образы и три файла версий — по /raw/commit/<номер>/");
             Check(gh.Urls.Any(u => u.Contains("ESP32%20S3%20Zero%20N8R8/Firmware/firmware/vdac4/firmware.factory.bin")), "пробелы в пути — %20");
             Check(set.Problems.Count == 0 && set.Esp != null && set.Bl616 != null && set.Bl616For3921 != null && set.Tang.Count == 4 &&
                   set.Fonts.Count == 1,
@@ -335,7 +375,7 @@ namespace FlasherTests
             Check(set.Commit == FakeGithub.Commit && set.Downloaded.Length > 0, "в описи отмечено, откуда и когда скачано");
             Check(File.ReadAllBytes(Path.Combine(folder, @"tang\romfonts.bin")).SequenceEqual(
                       File.ReadAllBytes(Path.Combine(v4, @"Tang Nano 20k\Firmware\firmware\romfonts.bin"))),
-                  "шрифты с GitHub заменили прежний файл (у него был флаг «только чтение»)");
+                  "шрифты с сервера заменили прежний файл (у него был флаг «только чтение»)");
             Check(!Directory.Exists(folder + ".download"), "временная папка убрана");
             Check(r.LastPercent == 100, "ход загрузки до 100 %");
 
@@ -343,24 +383,24 @@ namespace FlasherTests
             string iniBefore = File.ReadAllText(Path.Combine(folder, "firmware.ini"));
             byte[] blBefore = File.ReadAllBytes(Path.Combine(folder, @"bl616\vdac4_copro_bl616.bin"));
             gh = new FakeGithub(v4) { CorruptRepo = Manifest.SlotRepo[3] };
-            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с git", "испорченный образ с GitHub");
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с git", "испорченный образ с сервера");
             Check(File.ReadAllText(Path.Combine(folder, "firmware.ini")) == iniBefore &&
                   File.ReadAllBytes(Path.Combine(folder, @"bl616\vdac4_copro_bl616.bin")).SequenceEqual(blBefore) &&
                   !Directory.Exists(folder + ".download"), "после ошибки прежний комплект цел");
             gh = new FakeGithub(v4) { WrongBlobRepo = Manifest.Bl616Repo };
             Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с git", "хэш git в списке другой");
             gh = new FakeGithub(v4) { MissingRepo = Manifest.SlotRepo[1] };
-            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "образа нет в коммите");
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на сервере нет файла", "образа нет в коммите");
             gh = new FakeGithub(v4) { CorruptRepo = Manifest.FontsRepo };
-            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с git", "испорченные шрифты с GitHub");
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "не совпадает с git", "испорченные шрифты с сервера");
             gh = new FakeGithub(v4) { MissingRepo = Manifest.Bl616Repo3921 };
-            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "образа BL616 3921 нет в коммите");
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на сервере нет файла", "образа BL616 3921 нет в коммите");
             gh = new FakeGithub(v4) { MissingRepo = Manifest.SlotRepo[4] };
-            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "ядра ОС нет в коммите");
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на сервере нет файла", "ядра ОС нет в коммите");
             gh = new FakeGithub(v4) { MissingRepo = Manifest.FontsRepo };
-            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на GitHub нет файла", "шрифтов нет в коммите");
+            Throws(() => Downloader.Download(gh, folder, new ConsoleReport { Quiet = true }), "на сервере нет файла", "шрифтов нет в коммите");
 
-            // списки каталогов не пришли (предел запросов API): SHA-256 ESP по firmware.sha256 и форматы
+            // списки каталогов не пришли (сервер не пустил): SHA-256 ESP по firmware.sha256 и форматы
             gh = new FakeGithub(v4) { ListingDown = true };
             r = new ConsoleReport { Quiet = true };
             res = Downloader.Download(gh, folder, r);
@@ -373,9 +413,16 @@ namespace FlasherTests
             // API не ответил вовсе — качается ветка
             gh = new FakeGithub(v4) { ApiDown = true };
             res = Downloader.Download(gh, folder, new ConsoleReport { Quiet = true });
-            Check(res.Commit == "" && !res.GitChecked && gh.Urls.Skip(1).All(u => u.Contains("/refs/heads/main/")) &&
+            Check(res.Commit == "" && !res.GitChecked && gh.Urls.Skip(1).All(u => u.Contains("/raw/branch/main/")) &&
                   FirmwareSet.Load(folder).Commit == "refs/heads/main" && FirmwareSet.Load(folder).Problems.Count == 0,
-                  "без API — с ветки main, комплект без замечаний");
+                  "без API — с ветки main (/raw/branch/main/), комплект без замечаний");
+            // сервер ответил о ветке не то (нет commit.id) — тоже ветка, с записью в журнал
+            gh = new FakeGithub(v4) { BadBranchAnswer = true };
+            r = new ConsoleReport { Quiet = true };
+            res = Downloader.Download(gh, folder, r);
+            Check(res.Commit == "" && !res.GitChecked && res.Files == 8 && gh.Urls.Skip(1).All(u => u.Contains("/raw/branch/main/")) &&
+                  r.Lines.Any(l => l.Contains("ответ сервера о ветке не разобран")),
+                  "ответ о ветке не разобран — с ветки main, в журнале причина");
         }
 
         static void TestBackupFiles()

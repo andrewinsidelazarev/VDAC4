@@ -7,7 +7,8 @@ namespace zifi {
 
 class VfsBridge;
 
-// Проверка и обновление Wild Commander с GitHub (плагин WC Update): команды
+// Проверка и обновление Wild Commander из сети (с 0.1.202 — с Git-сервера автора платы, прежде с GitHub;
+// плагин WC Update): команды
 // WCU_START/APPLY/STOP/SYNC. Своя задача ядра 0 пишет на карту Evo через мост
 // VFS — монопольно, поэтому перед FTP и SMB она останавливается, а при старте
 // останавливает их сама.

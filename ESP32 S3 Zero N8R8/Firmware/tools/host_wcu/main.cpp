@@ -2,8 +2,8 @@
 //
 // НАСТОЯЩИЕ WcUpdater, VfsBridge, VfsClient и двоичный протокол — те же файлы,
 // что в прошивке. Подменены только края: вместо Z80 за каналом стоит эмулятор
-// Wild Commander поверх папки SD (tools/host_smb/z80_sim), вместо GitHub —
-// папка, в которой лежат ответы API (_ref.json, _tree.json) и сами файлы.
+// Wild Commander поверх папки SD (tools/host_smb/z80_sim), вместо Git-сервера (с 0.1.202 — Gitea автора
+// платы, прежде GitHub) — папка, в которой лежат ответы API (_ref.json, _tree.json) и сами файлы.
 //
 // host_wcu.exe <sd> <github> <repo> <ветка> <каталог> <режим> [защищённые...]
 //   режим check — только проверка; apply — проверить и обновить всё, что
@@ -34,6 +34,7 @@
 
 #include "zifi/z80_transport.hpp"
 #include "host_serial_link.hpp"
+#include "zifi/board.hpp"
 #include "zifi/vfs_bridge.hpp"
 #include "zifi/wc_updater.hpp"
 
@@ -120,21 +121,37 @@ class FolderFetcher : public zifi::WcFetcher {
     printLine(std::string("HTTP ") + host + " " + path);
     length = 0;
     std::string file;
-    if (std::strcmp(host, "api.github.com") == 0) {
-      if (std::strstr(path, "/git/ref/heads/") != nullptr) {
+    // Форма запросов — Gitea (0.1.202): API — пути /api/v1/..., остальные пути того же сервера — файлы.
+    // Другой сервер или запрос старого вида (GitHub) стенду не знаком: 404, как ответил бы сервер.
+    const bool known = std::strcmp(host, ZIFI_UPDATE_HOST) == 0;
+    if (known && std::strncmp(path, "/api/v1/", 8) == 0) {
+      if (std::strstr(path, "/branches/") != nullptr) {
         file = root_ + "/_ref.json";
       } else if (std::strstr(path, "/git/trees/") != nullptr) {
-        file = root_ + "/_tree.json";
+        // «{коммит}:{каталог}» — одна часть пути URL: '/' внутри каталога должен идти как %2F
+        const char* colon = std::strchr(std::strstr(path, "/git/trees/"), ':');
+        bool plainSlash = colon == nullptr;
+        for (const char* p = colon == nullptr ? "" : colon + 1; *p != 0 && *p != '?'; ++p) {
+          plainSlash = plainSlash || *p == '/';
+        }
+        if (!plainSlash) {
+          file = root_ + "/_tree.json";
+        }
       }
-    } else if (std::strcmp(host, "raw.githubusercontent.com") == 0) {
-      // /<владелец>/<репозиторий>/<коммит>/<каталог и путь>
+    } else if (known) {
+      // /<владелец>/<репозиторий>/raw/commit/<коммит>/<каталог и путь>
       const std::string text(path);
       size_t slash = 0;
-      for (int part = 0; part < 4 && slash != std::string::npos; ++part) {
+      for (int part = 0; part < 3 && slash != std::string::npos; ++part) {
         slash = text.find('/', slash + (part == 0 ? 0 : 1));
       }
-      if (slash != std::string::npos) {
-        file = root_ + "/" + decodePercent(text.substr(slash + 1));
+      static const char kRaw[] = "/raw/commit/";
+      const size_t rawLength = sizeof(kRaw) - 1;
+      if (slash != std::string::npos && text.compare(slash, rawLength, kRaw) == 0) {
+        const size_t after = text.find('/', slash + rawLength);     // конец номера коммита
+        if (after != std::string::npos) {
+          file = root_ + "/" + decodePercent(text.substr(after + 1));
+        }
       }
     }
     std::FILE* input = nullptr;

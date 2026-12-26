@@ -26,6 +26,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXE = ROOT / '.test-build' / 'host_wcu' / 'host_wcu.exe'
 REPO = 'owner/Wild-Commander-Improved'
+# Сервер обновлений (0.1.202, board.hpp: ZIFI_UPDATE_HOST)
+HOST = 'git.andrew-lazarev.com'
 COMMIT = '5dc0a43681f114f75f6a01b0bb0065bf46e09b36'
 
 SAME, DIFFERENT, NEW, LOCAL_ONLY = 1, 2, 3, 4
@@ -62,7 +64,7 @@ class Stand:
         target.write_bytes(data)
 
     def publish(self) -> None:
-        """Ответы API — как у GitHub: ссылка на ветку и рекурсивное дерево."""
+        """Ответы API — как у Gitea (0.1.202): ответ о ветке и рекурсивное дерево каталога."""
         root = self.github / 'exe'
         tree = []
         for item in sorted(root.rglob('*')):
@@ -76,14 +78,21 @@ class Stand:
                 tree.append({'path': relative, 'mode': '100644', 'type': 'blob',
                              'sha': git_sha(data), 'size': len(data),
                              'url': 'https://api.github.com/x'})
+        person = {'name': 'x', 'email': 'x@example.com', 'username': 'x'}
         (self.github / '_ref.json').write_text(json.dumps({
-            'ref': 'refs/heads/main', 'node_id': 'X',
-            'url': 'https://api.github.com/x',
-            'object': {'sha': COMMIT, 'type': 'commit',
-                       'url': 'https://api.github.com/x'}}), encoding='utf-8')
+            'name': 'main',
+            'commit': {'id': COMMIT, 'message': 'x "y" {z}', 'url': 'https://git.example/x',
+                       'author': person, 'committer': person,
+                       'verification': {'verified': False, 'reason': 'x', 'signature': '',
+                                        'signer': None, 'payload': ''},
+                       'timestamp': '2026-12-26T13:53:36+01:00',
+                       'added': None, 'removed': None, 'modified': None},
+            'protected': False, 'required_approvals': 0, 'enable_status_check': False,
+            'status_check_contexts': [], 'user_can_push': False, 'user_can_merge': False,
+            'effective_branch_protection_name': ''}), encoding='utf-8')
         (self.github / '_tree.json').write_text(json.dumps(
-            {'sha': 'f' * 40, 'url': 'https://api.github.com/x', 'tree': tree,
-             'truncated': False}, indent=2), encoding='utf-8')
+            {'sha': 'f' * 40, 'url': 'https://git.example/x', 'tree': tree,
+             'truncated': False, 'page': 1, 'total_count': len(tree)}, indent=2), encoding='utf-8')
 
     def run(self, mode: str, environment: dict | None = None) -> 'Run':
         env = dict(os.environ)
@@ -797,7 +806,34 @@ class WcUpdateHostTest(unittest.TestCase):
         self.assertEqual(run.code, 0, run.output)
         self.assertEqual(run.status('boot.$C'), SAME)
         self.assertEqual(run.status('WC/A.WMF'), SAME)
-        self.assertIn('All files match GitHub 5dc0a43', run.states[-1][4])
+        self.assertIn('All files match Git 5dc0a43', run.states[-1][4])
+        # 0.1.202: вопросы — Git-серверу автора в форме Gitea; серверы GitHub не спрашиваются
+        http = [line for line in run.output.splitlines() if line.startswith('HTTP ')]
+        self.assertEqual(http, [
+            f'HTTP {HOST} /api/v1/repos/{REPO}/branches/main',
+            f'HTTP {HOST} /api/v1/repos/{REPO}/git/trees/{COMMIT}:exe?recursive=1'])
+        self.assertNotIn('github', run.output.lower())
+
+    def test_files_come_from_the_git_server(self) -> None:
+        """Файл берётся по /{репозиторий}/raw/commit/{коммит}/{каталог}/{путь} с того же сервера."""
+        self.scenario()
+        run = self.stand.run('apply')
+        self.assertEqual(run.code, 0, run.output)
+        http = [line for line in run.output.splitlines() if line.startswith('HTTP ')]
+        files = [line for line in http if '/api/v1/' not in line]
+        self.assertTrue(files, run.output)
+        self.assertTrue(all(line.startswith(f'HTTP {HOST} /{REPO}/raw/commit/{COMMIT}/exe/')
+                            for line in files), files)
+
+    def test_long_list_is_refused(self) -> None:
+        """"truncated":true (у Gitea — в дереве больше 1000 записей) — отказ: неполный список не эталон."""
+        self.scenario()
+        tree = json.loads((self.stand.github / '_tree.json').read_text(encoding='utf-8'))
+        tree['truncated'] = True
+        (self.stand.github / '_tree.json').write_text(json.dumps(tree), encoding='utf-8')
+        run = self.stand.run('check')
+        self.assertEqual(run.code, 1, run.output)
+        self.assertIn('Git list: bad or too long', run.states[-1][4])
 
     def test_github_error_is_reported(self) -> None:
         self.scenario()

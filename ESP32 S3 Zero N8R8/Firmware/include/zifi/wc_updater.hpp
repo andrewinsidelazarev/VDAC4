@@ -39,7 +39,7 @@ enum class WcStatus : uint8_t {
 
 // Этап в событии kEventWcuState.
 enum class WcPhase : uint8_t {
-  kGithub = 1,  // чтение списка с GitHub
+  kGithub = 1,  // чтение списка с Git-сервера (имя — с времён GitHub)
   kLocal = 2,   // опись каталогов на SD
   kCheck = 3,   // SHA файлов на SD, current/total
   kReady = 4,   // список готов, ждём команды; current — к обновлению
@@ -64,6 +64,9 @@ struct WcFile {
   char reason[40];
 };
 
+// Откуда: до 0.1.201 — с GitHub, с 0.1.202 — с Git-сервера автора платы (Gitea, ZIFI_UPDATE_HOST в
+// board.hpp), где лежит зеркало того же репозитория. Сам способ тот же; слово «GitHub» ниже — про
+// репозиторий-эталон, где бы ни лежала его копия.
 // Проверка и восстановление Wild Commander по каталогу exe/ на GitHub —
 // аналог sfc /scannow. Эталон — SHA-1 git-объектов из GitHub API; каждый файл
 // на SD читается целиком и хэшируется тем же способом. Обновление: скачать,

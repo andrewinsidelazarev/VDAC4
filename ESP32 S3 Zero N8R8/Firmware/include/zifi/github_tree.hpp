@@ -44,6 +44,12 @@ bool parseGitTree(const char* json, size_t length, GitTreeEntry* entries,
 using GitTreeFilter = bool (*)(void* context, const char* path,
                                bool directory);
 
+// Папка для запроса дерева у Gitea (0.1.201; общая для обновления платы и WC Update — 0.1.202): пробел,
+// '/' и всё, кроме букв, цифр и «-_.~», — как %XX. У Gitea «{коммит}:{папка}» — одна часть пути URL, и '/'
+// внутри папки должен идти как %2F: с '/' как есть сервер отвечает 404 «page not found» (проверено на
+// сервере 26.12.2026; GitHub принимал '/' как есть). false — результат не поместился в output.
+bool encodeGitTreeDir(const char* path, char* output, size_t capacity);
+
 // То же с отбором. Ненужные записи пропускаются, не занимая таблицы, и их
 // пути и SHA не проверяются: странное имя в чужой части репозитория не
 // должно ломать эталон. Синтаксис JSON проверяется весь, а отобранные

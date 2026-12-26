@@ -25,7 +25,7 @@
         dd 0                          ; инструмент меню, не привязанный к выбранному файлу
 
 .plugin_name
-        db "VDAC4 WC Update v1.1"
+        db "VDAC4 WC Update v1.2"
         ds 32-($-.plugin_name),' '
         db #03                        ; запуск из меню плагинов
         ds 6

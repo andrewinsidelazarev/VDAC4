@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "zifi/board.hpp"
 #include "zifi/protocol.hpp"
 
 #if defined(ESP_PLATFORM)
@@ -23,8 +24,14 @@ namespace {
 constexpr uint32_t kVfsNormalWaitMs = 15000;
 constexpr uint32_t kVfsMutateWaitMs = 70000;
 constexpr uint32_t kVfsCloseWaitMs = 190000;
-constexpr const char* kApiHost = "api.github.com";
-constexpr const char* kRawHost = "raw.githubusercontent.com";
+// Сервер, с которого берётся Wild Commander, — тот же, что у обновления платы (board.hpp,
+// ZIFI_UPDATE_HOST): с 0.1.202 это Git-сервер автора платы (Gitea), где лежит зеркало репозитория
+// Wild Commander с GitHub. До 0.1.201 это были api.github.com и raw.githubusercontent.com; без входа
+// GitHub отвечает на 60 запросов API в час с одного адреса, и обновление упиралось в лимит. И список,
+// и файлы отдаёт один сервер; запрос API загрузчик узнаёт по началу пути /api/v1/ (NetWcFetcher::get).
+// Чем запросы Gitea отличаются от GitHub — у github_tree.hpp.
+constexpr const char* kApiHost = ZIFI_UPDATE_HOST;
+constexpr const char* kRawHost = ZIFI_UPDATE_HOST;
 constexpr const char* kLeftoverReason = "CHKDSK: old WCUPD.* in folder";
 
 void* allocateLarge(size_t bytes) {
@@ -392,11 +399,11 @@ bool WcUpdater::sendReady() {
   }
   if (pending == 0) {
     return sendState(WcPhase::kReady, 0, static_cast<uint16_t>(fileCount_),
-                     "All files match GitHub %.7s%s", commit_, cut);
+                     "All files match Git %.7s%s", commit_, cut);
   }
   return sendState(WcPhase::kReady, static_cast<uint16_t>(pending),
                    static_cast<uint16_t>(fileCount_),
-                   "%u to update from GitHub %.7s%s",
+                   "%u to update from Git %.7s%s",
                    static_cast<unsigned>(pending), commit_, cut);
 }
 
@@ -638,7 +645,7 @@ bool WcUpdater::quietVfs(VfsOperation operation, const char* path,
 }
 
 bool WcUpdater::fetchRemote() {
-  if (!sendState(WcPhase::kGithub, 0, 0, "GitHub: %s", repo_)) {
+  if (!sendState(WcPhase::kGithub, 0, 0, "Git: %s", repo_)) {
     return false;
   }
   auto* json = static_cast<uint8_t*>(allocateLarge(kMaxJson + 1));
@@ -647,7 +654,7 @@ bool WcUpdater::fetchRemote() {
   bool ok = false;
   do {
     if (json == nullptr || entries == nullptr) {
-      fail("no memory for GitHub list");
+      fail("no memory for Git list");
       break;
     }
     char path[256];
@@ -655,53 +662,60 @@ bool WcUpdater::fetchRemote() {
     size_t length = 0;
     uint16_t status = 0;
     char why[64] = {};
-    snprintf(path, sizeof(path), "/repos/%s/git/ref/heads/%s", repo_, branch_);
+    // на каком коммите ветка: у Gitea это ответ о самой ветке, поле commit.id
+    snprintf(path, sizeof(path), "/api/v1/repos/%s/branches/%s", repo_, branch_);
     if (!fetcher_.get(kApiHost, path, json, kMaxJson, length, status, why,
                       sizeof(why))) {
-      fail("GitHub: %s", why[0] != 0 ? why : "no answer");
+      fail("Git: %s", why[0] != 0 ? why : "no answer");
       break;
     }
     if (status == 403 || status == 429) {
-      fail("GitHub API limit, retry later");
+      // 403 и 429 — сервер не пускает (у GitHub так выглядел лимит запросов в час)
+      fail("Git server refuses (HTTP %u), retry later", static_cast<unsigned>(status));
       break;
     }
     if (status != 200) {
-      fail("GitHub branch: HTTP %u", static_cast<unsigned>(status));
+      fail("Git branch: HTTP %u", static_cast<unsigned>(status));
       break;
     }
     json[length] = 0;
-    if (!parseGitRefCommit(reinterpret_cast<const char*>(json), length,
-                           commit_)) {
-      fail("GitHub branch: bad answer");
+    if (!parseGitBranchCommit(reinterpret_cast<const char*>(json), length,
+                              commit_)) {
+      fail("Git branch: bad answer");
       break;
     }
-    if (!urlEncodePath(directory_, encoded, sizeof(encoded))) {
+    // дерево каталога: «{коммит}:{каталог}» — одна часть пути, '/' в каталоге идёт как %2F
+    if (!encodeGitTreeDir(directory_, encoded, sizeof(encoded))) {
       fail("bad directory");
       break;
     }
-    snprintf(path, sizeof(path), "/repos/%s/git/trees/%s:%s?recursive=1",
+    snprintf(path, sizeof(path), "/api/v1/repos/%s/git/trees/%s:%s?recursive=1",
              repo_, commit_, encoded);
-    if (!sendState(WcPhase::kGithub, 0, 0, "GitHub: %.7s %s", commit_,
+    if (!sendState(WcPhase::kGithub, 0, 0, "Git: %.7s %s", commit_,
                    directory_) ||
         !fetcher_.get(kApiHost, path, json, kMaxJson, length, status, why,
                       sizeof(why))) {
-      fail("GitHub: %s", why[0] != 0 ? why : "no answer");
+      fail("Git: %s", why[0] != 0 ? why : "no answer");
       break;
     }
     if (status == 403 || status == 429) {
-      fail("GitHub API limit, retry later");
+      // 403 и 429 — сервер не пускает (у GitHub так выглядел лимит запросов в час)
+      fail("Git server refuses (HTTP %u), retry later", static_cast<unsigned>(status));
       break;
     }
     if (status != 200) {
-      fail("GitHub list: HTTP %u", static_cast<unsigned>(status));
+      fail("Git list: HTTP %u", static_cast<unsigned>(status));
       break;
     }
     size_t count = 0;
     bool truncated = true;
+    // "truncated":true у Gitea — в дереве больше 1000 записей и это только первая страница. В таблицу
+    // всё равно входит kMaxFiles + kMaxDirectories записей, так что следующие страницы не читаются:
+    // такой список — отказ, как и прежде (в каталоге exe 26.12.2026 — 43 записи).
     if (!parseGitTree(reinterpret_cast<const char*>(json), length, entries,
                       kMaxFiles + kMaxDirectories, count, truncated) ||
         truncated) {
-      fail("GitHub list: bad or too long");
+      fail("Git list: bad or too long");
       break;
     }
     fileCount_ = 0;
@@ -733,7 +747,7 @@ bool WcUpdater::fetchRemote() {
       target.status = WcStatus::kUnknown;
     }
     if (!fits) {
-      fail("GitHub list: too many files");
+      fail("Git list: too many files");
       break;
     }
     // FAT не различает регистр: два пути GitHub, одинаковые без учёта
@@ -760,7 +774,7 @@ bool WcUpdater::fetchRemote() {
       }
     }
     if (!unique) {
-      fail("GitHub list: names differ only in case");
+      fail("Git list: names differ only in case");
       break;
     }
     // Служебные имена обновлятора в эталоне недопустимы: копия файла
@@ -777,7 +791,7 @@ bool WcUpdater::fetchRemote() {
       reserved = equalNoCase(name, kTempName) || equalNoCase(name, kAsideName);
     }
     if (reserved) {
-      fail("GitHub list: reserved name %s", kTempName);
+      fail("Git list: reserved name %s", kTempName);
       break;
     }
     ok = true;
@@ -1080,13 +1094,15 @@ bool WcUpdater::check() {
 bool WcUpdater::download(const WcFile& file, uint8_t* buffer) {
   char encoded[GitTreeEntry::kPathSize * 3];
   char directory[sizeof(directory_) * 3];
-  char path[sizeof(encoded) + sizeof(directory) + 160];
+  char path[sizeof(encoded) + sizeof(directory) + 176];
   if (!urlEncodePath(file.path, encoded, sizeof(encoded)) ||
       !urlEncodePath(directory_, directory, sizeof(directory))) {
     snprintf(error_, sizeof(error_), "path too long");
     return false;
   }
-  snprintf(path, sizeof(path), "/%s/%s/%s/%s", repo_, commit_, directory,
+  // файл коммита Gitea отдаёт по /{репозиторий}/raw/commit/{коммит}/{путь} (у GitHub было
+  // /{репозиторий}/{коммит}/{путь} на raw.githubusercontent.com)
+  snprintf(path, sizeof(path), "/%s/raw/commit/%s/%s/%s", repo_, commit_, directory,
            encoded);
   for (unsigned attempt = 1; attempt <= kDownloadAttempts; ++attempt) {
     if (stop_) {

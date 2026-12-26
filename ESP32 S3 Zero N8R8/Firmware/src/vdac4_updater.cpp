@@ -148,30 +148,6 @@ constexpr const char* kTreeDirs[] = {
     "Tang Nano 20k/Cores/VIDEO/esp/dist",
 };
 
-// Папка для запроса дерева: пробел, '/' и прочее — %XX. У Gitea «{коммит}:{папка}» — одна часть
-// пути URL, и '/' внутри неё должен идти как %2F: с '/' как есть сервер отвечает 404 «page not found»
-// (проверено на сервере 26.12.2026). GitHub принимал '/' как есть.
-bool encodeTreeDir(const char* path, char* output, size_t capacity) {
-  static const char kDigits[] = "0123456789ABCDEF";
-  size_t used = 0;
-  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p != 0; ++p) {
-    const bool plain = (*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-                       *p == '-' || *p == '_' || *p == '.' || *p == '~';
-    if (used + (plain ? 1 : 3) >= capacity) {
-      return false;
-    }
-    if (plain) {
-      output[used++] = static_cast<char>(*p);
-    } else {
-      output[used++] = '%';
-      output[used++] = kDigits[*p >> 4];
-      output[used++] = kDigits[*p & 0x0F];
-    }
-  }
-  output[used] = 0;
-  return true;
-}
-
 // Папки в этом коммите нет. Gitea отвечает на запрос её дерева кодом 400 и телом
 // {"message":"sha not found [<коммит>:<папка>]",...} (проверено на сервере 26.12.2026; GitHub отвечал
 // 404). Примета — слова «sha not found» в теле: сам по себе код 400 или 404 может значить и другое
@@ -696,7 +672,7 @@ bool Vdac4Updater::fetchTree() {
   treeCount_ = 0;
   for (const char* dir : kTreeDirs) {
     char encoded[128];
-    if (!encodeTreeDir(dir, encoded, sizeof(encoded))) {
+    if (!encodeGitTreeDir(dir, encoded, sizeof(encoded))) {
       fail("Git tree: folder name too long");
       return false;
     }

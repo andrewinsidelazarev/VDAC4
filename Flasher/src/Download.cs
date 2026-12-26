@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// Прошивки — с GitHub перед прошивкой: образы ESP, BL616, слотов ПЛИС и шрифтов FT812 из репозитория VDAC4 (ветка main) по путям,
+// Прошивки — из сети перед прошивкой: образы ESP, BL616, слотов ПЛИС и шрифтов FT812 из репозитория VDAC4 (ветка main) по путям,
 // которые знает программа (Manifest). Всё качается с одного коммита: номер последнего коммита ветки даёт API
-// GitHub, файлы идут с raw.githubusercontent.com по этому номеру — образы и версии не разойдутся, даже если кто-то
-// запушит посреди загрузки.
-// Целость: у каждого образа — хэш git того же коммита (API GitHub, список файлов каталога: «sha» — SHA-1 от
+// сервера, файлы идут по этому номеру — образы и версии не разойдутся, даже если кто-то запушит посреди
+// загрузки.
+// Откуда. До 26.12.2026 — с GitHub (api.github.com и raw.githubusercontent.com). Без входа GitHub отвечает на 60
+// запросов API в час с одного адреса, и загрузка упиралась в этот предел. Теперь — с Git-сервера автора платы
+// (GitServer.Host): на нём стоит Gitea, а репозиторий VDAC4 — зеркало репозитория GitHub, сервер сам забирает
+// из него новые коммиты. Предела запросов у него нет. Запросы у Gitea свои: номер коммита — в ответе о ветке
+// (JSON, поле commit.id), файл коммита — по пути /<репозиторий>/raw/commit/<номер>/<путь>; список каталога — тот
+// же, что у GitHub.
+// Целость: у каждого образа — хэш git того же коммита (API сервера, список файлов каталога: «sha» — SHA-1 от
 // «blob <длина>\0» + байты); скачанные байты дают тот же хэш, или файл не берётся. Образ ESP ещё и сверяется с
 // SHA-256 из firmware.sha256 рядом с ним (его пишет сборка прошивки). Не ответил API — берётся ветка как есть:
 // тогда сверяются SHA-256 образа ESP и форматы всех образов, о чём пишется в журнал.
@@ -33,7 +39,7 @@ namespace Vdac4Flasher
     {
         static HttpFetch()
         {
-            // .NET 4.8 берёт протоколы TLS из Windows; TLS 1.2 (его требует GitHub) — явно на всякий случай
+            // .NET 4.8 берёт протоколы TLS из Windows; TLS 1.2 (сервер принимает 1.2 и 1.3) — явно на всякий случай
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
         }
 
@@ -62,15 +68,18 @@ namespace Vdac4Flasher
             } catch (WebException e) {
                 var r = e.Response as HttpWebResponse;
                 if (r != null)
-                    throw new FlashException(string.Format(Lang.T("GitHub ответил {0} на {1}", "GitHub answered {0} for {1}"),
+                    throw new FlashException(string.Format(Lang.T("сервер ответил {0} на {1}", "the server answered {0} for {1}"),
                                                            (int)r.StatusCode, url), e);
-                throw new FlashException(Lang.T("нет связи с GitHub: ", "no connection to GitHub: ") + e.Message, e);
+                throw new FlashException(Lang.T("нет связи с сервером ", "no connection to the server ") + GitServer.Host + ": " + e.Message, e);
             }
         }
     }
 
-    public static class Github
+    /// <summary>Git-сервер, с которого берутся прошивки: адреса запросов и разбор его ответов.</summary>
+    public static class GitServer
     {
+        /// <summary>Сервер автора платы (Gitea); репозиторий на нём — зеркало репозитория GitHub.</summary>
+        public const string Host = "git.andrew-lazarev.com";
         public const string Repo = "andrewinsidelazarev/VDAC4", Branch = "main";
 
         /// <summary>Путь репозитория для адреса: каждая часть — с %-заменами (пробелы — %20).</summary>
@@ -81,18 +90,74 @@ namespace Vdac4Flasher
             return string.Join("/", parts);
         }
 
-        /// <summary>Адрес файла репозитория на raw.githubusercontent.com.</summary>
-        public static string RawUrl(string reference, string path)
+        /// <summary>Адрес файла репозитория. commit — номер коммита (40 знаков): файл берётся с него; пустая
+        /// строка — номера нет, файл берётся с ветки как есть.</summary>
+        public static string RawUrl(string commit, string path)
         {
-            return "https://raw.githubusercontent.com/" + Repo + "/" + reference + "/" + Escape(path);
+            return "https://" + Host + "/" + Repo + "/raw/" + (commit.Length > 0 ? "commit/" + commit : "branch/" + Branch) +
+                   "/" + Escape(path);
         }
 
-        public static string CommitUrl { get { return "https://api.github.com/repos/" + Repo + "/commits/" + Branch; } }
+        /// <summary>Ответ сервера о ветке (JSON); номер её последнего коммита — в поле commit.id.</summary>
+        public static string BranchUrl { get { return "https://" + Host + "/api/v1/repos/" + Repo + "/branches/" + Branch; } }
 
-        /// <summary>Список файлов каталога репозитория на коммите (API GitHub, с хэшами git).</summary>
+        /// <summary>Список файлов каталога репозитория на коммите (API сервера, с хэшами git).</summary>
         public static string ContentsUrl(string commit, string folder)
         {
-            return "https://api.github.com/repos/" + Repo + "/contents/" + Escape(folder) + "?ref=" + commit;
+            return "https://" + Host + "/api/v1/repos/" + Repo + "/contents/" + Escape(folder) + "?ref=" + commit;
+        }
+
+        /// <summary>Значение ключа верхнего уровня объекта JSON — текст значения как есть (строка — с кавычками,
+        /// объект — со скобками). Вложенные объекты и списки пропускаются целиком; скобки, запятые и двоеточия
+        /// внутри строк — не в счёт. Нет такого ключа или это не объект — null.</summary>
+        static string TopValue(string json, string wanted)
+        {
+            int depth = 0, strStart = 0, valueStart = -1;
+            bool str = false, esc = false, value = false;     // value — идёт значение (после «:»), иначе ждём ключ
+            string key = null;
+            for (int i = 0; i < json.Length; i++) {
+                char c = json[i];
+                if (str) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') {
+                        str = false;
+                        if (depth == 1 && !value) key = json.Substring(strStart, i - strStart);
+                    }
+                    continue;
+                }
+                if (depth == 1 && value && valueStart < 0 && !char.IsWhiteSpace(c)) valueStart = i;
+                if (c == '"') { str = true; strStart = i + 1; }
+                else if (c == '{' || c == '[') {
+                    if (depth == 0 && c == '[') return null;      // список, а не объект
+                    depth++;
+                }
+                else if (c == '}' || c == ']') {
+                    if (--depth == 0)
+                        return key == wanted && value && valueStart >= 0 ? json.Substring(valueStart, i - valueStart).Trim() : null;
+                }
+                else if (depth == 1 && c == ':' && !value) value = true;
+                else if (depth == 1 && c == ',') {
+                    if (key == wanted && valueStart >= 0) return json.Substring(valueStart, i - valueStart).Trim();
+                    value = false; key = null; valueStart = -1;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>Номер последнего коммита ветки из ответа сервера о ветке:
+        /// {"name":"main","commit":{"id":"<40 знаков>","message":…,"author":{…},…},"protected":false,…}.
+        /// Берётся «id» самого объекта «commit», не вложенных в него. Ответ не такой — пустая строка.</summary>
+        public static string ParseBranchCommit(string json)
+        {
+            string commit = TopValue(json, "commit");
+            if (commit == null || !commit.StartsWith("{")) return "";
+            string id = TopValue(commit, "id");
+            if (id == null || id.Length != 42 || id[0] != '"' || id[41] != '"') return "";
+            id = id.Substring(1, 40);
+            foreach (char c in id)
+                if (!Uri.IsHexDigit(c)) return "";
+            return id.ToLowerInvariant();
         }
 
         /// <summary>Хэш git файла: SHA-1 от «blob длина\0» и самих байтов — так git хранит и называет файлы.</summary>
@@ -107,7 +172,9 @@ namespace Vdac4Flasher
         }
 
         /// <summary>Ответ API на список каталога (JSON-массив объектов) → путь файла → хэш git. Объекты верхнего
-        /// уровня выделяются по скобкам (вложенный «_links» внутри), в объекте берутся «path» и «sha».</summary>
+        /// уровня выделяются по скобкам (вложенный «_links» внутри), в объекте берутся «path» и «sha». У Gitea в
+        /// объекте есть ещё «last_commit_sha» (номер коммита, а не хэш файла): он не берётся — ищется ключ «sha»
+        /// целиком, с кавычкой перед ним.</summary>
         public static Dictionary<string, string> ParseListing(string json)
         {
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -166,19 +233,21 @@ namespace Vdac4Flasher
         {
             var result = new DownloadResult();
             Func<bool> cancelled = () => report.Cancelled;
-            report.Progress(0, Lang.T("Связь с GitHub", "Contacting GitHub"));
+            report.Progress(0, Lang.T("Связь с сервером ", "Contacting ") + GitServer.Host);
 
-            // 1. номер последнего коммита ветки (одна строка, 40 знаков)
-            string reference = "refs/heads/" + Github.Branch;
+            // 1. номер последнего коммита ветки — из ответа сервера о ветке
             try {
-                string sha = Encoding.ASCII.GetString(fetch.Get(Github.CommitUrl, "application/vnd.github.sha", null, cancelled)).Trim();
-                if (sha.Length == 40 && IsHex(sha)) { reference = sha; result.Commit = sha; }
+                string sha = GitServer.ParseBranchCommit(Encoding.UTF8.GetString(fetch.Get(GitServer.BranchUrl, "application/json", null, cancelled)));
+                if (sha.Length == 40) result.Commit = sha;
+                else report.Log(Lang.T("номер коммита не получен (ответ сервера о ветке не разобран), качаю с ветки ",
+                                       "no commit number (the server's branch answer is not understood), downloading from the branch ") +
+                                GitServer.Branch);
             } catch (FlashException e) {
                 report.Log(Lang.T("номер коммита не получен (", "no commit number (") + e.Message +
-                           Lang.T("), качаю с ветки ", "), downloading from the branch ") + Github.Branch);
+                           Lang.T("), качаю с ветки ", "), downloading from the branch ") + GitServer.Branch);
             }
-            report.Log("GitHub: " + Github.Repo + ", " + (result.Commit.Length > 0 ? Lang.T("коммит ", "commit ") + result.Commit
-                                                                               : Lang.T("ветка ", "branch ") + Github.Branch));
+            report.Log(GitServer.Host + ": " + GitServer.Repo + ", " + (result.Commit.Length > 0 ? Lang.T("коммит ", "commit ") + result.Commit
+                                                                                            : Lang.T("ветка ", "branch ") + GitServer.Branch));
             var entries = Manifest.Entries();
 
             // 2. хэши git образов — списки их каталогов на том же коммите
@@ -192,8 +261,8 @@ namespace Vdac4Flasher
                         if (!folders.Contains(dir)) folders.Add(dir);
                     }
                     foreach (string dir in folders) {
-                        byte[] json = fetch.Get(Github.ContentsUrl(result.Commit, dir), "application/vnd.github+json", null, cancelled);
-                        foreach (var kv in Github.ParseListing(Encoding.UTF8.GetString(json))) blobs[kv.Key] = kv.Value;
+                        byte[] json = fetch.Get(GitServer.ContentsUrl(result.Commit, dir), "application/json", null, cancelled);
+                        foreach (var kv in GitServer.ParseListing(Encoding.UTF8.GetString(json))) blobs[kv.Key] = kv.Value;
                     }
                 } catch (FlashException e) {
                     blobs = null;
@@ -203,17 +272,17 @@ namespace Vdac4Flasher
                 if (blobs != null)
                     foreach (var e in entries)
                         if (!blobs.ContainsKey(e.Repo))
-                            throw new FlashException(Lang.T("на GitHub нет файла ", "GitHub has no file ") + e.Repo);
+                            throw new FlashException(Lang.T("на сервере нет файла ", "the server has no file ") + e.Repo);
             }
             result.GitChecked = blobs != null;
             report.Progress(2, Lang.T("Версии прошивок", "Firmware versions"));
 
             // 3. версии и SHA-256 образа ESP — из файлов репозитория того же коммита
-            Func<string, string> text = repo => Encoding.UTF8.GetString(fetch.Get(Github.RawUrl(reference, repo), null, null, cancelled));
+            Func<string, string> text = repo => Encoding.UTF8.GetString(fetch.Get(GitServer.RawUrl(result.Commit, repo), null, null, cancelled));
             var versions = Manifest.ReadVersions(text(Manifest.EspSumsRepo), text(Manifest.Bl616MainRepo), text(Manifest.TangReadmeRepo));
             if (versions.EspFactorySha256.Length != 64)
-                throw new FlashException(Lang.T("в firmware.sha256 на GitHub нет суммы firmware.factory.bin",
-                                                "firmware.sha256 on GitHub has no firmware.factory.bin sum"));
+                throw new FlashException(Lang.T("в firmware.sha256 на сервере нет суммы firmware.factory.bin",
+                                                "firmware.sha256 on the server has no firmware.factory.bin sum"));
             report.Log(string.Format(Lang.T("версии: ESP {0}, BL616 {1}, ПЛИС {2}", "versions: ESP {0}, BL616 {1}, FPGA {2}"),
                                      versions.Esp, versions.Bl616, versions.Tang));
 
@@ -228,17 +297,17 @@ namespace Vdac4Flasher
                     string name = Path.GetFileName(e.Local);
                     report.Progress(from, Lang.T("Загрузка ", "Downloading ") + name);
                     int lastPct = from;
-                    byte[] data = fetch.Get(Github.RawUrl(reference, e.Repo), null, (got, total) => {
+                    byte[] data = fetch.Get(GitServer.RawUrl(result.Commit, e.Repo), null, (got, total) => {
                         if (total <= 0) return;
                         int pct = from + (int)Math.Min(span, got * span / total);
                         if (pct > lastPct) { lastPct = pct; report.Progress(pct, Lang.T("Загрузка ", "Downloading ") + name); }
                     }, cancelled);
                     if (blobs != null) {
-                        string git = Github.GitBlobSha1(data);
+                        string git = GitServer.GitBlobSha1(data);
                         if (git != blobs[e.Repo])
                             throw new FlashException(string.Format(Lang.T(
-                                "{0} с GitHub не совпадает с git (хэш {1}, в коммите {2}) — файл пришёл испорченным, повторите загрузку.",
-                                "{0} from GitHub does not match git (hash {1}, commit has {2}) — the file arrived damaged, download again."),
+                                "{0} с сервера не совпадает с git (хэш {1}, в коммите {2}) — файл пришёл испорченным, повторите загрузку.",
+                                "{0} from the server does not match git (hash {1}, commit has {2}) — the file arrived damaged, download again."),
                                 name, git.Substring(0, 12), blobs[e.Repo].Substring(0, 12)));
                     }
                     try {
@@ -246,12 +315,12 @@ namespace Vdac4Flasher
                         byte[] content = e.Local.EndsWith(".fs", StringComparison.OrdinalIgnoreCase) ? FirmwareSet.ParseFs(data, name) : data;
                         Manifest.CheckContent(e.Repo, content, name);   // ESP, BL616 своей ревизии, шрифты, ядро ПЛИС
                     } catch (FlashException ex) {
-                        throw new FlashException(Lang.T("файл с GitHub испорчен: ", "the file from GitHub is damaged: ") + ex.Message);
+                        throw new FlashException(Lang.T("файл с сервера испорчен: ", "the file from the server is damaged: ") + ex.Message);
                     }
                     if (e.Repo == Manifest.EspRepo && !e.Sha256.Equals(versions.EspFactorySha256, StringComparison.OrdinalIgnoreCase))
                         throw new FlashException(string.Format(Lang.T(
-                            "{0} с GitHub не совпадает с firmware.sha256 (SHA-256 {1}, там {2}) — повторите загрузку позже.",
-                            "{0} from GitHub does not match firmware.sha256 (SHA-256 {1}, listed {2}) — retry later."),
+                            "{0} с сервера не совпадает с firmware.sha256 (SHA-256 {1}, там {2}) — повторите загрузку позже.",
+                            "{0} from the server does not match firmware.sha256 (SHA-256 {1}, listed {2}) — retry later."),
                             name, e.Sha256.Substring(0, 16), versions.EspFactorySha256.Substring(0, 16)));
                     string path = Path.Combine(stage, e.Local);
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -262,7 +331,7 @@ namespace Vdac4Flasher
                                                            : Lang.T("{0}: {1}", "{0}: {1}"), e.Repo, Util.Size(data.Length)));
                 }
                 // опись — с отметкой, откуда и когда скачано
-                string ini = Manifest.Make(entries, versions, result.Commit.Length > 0 ? result.Commit : "refs/heads/" + Github.Branch,
+                string ini = Manifest.Make(entries, versions, result.Commit.Length > 0 ? result.Commit : "refs/heads/" + GitServer.Branch,
                                            DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
                 File.WriteAllText(Path.Combine(stage, "firmware.ini"), ini, new UTF8Encoding(false));
 
@@ -288,13 +357,6 @@ namespace Vdac4Flasher
         {
             if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
                 File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
-        }
-
-        static bool IsHex(string s)
-        {
-            foreach (char c in s)
-                if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F')) return false;
-            return true;
         }
     }
 }

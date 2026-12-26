@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Первая прошивка VDAC4 — мастер для Windows: ESP32-S3 Zero, BL616 и ПЛИС модуля Tang Nano 20K.
-// Прошивки — в папке firmware рядом с программой (опись firmware.ini пишет сама программа, скачав их с GitHub). Ни Python, ни ESP-IDF, ни Gowin
+// Прошивки — в папке firmware рядом с программой (опись firmware.ini пишет сама программа, скачав их из сети). Ни Python, ни ESP-IDF, ни Gowin
 // не нужны: протоколы загрузчиков ESP32-S3 и BL616 и JTAG ПЛИС — в самой программе.
 using System;
 using System.Drawing;

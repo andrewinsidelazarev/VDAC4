@@ -109,6 +109,17 @@ class WcJsonTest(unittest.TestCase):
         github = json.dumps({'ref': 'refs/heads/main', 'object': {'sha': SHA, 'type': 'commit'}})
         self.assertEqual(self.host.ask('branch', github.encode()), 'fail')
 
+    def test_tree_dir_is_one_url_part(self) -> None:
+        """Папка в запросе дерева Gitea — одной частью пути: '/' → %2F, пробел → %20 (0.1.201)."""
+        self.assertEqual(self.host.ask('dir', b'exe'), 'ok exe')
+        self.assertEqual(self.host.ask('dir', 'ESP32 S3 Zero N8R8/Network'.encode()),
+                         'ok ESP32%20S3%20Zero%20N8R8%2FNetwork')
+        self.assertEqual(self.host.ask('dir', 'a-b_c.d~e/ф'.encode()), 'ok a-b_c.d~e%2F%D1%84')
+        self.assertEqual(self.host.ask('dir', b'x' * 63), 'ok ' + 'x' * 63)
+        self.assertEqual(self.host.ask('dir', b'x' * 64), 'fail')            # не поместилось
+        self.assertEqual(self.host.ask('dir', b'/' * 21), 'ok ' + '%2F' * 21)
+        self.assertEqual(self.host.ask('dir', b'/' * 22), 'fail')
+
     def test_long_foreign_key_is_skipped(self) -> None:
         """Ключ длиннее места под ключ — чужой: его значение пропускается, разбор идёт дальше
         (до 0.1.201 это был отказ). В дереве Gitea — "page" и "total_count", длинный добавлен нарочно."""

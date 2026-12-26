@@ -10,7 +10,7 @@
 //            repo_slot0 / 1 / 3 / 4 = …   version = …   sha256_slot0 / 1 / 3 / 4 = …
 //            fonts = tang\romfonts.bin   repo_fonts = …   sha256_fonts = …   — шрифты ПЗУ FT812, слот 2
 //   [source] commit = …   downloaded = …  — откуда скачан комплект
-// Опись пишет сама программа, скачав комплект с GitHub (Manifest.Make, Downloader); в выпуске — по рабочей копии.
+// Опись пишет сама программа, скачав комплект из сети (Manifest.Make, Downloader); в выпуске — по рабочей копии.
 // Сумма sha256 у битстрима .fs — по его байтам (после разбора строк 0/1), а не по тексту файла: git хранит
 // .fs с концами строк LF, а рабочая копия Windows — с CRLF; байты битстрима при этом те же.
 // Нет описи — ищутся файлы с этими именами по тем же путям.
@@ -44,7 +44,7 @@ namespace Vdac4Flasher
         public List<FlashPart> Fonts = new List<FlashPart>();  // образ шрифтов FT812 целиком с 0x200000, слот 2 (шаг 4)
         public string TangVersion = "";
         public List<string> Problems = new List<string>();     // что не так с файлами (окно покажет)
-        public string Commit = "";       // коммит VDAC4 на GitHub, с которого скачан комплект ([source])
+        public string Commit = "";       // коммит VDAC4, с которого скачан комплект ([source])
         public string Downloaded = "";   // когда скачан
 
         public const uint TangSlotBytes = 0x100000;
