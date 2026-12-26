@@ -545,6 +545,32 @@ class Vdac4UpdateHostTest(unittest.TestCase):
         self.assertEqual(run.last_state()[0], 255)
         self.assertEqual(run.last_state()[4], 'Git server refuses (http 403) - try later')
 
+    def test_waits_for_the_link_to_tang(self) -> None:
+        """0.1.203: связь с Tang ESP поднимает через 10 с после своего запуска, а проверка (после ускорений 0.1.200 и
+        0.1.201) успевала дойти до чтения платы раньше — и все строки Tang получали READ ERR. Теперь перед чтением
+        платы обновлятор ждёт связь, и итог тот же, что с готовой связью."""
+        self.scenario()
+        ready = self.stand.run('check')
+        self.assertEqual(ready.code, 0, ready.output)
+        self.assertNotIn('LINKWAIT 200', ready.lines)                                  # связь есть — ждать нечего
+        self.assertFalse([line for line in ready.lines if 'Waiting for the link' in line])
+        run = self.stand.run('check', {'ZIFI_VUP_LINK_STARTS': '7'})
+        self.assertEqual(run.code, 0, run.output)
+        self.assertEqual(run.lines.count('LINKWAIT 200'), 7)                           # ждал по 200 мс, пока связь не поднялась
+        self.assertEqual(run.last_state(), ready.last_state())
+        self.assertEqual(run.order, ready.order)
+        for name in ready.order:
+            self.assertEqual(run.row(name), ready.row(name), name)
+        states = [line for line in run.lines if line.startswith('STATE ')]
+        waiting = [n for n, line in enumerate(states) if 'Waiting for the link to Tang' in line]
+        reading = [n for n, line in enumerate(states) if 'Reading the board' in line]
+        self.assertTrue(waiting and reading and waiting[0] < reading[0], states)
+        # связи нет вовсе (модуля Tang нет) — не ждать: строки Tang не читаются, остальное сверяется
+        self.stand.board['link'] = '0'
+        run = self.stand.run('check')
+        self.assertNotIn('LINKWAIT 200', run.lines)
+        self.assertEqual(run.row('BL616 firmware')['status'], READ_ERROR)
+
     def test_tree_in_pages(self) -> None:
         """0.1.201: Gitea отдаёт дерево папки страницами ("truncated":true — есть следующая, &page=N).
         Итог проверки — тот же, что одной страницей, а запросов больше на число лишних страниц."""

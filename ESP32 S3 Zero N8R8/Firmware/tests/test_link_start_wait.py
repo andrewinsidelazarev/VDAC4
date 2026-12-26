@@ -31,9 +31,25 @@ class LinkStartWaitTest(unittest.TestCase):
 
     def test_wait_ready(self) -> None:
         body = function_body(self.link, 'bool waitReady(uint32_t maxWaitMs)')
-        # 0.1.182: ждать, пока канал поднимается или готов, но задача ещё не кончила запуск
-        self.assertIn('!(ready() && g_settled.load()) && (starting() || ready()) && waited < maxWaitMs', body)
+        # 0.1.182: ждать, пока канал поднимается или готов, но задача ещё не кончила запуск. С 0.1.203 само условие —
+        # отдельной функцией settling(): его спрашивает и обновление платы, которое ждёт понемногу
+        self.assertIn('settling() && waited < maxWaitMs', body)
         self.assertIn('return ready();', body)
+        self.assertIn('bool settling() { return !(ready() && g_settled.load()) && (starting() || ready()); }', self.link)
+
+    def test_board_update_waits(self) -> None:
+        """0.1.203: обновление платы перед чтением Tang ждёт связь — иначе после перезапуска ESP плагином все строки
+        Tang получали READ ERR (связь поднимается через 10 с, а проверка после ускорений доходила раньше)."""
+        board = text('src', 'vdac4_board_esp.cpp')
+        body = function_body(board, 'bool Vdac4BoardEsp::tangStarting(uint32_t stepMs)')
+        self.assertIn('tang::waitReady(stepMs);', body)
+        self.assertIn('return tang::settling();', body)
+        updater = text('src', 'vdac4_updater.cpp')
+        check = function_body(updater, 'bool Vdac4Updater::check()')
+        wait = check.index('while (!stop_ && board_.tangStarting(200))')
+        self.assertLess(check.index('if (board_.tangStarting(0))'), wait)
+        self.assertLess(wait, check.index('"Reading the board"'))                       # сначала дождаться, потом читать
+        self.assertLess(wait, check.index('board_.bl616Info(') if 'board_.bl616Info(' in check else len(check))
 
     def test_settled_after_marker(self) -> None:
         # флажок конца запуска — сразу за меткой SCRATCH: раньше смену ядра задача LINK не увидит

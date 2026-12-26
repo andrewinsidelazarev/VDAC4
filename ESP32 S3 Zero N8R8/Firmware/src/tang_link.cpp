@@ -701,12 +701,13 @@ bool starting() {
   return g_lock != nullptr && g_state == State::kOff && nowMs() < kStartDelayMs + kStartWindowMs;
 }
 
+bool settling() { return !(ready() && g_settled.load()) && (starting() || ready()); }
+
 bool waitReady(uint32_t maxWaitMs) {
   // Опрос раз в 100 мс: запуск LINK — секунды (задержка kStartDelayMs, поиск Tang, выбор частоты),
   // затем ещё шаги задачи после kReady (g_settled). Ждать, пока канал поднимается (starting) или уже
   // готов, но задача ещё не кончила запуск; Tang нет (kNone) — сразу.
-  for (uint32_t waited = 0;
-       !(ready() && g_settled.load()) && (starting() || ready()) && waited < maxWaitMs; waited += 100) {
+  for (uint32_t waited = 0; settling() && waited < maxWaitMs; waited += 100) {
     vTaskDelay(pdMS_TO_TICKS(100));
   }
   return ready();

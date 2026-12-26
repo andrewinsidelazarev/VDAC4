@@ -1143,6 +1143,18 @@ bool Vdac4Updater::check() {
     }
   }
   beginProgress(total);
+  // (0.1.203) Дождаться связи с Tang. ESP поднимает её не сразу, а через 10 с после своего запуска (tang_link.cpp,
+  // kStartDelayMs), и плагин обновления перед проверкой ESP как раз перезапускает. Пока список шёл с GitHub дольше
+  // этих 10 с (13 с и больше), к чтению платы связь уже была. Потом проверку ускорили: 0.1.200 — одно соединение,
+  // 0.1.201 — свой Git-сервер, список и описи за 10 с на нашей плате. У пользователя с быстрой связью они пришли
+  // ещё раньше, чтение платы началось до связи с Tang, и все его строки — BL616, слоты ПЛИС, карта Tang — получили
+  // READ ERR (сообщение пользователя 26.12.2026, прошивка 0.1.202). Ждём по 200 мс: между ними видна остановка.
+  // Дольше 20 с от запуска ESP связь не поднимается (tang::starting): тогда Tang и вправду нет.
+  if (board_.tangStarting(0)) {
+    sendState(kPhaseCheck, 0, static_cast<uint16_t>(rowCount_), "Waiting for the link to Tang");
+    while (!stop_ && board_.tangStarting(200)) {
+    }
+  }
   sendState(kPhaseCheck, 0, static_cast<uint16_t>(rowCount_), "Reading the board");
   const char* tangSd = nullptr;
   bool tangSdAsked = false;

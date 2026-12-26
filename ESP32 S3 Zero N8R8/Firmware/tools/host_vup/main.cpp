@@ -28,6 +28,7 @@
 //   ZIFI_VUP_CORRUPT=<подстрока пути> — первое скачивание испорчено (ZIFI_VUP_CORRUPT_TIMES=N);
 //   ZIFI_VUP_API_STATUS=<код> — ответ API Git-сервера (403 — сервер не пускает);
 //   ZIFI_VUP_TREE_STATUS=<код> — ответ на запрос дерева папки, с пустым телом (ветка — как обычно);
+//   ZIFI_VUP_LINK_STARTS=<N> — связь с Tang ещё поднимается: её нет, пока обновлятор не подождёт N раз;
 //   ZIFI_VUP_FAIL_SLOT=<слот> — запись слота не проходит сверку;
 //   ZIFI_VUP_FAIL_SD=<подстрока> — запись на карту Tang не проходит;
 //   ZIFI_VUP_STOP_AFTER=<N> — STOP после N-го события строки.
@@ -410,6 +411,11 @@ class FolderBoard : public zifi::Vdac4Board {
     held_ = value("held", "0") == "1";
     rev3921_ = value("rev", "3923") == "3921";
     readFile(root_ / "flash.bin", flashImage_);
+    // Связь с Tang после перезапуска ESP поднимается не сразу: пока обновлятор не подождал starts_ раз, её нет
+    const char* starts = std::getenv("ZIFI_VUP_LINK_STARTS");
+    starts_ = starts == nullptr ? 0 : std::atoi(starts);
+    linkWas_ = link_;
+    link_ = link_ && starts_ == 0;
     const char* slot = std::getenv("ZIFI_VUP_FAIL_SLOT");
     failSlot_ = slot == nullptr ? -1 : std::atoi(slot);
     const char* sdFail = std::getenv("ZIFI_VUP_FAIL_SD");
@@ -462,6 +468,14 @@ class FolderBoard : public zifi::Vdac4Board {
   }
 
   void espRestart() override { printLine("ESPRESTART"); }
+
+  bool tangStarting(uint32_t stepMs) override {
+    if (starts_ > 0 && stepMs != 0) {
+      printLine("LINKWAIT " + std::to_string(stepMs));
+      if (--starts_ == 0) link_ = linkWas_;          // дождались: связь есть
+    }
+    return starts_ > 0;
+  }
 
   bool tangVersion(uint32_t& version) override {
     version = link_ ? version_ : 0;
@@ -608,6 +622,8 @@ class FolderBoard : public zifi::Vdac4Board {
   uint32_t cpInfo_ = 0;
   bool rev3921_ = false;
   bool link_ = true;
+  bool linkWas_ = true;                              // какой связь станет, когда поднимется
+  int starts_ = 0;                                   // сколько раз ещё надо подождать
   bool flash_ = true;
   bool sd_ = true;
   bool held_ = false;

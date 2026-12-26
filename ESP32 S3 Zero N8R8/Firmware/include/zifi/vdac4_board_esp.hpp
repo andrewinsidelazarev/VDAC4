@@ -21,6 +21,7 @@ class Vdac4BoardEsp : public Vdac4Board {
                   void* context, char* error, size_t errorSize) override;
   void espRestart() override;
 
+  bool tangStarting(uint32_t stepMs) override;
   bool tangVersion(uint32_t& version) override;
   bool bl616Info(uint32_t& info) override;
   const char* flashReady() override;

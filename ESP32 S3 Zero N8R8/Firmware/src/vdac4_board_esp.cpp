@@ -232,6 +232,13 @@ void Vdac4BoardEsp::espRestart() {
 
 // --- Tang ------------------------------------------------------------------------------------
 
+bool Vdac4BoardEsp::tangStarting(uint32_t stepMs) {
+  if (stepMs != 0) {
+    tang::waitReady(stepMs);
+  }
+  return tang::settling();
+}
+
 bool Vdac4BoardEsp::tangVersion(uint32_t& version) {
   version = tang::ready() ? tang::coreVersion() : 0;
   return version != 0;

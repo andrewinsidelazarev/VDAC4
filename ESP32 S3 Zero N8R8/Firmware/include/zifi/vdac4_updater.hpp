@@ -77,6 +77,13 @@ class Vdac4Board {
   virtual void espRestart() = 0;
 
   // --- Tang: LINK, flash, BL616 ------------------------------------------------------------
+  // Связь с Tang ещё поднимается (0.1.203). ESP начинает её через 10 с после своего запуска, а плагин обновления
+  // перед проверкой ESP перезапускает: спросить о Tang раньше — получить отказ. Ждёт не дольше stepMs (0 — только
+  // спросить); true — ещё поднимается, спросить снова. false — связь есть или её не будет: читать плату можно.
+  virtual bool tangStarting(uint32_t stepMs) {
+    (void)stepMs;
+    return false;
+  }
   virtual bool tangVersion(uint32_t& version) = 0;   // регистр VERSION (0x04)
   virtual bool bl616Info(uint32_t& info) = 0;        // регистр CP_INFO (0x30)
   // Мост к flash Tang есть (работает TS-Config с мостом): nullptr; иначе — причина.
