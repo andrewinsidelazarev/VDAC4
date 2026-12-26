@@ -9,7 +9,7 @@ foreach f {z386_pkg.sv alu.sv alu_alt.sv biu.sv decoder.sv dsp_mul.sv l1_cache.s
            nano_vga_regs.sv nano_video.sv nano_pit0.sv nano_pic.sv nano_audio.sv pc_core.sv} {
     add_file $f
 }
-# своё: диспетчер портов, память, LINK, растяжка картинки до 720p, обвязка VDAC4
+# своё: диспетчер портов, память, LINK, растяжка картинки до кадра 480p, обвязка VDAC4
 foreach f {pc_iodisp.sv pc_sdram.sv pc_opl_stub.sv nes_osd_font.sv pc_osd.sv pc_scaler.sv tmds_encoder.sv hdmi_tx.sv next_qspi.sv fb_sdspi.sv pc_link.sv
            cp_spi.sv next_cp.sv next_evo_reset.sv pc_pll.v pc_pll_hdmi.v pc_hdmi_start.sv pc_vdac4.sv pcVdac4.cst pcVdac4.sdc} {
     add_file $f

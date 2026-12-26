@@ -18,6 +18,12 @@ SIMLIB = Path(os.environ.get('GOWIN_SIMLIB', r'C:\Gowin\Gowin_V1.9.11.03_Educati
 # стенд: (файл стенда, исходники ядра, параметры стенда)
 SDRAM = ('tests/tb_sdram.sv', ['fpga/pc_sdram.sv', 'tests/sdram_model.sv'])
 BENCHES = {
+    # Сначала python tools/prepare.py. В planar нужны только pc_core и встроенный автомат записи.
+    'planar': ('tests/tb_planar.sv', ['fpga/gen/pc_core.sv'], ['-i', '-s', 'tb_planar']),
+    'snoop': ('tests/tb_snoop.sv', ['fpga/gen/l1_icache.sv'], []),
+    'fetch_arb': ('tests/tb_fetch_arb.sv', ['fpga/gen/z386_pkg.sv', 'fpga/gen/prefetch.sv',
+                  'fpga/gen/paging_tlb.sv', 'fpga/gen/paging_walker.sv', 'fpga/gen/paging_unit.sv'], ['-s', 'tb_fetch_arb']),
+    'prefetch': ('tests/tb_prefetch.sv', ['fpga/gen/z386_pkg.sv', 'fpga/gen/prefetch.sv'], []),
     'iodisp': ('tests/tb_iodisp.sv', ['fpga/pc_iodisp.sv'], []),
     'sdram': SDRAM + ([],),
     'sdram_d3': SDRAM + (['-Ptb_sdram.CLK_DLY=3.0'],),          # такт микросхемы позже на 3 нс
@@ -43,6 +49,20 @@ def run(name):
     work.mkdir(parents=True, exist_ok=True)
     files = [ROOT / tb]
     for s in sources:
+        if s == 'fpga/gen/paging_unit.sv':
+            # Icarus не поддерживает automatic у локальных переменных внутри always_ff.
+            # Вычисляем их там же при каждом входе в блок. Копия только для стенда.
+            tmp = work / 'paging_unit.sv'
+            text = (ROOT / s).read_text(encoding='utf-8')
+            text = re.sub(r'automatic logic (\[\d+:0\]) (\w+) = ', r'logic \1 \2; \2 = ', text)
+            # Объявление до первого использования и явные ветви для enum.
+            text = text.replace('reg        fast_path_pending;', '').replace(
+                'wire idle_pf_req =', 'reg fast_path_pending;\nwire idle_pf_req =')
+            text = text.replace('state <= req_mem_posted_done ? PG_CROSS_PREP2 : PG_CROSS_WAIT1;',
+                                'if (req_mem_posted_done) state <= PG_CROSS_PREP2; else state <= PG_CROSS_WAIT1;')
+            tmp.write_text(text, encoding='utf-8')
+            files.append(tmp)
+            continue
         if not s.startswith('gowin:'):
             files.append(ROOT / s)
             continue

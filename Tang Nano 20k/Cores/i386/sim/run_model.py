@@ -26,10 +26,12 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--cycles', type=int, default=30_000_000)
 ap.add_argument('--lat', type=int, default=1000)
 ap.add_argument('--no-build', action='store_true')
+ap.add_argument('--check-fetch', action='store_true',
+                help='при сборке добавить проверку арбитража и адресов выборки команд (ускорение p)')
 ap.add_argument('--model-only', action='store_true',
                 help='пересобрать только pc_model.cpp и устройства ESP; машина — из прошлой сборки (секунды, а не минуты)')
 ap.add_argument('--stage', type=Path, default=Path(r'E:\zx\cache\tmp\i386\model'))
-ap.add_argument('--rom', choices=['test', 'speed', 'doom', 'page'], default='test')
+ap.add_argument('--rom', choices=['test', 'speed', 'doom', 'page', 'posted'], default='test')
 ap.add_argument('--dcache-bits', type=int, help='размер кэша данных для пробы: 9 — 8 КБ (как в ядре), 10 — 16 КБ')
 ap.add_argument('--icache-bits', type=int, help='размер кэша кода для пробы: 9 — 8 КБ (как в ядре), 10 — 16 КБ')
 ap.add_argument('--keep-src', action='store_true',
@@ -113,6 +115,7 @@ elif not args.no_build:
     run([tool / 'bin/verilator_bin.exe', '--cc', '-Wno-fatal', '-Wno-lint', '-Wno-style', '--no-timing',
          '-Wno-TIMESCALEMOD', '-Wno-MULTIDRIVEN', '-Wno-UNOPTFLAT', '--timescale', '100ps/100ps',
          '--x-assign', 'fast', '--x-initial', 'fast', '-O3', '--output-split', '30000', '--output-split-cfuncs', '3000',
+         *(['-DPC_CHECK_FETCH'] if args.check_fetch else []),
          '-DPC_SIM', '-I' + str(src), '--top-module', 'pc_tb', '--Mdir', obj, *[src / f for f in order]],
         'verilator.log', 7200)
     command = own + [*map(str, obj.glob('*.cpp')), str(inc / 'verilated.cpp'), str(inc / 'verilated_threads.cpp'),

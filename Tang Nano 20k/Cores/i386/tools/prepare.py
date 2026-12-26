@@ -6,11 +6,12 @@
 # прерываний и верхний уровень nano386_top.sv. Как получить эту папку — README, раздел «Сборка».
 #
 # ЧТО НА ВЫХОДЕ (fpga/gen, руками не править):
-#   процессор и блоки автора — копии; пять файлов с нашими правками (в начале каждого об этом сказано):
+#   процессор и блоки автора — копии; файлы с нашими правками (в начале каждого об этом сказано):
 #     nano_video.sv     — строки режима как есть, по запросу блока растяжки (раздел 1г);
 #     nano_pic.sv       — снятие запроса прерывания (раздел 1а);
 #     nano_vga_regs.sv  — служебный порт 54Ch по байтам (1б);
 #     z386.sv, l1_icache.sv — кэш процессора: линия A20, код ПЗУ, сверка адреса записи (1в);
+#     prefetch.sv, paging_unit.sv — выборка цели перехода и отмена устаревшего запроса.
 #   pc_core.sv — машина ПК для VDAC4: верхний уровень автора, из которого убрано всё, что у нас делает ESP
 #   (карта SD, обмен с BL616, клавиатура, часы, приём звука, загрузочное ПЗУ, выход DVI), а вместо этого
 #   подключены диспетчер портов (pc_iodisp.sv) и контроллер памяти на удвоенной частоте (pc_sdram.sv).
@@ -18,11 +19,12 @@
 # Каждая правка ищет своё место по точному тексту и останавливает сценарий, если не нашла: так смена
 # исходников автора не пройдёт незамеченной.
 #
-# Запуск: python tools/prepare.py [--staged ПАПКА] [--blind-snoop]
+# Запуск: python tools/prepare.py [--staged ПАПКА] [--blind-snoop] [--speedups divp]
 import argparse
 import re
 import shutil
 from pathlib import Path
+from pc_speed import optimize
 
 ROOT = Path(__file__).resolve().parent.parent
 args = argparse.ArgumentParser(description='Исходники ядра ПК для VDAC4 из исходников автора Nano386')
@@ -30,7 +32,13 @@ args.add_argument('--blind-snoop', action='store_true',
                   help='кэш кода — как у автора: запись снимает строку, не сверяя адрес (для сравнения скорости)')
 args.add_argument('--staged', type=Path, default=Path(r'E:\zx\cache\tmp\i386\author_staged'),
                   help='подготовленные исходники автора (папка build\\b… его сборки)')
+args.add_argument('--speedups', default='divp',
+                  help='набор ускорений для сравнения с 0.13.3 (none, d — запись ОЗУ, i — кэш кода, v — VGA, p — переходы)')
 args = args.parse_args()
+if args.speedups == 'none':
+    args.speedups = ''
+elif not set(args.speedups) <= set('divp'):
+    raise SystemExit('Ожидается none или сочетание букв d, i, v, p')
 SRC = args.staged
 GEN = ROOT / 'fpga' / 'gen'
 GEN.mkdir(parents=True, exist_ok=True)
@@ -1102,4 +1110,7 @@ head = '''// СОЗДАНО tools/prepare.py из nano386_top.sv автора Na
 // Что изменено против автора — в комментариях prepare.py и в местах правок ниже (они на русском).
 '''
 (GEN / 'pc_core.sv').write_text(head + out, encoding='utf-8', newline='\n')
-print(f'prepare.py: fpga/gen — {len(list(GEN.iterdir()))} файлов, pc_core.sv {len(lines)} строк')
+# В режиме --blind-snoop у кэша нет второго такта проверки адреса.
+features = args.speedups.replace('i', '') if args.blind_snoop else args.speedups
+optimize(GEN, features)
+print(f'prepare.py: fpga/gen — {len(list(GEN.iterdir()))} файлов, ускорения {features or "none"}')

@@ -48,7 +48,7 @@ def run(cmd, name, timeout=3600):
 
 
 # тестовое ПЗУ: clang (встроенный ассемблер) и ld.lld
-run([llvm / 'clang.exe', '--target=i386-unknown-none-elf', '-c', SIM / 'rom/test.S', '-o', 'test.o'], 'rom_as.log')
+run([llvm / 'clang.exe', '--target=i386-unknown-none-elf', '-c', '-DCAD_IRQ', SIM / 'rom/test.S', '-o', 'test.o'], 'rom_as.log')
 run([llvm / 'ld.lld.exe', '--image-base=0', '-T', SIM / 'rom/test.ld', '--oformat', 'binary', '-o', 'test.bin', 'test.o'],
     'rom_ld.log')
 
@@ -112,7 +112,7 @@ def ppm_to_png(source, dest):
                      chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
-for name in ('frame_link', 'frame_list', 'boot_link', 'size95', 'size90', 'size100'):
+for name in ('frame_link', 'frame_list', 'boot_link', 'size95', 'size90', 'size100', 'send_cad'):
     if (out / f'{name}.ppm').exists():
         ppm_to_png(out / f'{name}.ppm', out / f'{name}.png')
 print((stage / 'run.log').read_text(encoding='utf-8', errors='replace')[-4000:])

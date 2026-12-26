@@ -69,6 +69,8 @@ static int h_set_cd(void *c, const char *path) {
     snprintf(got_cd, sizeof got_cd, "%s", path);
     return 0;
 }
+static int cad_calls, cad_status;
+static int h_cad(void *ctx) { (void)ctx; cad_calls++; return cad_status; }
 static void h_reset(void *c) { (void)c; reset_calls++; }
 static int create_calls, create_size, create_lang, create_result;
 static int h_create(void *c, int size, int lang, char *path, int cap) {
@@ -86,7 +88,7 @@ static void keys(const int *k, int n) { for (int i = 0; i < n; i++) pc_menu_key(
 #define KEYS(...) do { const int k_[] = {__VA_ARGS__}; keys(k_, (int)(sizeof k_ / sizeof k_[0])); } while (0)
 
 int main(void) {
-    const pc_menu_host_t host = {NULL, h_row, h_show, h_list, h_set_hdd, h_set_cd, h_reset, h_create, h_scale};
+    const pc_menu_host_t host = {NULL, h_row, h_show, h_list, h_set_hdd, h_set_cd, h_reset, h_create, h_scale, h_cad};
     pc_menu_init(&menu, &host, 0x080F0000u);
     pc_menu_set_images(&menu, "/PC/HDD.IMG", "");
 
@@ -104,14 +106,14 @@ int main(void) {
     CHECK("пункт «вынуть диск» серый, пока привод пуст", color[4], 3);
     HAS("подсказка", 28, "F11");
     KEYS(PC_KEY_UP);
-    CHECK("вверх с первой строки — на последнюю", selected, 7);
-    HAS("размер по умолчанию", 7, "100%");
+    CHECK("вверх с первой строки — на последнюю", selected, 8);
+    HAS("размер по умолчанию", 8, "100%");
     KEYS(PC_KEY_RIGHT);
     CHECK("95 процентов", scale_value, 1);
-    HAS("95 процентов", 7, "95%");
+    HAS("95 процентов", 8, "95%");
     KEYS(PC_KEY_ENTER);
     CHECK("90 процентов", scale_value, 2);
-    HAS("90 процентов", 7, "90%");
+    HAS("90 процентов", 8, "90%");
     KEYS(PC_KEY_RIGHT);
     CHECK("100 процентов", scale_value, 0);
     scale_result = -1;
@@ -242,6 +244,7 @@ int main(void) {
     }
     CHECK("строки помещаются в окно", bad, 0);
     // знака «*» в текстах быть не должно: в шрифте окна на его месте стрелка
+    menu.item = 0;
     int stars = 0;
     for (int r = 0; r < 30; r++) if (strchr(screen[r], '*')) stars++;
     KEYS(PC_KEY_ENTER);
@@ -252,14 +255,23 @@ int main(void) {
     CHECK("0.13.2 fixed", pc_menu_scale_count(0x080D0002u), 0);
     CHECK("0.16 fixed", pc_menu_scale_count(0x08100000u), 0);
     CHECK("0.14 legacy", pc_menu_scale_count(0x080E0000u), 3);
+    // Следующие сборки ветки 0.13 тоже умеют два размера: меню не должно зависеть от точного номера 0.13.3.
+    CHECK("0.13.3 two sizes", pc_menu_scale_count(0x080D0003u), 2);
+    CHECK("0.13.4 two sizes", pc_menu_scale_count(0x080D0004u), 2);
+    CHECK("0.13 last two sizes", pc_menu_scale_count(0x080DFFFFu), 2);
+    pc_menu_init(&menu, &host, 0x080D0004u);
+    pc_menu_open(&menu);
+    KEYS(PC_KEY_UP);
+    CHECK("0.13.4 menu", selected, 8);
+    HAS("0.13.4 default", 8, "95%");
     pc_menu_init(&menu, &host, 0x080D0003u);
     pc_menu_open(&menu);
     KEYS(PC_KEY_UP);
-    CHECK("0.13.3 menu", selected, 7);
-    HAS("LG default", 7, "95%");
+    CHECK("0.13.3 menu", selected, 8);
+    HAS("LG default", 8, "95%");
     KEYS(PC_KEY_RIGHT);
     CHECK("0.13.3 right", scale_value, 0);
-    HAS("0.13.3 right", 7, "100%");
+    HAS("0.13.3 right", 8, "100%");
     KEYS(PC_KEY_RIGHT);
     CHECK("0.13.3 right wrap", scale_value, 1);
     KEYS(PC_KEY_LEFT);
@@ -270,19 +282,36 @@ int main(void) {
     CHECK("0.13.3 enter", scale_value, 0);
     KEYS(PC_KEY_MENU);
     pc_menu_open(&menu);
-    HAS("0.13.3 reopen", 7, "100%");
+    HAS("0.13.3 reopen", 8, "100%");
     scale_result = -1;
     KEYS(PC_KEY_RIGHT);
-    HAS("0.13.3 LINK error", 7, "100%");
+    HAS("0.13.3 LINK error", 8, "100%");
     scale_result = 1;
     KEYS(PC_KEY_ENTER);
-    HAS("0.13.3 save error", 7, "95%");
+    HAS("0.13.3 save error", 8, "95%");
     HAS("0.13.3 save error message", 27, "NOT SAVED");
     pc_menu_init(&menu, &host, 0x080D0002u);
     menu.item = 0;
     pc_menu_open(&menu);
     KEYS(PC_KEY_UP);
-    CHECK("на старом ядре нет SIZE", selected, 6);
+    CHECK("на старом ядре нет SIZE", selected, 7);
+    HAS("старое ядро, отправка клавиш", 7, "SEND CTRL+ALT+DEL");
+    pc_menu_init(&menu, &host, 0x080D0004u);
+    pc_menu_open(&menu);
+    KEYS(PC_KEY_UP, PC_KEY_UP, PC_KEY_LEFT, PC_KEY_RIGHT);
+    CHECK("CAD выбран", selected, 7);
+    CHECK("стрелки без отправки", cad_calls, 0);
+    HAS("CAD виден", 7, "SEND CTRL+ALT+DEL");
+    HAS("RESET PC отдельно", 6, "RESET PC");
+    cad_status = -1;
+    KEYS(PC_KEY_ENTER);
+    CHECK("очередь занята", visible, 1);
+    HAS("сообщение", 27, "KEYBOARD BUSY");
+    cad_status = 0;
+    KEYS(PC_KEY_ENTER);
+    CHECK("попытка и успешная отправка", cad_calls, 2);
+    CHECK("закрытие после отправки", visible, 0);
+    CHECK("без аппаратного сброса", reset_calls, 1);
     if (errors) printf("FAIL menu_host: ошибок %d из %d проверок\n", errors, checks);
     else printf("PASS menu_host: %d проверок\n", checks);
     return errors ? 1 : 0;

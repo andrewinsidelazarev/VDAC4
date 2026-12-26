@@ -109,4 +109,41 @@ pc_core core(.clk(clk), .clk2(clk2), .reset_n(reset_n), .pixel_clk(hclk), .pixel
     .dma_grant(dma_grant), .dma_done(dma_done), .mem_word(mem_word));
 sdram_sim chip(.clk2(clk2), .dq(sdq), .addr(saddr), .dqm(sdqm), .ba(sba),
     .cs_n(scs_n), .ras_n(sras_n), .cas_n(scas_n), .we_n(swe_n));
+
+`ifdef PC_CHECK_FETCH
+// Каждый физический запрос кэша кода принадлежит одной выборке.
+// Если в PG_IDLE выигрывают данные, автомат не ждёт ответа I-cache.
+// Нельзя пускать запрос в кэш отдельно от перехода автомата в ожидание:
+// после отмены на переходе поздний ответ иначе уйдёт новой выборке.
+reg code_pending;
+reg [31:4] code_line;
+reg [24:4] code_phys;
+always @(posedge clk) begin
+    if (!core.cpu.reset_n) code_pending <= 1'b0;
+    else begin
+        if (core.cpu.icache_inst.accept) begin
+            if (code_pending || (core.cpu.paging_inst.idle_mem_precheck &&
+                                 core.cpu.paging_inst.fast_pf_candidate))
+                $fatal(1, "I-cache arbitration failed at %h:%h, fetch %h",
+                       core.cpu.CS, core.cpu.EIP, core.cpu.pf_linear_addr);
+            code_pending <= 1'b1;
+            code_line <= core.cpu.pf_linear_addr[31:4];
+            code_phys <= core.cpu.icache_a20_addr[24:4];
+        end
+        if (core.cpu.icache_req_complete) begin
+            if (!code_pending || code_line != core.cpu.pf_linear_addr[31:4] ||
+                code_phys != core.cpu.icache_inst.addr_r[24:4])
+                $fatal(1, "Orphan I-cache response at %h:%h, pending %h, fetch %h",
+                       core.cpu.CS, core.cpu.EIP, code_line, core.cpu.pf_linear_addr);
+            code_pending <= 1'b0;
+        end
+        if (core.cpu.prefetch_inst.fill_commit &&
+            (!core.cpu.icache_req_complete ||
+             core.cpu.prefetch_inst.pf_fetch_addr[31:4] != core.cpu.pf_linear_addr[31:4] ||
+             code_phys[11:4] != core.cpu.pf_linear_addr[11:4]))
+            $fatal(1, "Wrong prefetch line at %h:%h", core.cpu.CS, core.cpu.EIP);
+    end
+end
+`endif
+
 endmodule

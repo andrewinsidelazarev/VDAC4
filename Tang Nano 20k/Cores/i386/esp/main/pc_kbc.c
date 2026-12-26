@@ -184,6 +184,16 @@ void pc_kbc_key(pc_kbc_t *k, const uint8_t *set2, int count) {
     }
 }
 
+int pc_kbc_ctrl_alt_del(pc_kbc_t *k) {
+    // Set 2, левый Ctrl, левый Alt, расширенный Delete. Отпускаем в обратном порядке.
+    static const uint8_t keys[] = {0x14, 0x11, 0xE0, 0x71, 0xE0, 0xF0, 0x71, 0xF0, 0x11, 0xF0, 0x14};
+    const int bytes = (k->config & 0x40) ? 8 : (int)sizeof keys;
+    if (!k->kbd_enabled || (k->config & 0x10) || k->break_next ||
+        ((k->q_r - k->q_w - 1) & 63) < bytes) return -1;
+    pc_kbc_key(k, keys, (int)sizeof keys);
+    return 0;
+}
+
 int pc_kbc_mouse_ready(const pc_kbc_t *k) {
     if (!k->mouse_stream || (k->config & 0x20)) return 0;
     if ((k->status & (ST_OBF | ST_AUX)) == (ST_OBF | ST_AUX)) return 0;

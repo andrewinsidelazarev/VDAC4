@@ -36,6 +36,8 @@ void pc_kbc_write(pc_kbc_t *kbc, uint16_t port, uint8_t value);   // запис�
 // От клавиатуры и мыши Evo.
 void pc_kbc_key(pc_kbc_t *kbc, const uint8_t *set2, int count);   // коды набора 2 как есть
 void pc_kbc_mouse(pc_kbc_t *kbc, int dx, int dy, int buttons);    // сдвиг (вверх — плюс) и кнопки [2:0]
+// Нажать и отпустить Ctrl+Alt+Del на стороне ПК. Если нет места на всю комбинацию, вернуть -1.
+int pc_kbc_ctrl_alt_del(pc_kbc_t *kbc);
 // Можно ли слать пакет мыши: программа её включила, а прошлый пакет уже забрала целиком. Пока нельзя, сдвиг
 // копится у хозяина — так очередь не забивается старыми движениями и пакет никогда не рвётся посередине.
 int pc_kbc_mouse_ready(const pc_kbc_t *kbc);

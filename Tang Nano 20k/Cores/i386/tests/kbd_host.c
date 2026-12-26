@@ -145,6 +145,27 @@ int main(void) {
     pc_cmos_index(&cmos, 0x40); CHECK("прочие настройки RESET не трогает", pc_cmos_read(&cmos), 0xA7);
     pc_cmos_index(&cmos, 0x0D); pc_cmos_write(&cmos, 0x00); CHECK("ячейка 0Dh только для чтения", pc_cmos_read(&cmos), 0x80);
 
+    const int before = resets;
+    const uint8_t cad1[] = {0x1d,0x38,0xe0,0x53,0xe0,0xd3,0xb8,0x9d};
+    const uint8_t cad2[] = {0x14,0x11,0xe0,0x71,0xe0,0xf0,0x71,0xf0,0x11,0xf0,0x14};
+    for (int x = 0; x < 2; x++) {
+        pc_kbc_reset(&kbc);
+        out64(0x60); out60(x ? 0x45 : 0x05);
+        out64(0xad);
+        CHECK("CAD disabled", pc_kbc_ctrl_alt_del(&kbc), -1);
+        out64(0xae);
+        const int size = x ? (int)sizeof cad1 : (int)sizeof cad2;
+        for (int n = 0; n < 65 - size; n++) pc_kbc_key(&kbc, a_down, 1);
+        CHECK("CAD отказ целиком", pc_kbc_ctrl_alt_del(&kbc), -1);
+        CHECK("первый байт на месте", in60(), x ? 0x1e : 0x1c);
+        CHECK("CAD помещается точно", pc_kbc_ctrl_alt_del(&kbc), 0);
+        for (int n = 0; n < 64 - size; n++) CHECK("очередь до CAD", in60(), x ? 0x1e : 0x1c);
+        for (int n = 0; n < size; n++) CHECK("CAD байт", in60(), x ? cad1[n] : cad2[n]);
+        CHECK("CAD очередь пуста", in64() & 1, 0);
+        CHECK("CAD без зависшего F0", kbc.break_next, 0);
+    }
+    CHECK("CAD без reset", resets, before);
+
     if (errors == 0) printf("PASS kbd_host: %d проверок\n", checks);
     else printf("FAIL kbd_host: ошибок %d из %d\n", errors, checks);
     return errors != 0;

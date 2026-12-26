@@ -241,6 +241,37 @@ k_irq:
     mov al, 0x12
     out 0x80, al
 
+#ifdef CAD_IRQ
+# 1B. Полная модель нажимает SEND CTRL+ALT+DEL из F11 после POST 12h.
+# Каждое чтение порта 60h должно вызвать следующий IRQ1.
+    mov word ptr ds:[0x24], offset irq_cad
+    xor si, si
+    sti
+    mov bx, 20
+cad_outer:
+    mov cx, 0xffff
+cad_next:
+    cmp si, 8
+    jae cad_got
+    loop cad_next
+    dec bx
+    jnz cad_outer
+    jmp fail
+cad_got:
+    cli
+    cmp si, 8
+    jne fail
+    cmp dword ptr ds:[0x0510], 0x53e0381d
+    jne fail
+    cmp dword ptr ds:[0x0514], 0x9db8d3e0
+    jne fail
+    in al, 0x64
+    test al, 1
+    jnz fail
+    mov al, 0x1b
+    out 0x80, al
+#endif
+
 # ---- 13: программа меняет свой код. В память кладём подпрограмму «mov ax, число / retf» и в цикле меняем
 # число прямо в команде. Кэш кода процессора держит строку с этой командой; если он не заметит запись,
 # подпрограмма вернёт старое число. Два места: с разными номерами строки кэша.
@@ -768,6 +799,17 @@ irq5:
     pop ax
     iret
 
+#ifdef CAD_IRQ
+irq_cad:
+    push ax
+    in al, 0x60
+    mov ds:[si+0x0510], al
+    inc si
+    mov al, 0x20
+    out 0x20, al
+    pop ax
+    iret
+#endif
 irq1:
     push ax
     in al, 0x60

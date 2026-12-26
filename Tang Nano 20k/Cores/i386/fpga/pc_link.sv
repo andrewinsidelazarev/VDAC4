@@ -253,7 +253,7 @@ module pc_link (
         else if (rd_addr >= 13'h0800 && rd_addr < 13'h0a00) rd_data = sd_rx_q;
         else case (rd_addr)
             13'h00: rd_data = 32'h56444334;
-            13'h01: rd_data = 32'h080D0003;        // ПК 386, ядро 0.13.3, 95/100% HDMI Graphics, 480p59,94
+            13'h01: rd_data = 32'h080D0005;        // ПК 386, ядро 0.13.5, 95/100% HDMI Graphics, 480p59,94
             13'h02: rd_data = {30'b0, boot_req, 1'b0};
             13'h0a: rd_data = 32'd30938;
             13'h0f: rd_data = scratch;

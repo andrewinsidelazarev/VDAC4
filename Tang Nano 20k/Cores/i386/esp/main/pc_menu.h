@@ -43,6 +43,7 @@ typedef struct pc_menu_host {
     int (*create)(void *ctx, int size, int lang, char *path, int cap);
     // SIZE 0/1/2 = 100/95/90 %. 0 — успех, 1 — не сохранено, -1 — ошибка LINK.
     int (*set_scale)(void *ctx, int scale);
+    int (*send_cad)(void *ctx);                    // только клавиши ПК, без сброса платы или ядра
 } pc_menu_host_t;
 
 // Клавиши меню (слой переводит в них коды клавиатуры)

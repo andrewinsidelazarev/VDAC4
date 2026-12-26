@@ -220,12 +220,14 @@ static std::vector<uint8_t> echo;
 static void net_tx(void *, const uint8_t *f, int n) { echo.assign(f, f + n); }
 static void net_tick() { if (!echo.empty() && pc_net_room(&net, (int)echo.size())) { pc_net_rx(&net, echo.data(), (int)echo.size()); echo.clear(); } }
 static uint8_t disk[64 * 512];
+static bool cad_received = false;
 static int result = 0;                          // 1 — ПЗУ дошло до конца, 2 — отказ
 static int blk_read(void *, uint32_t lba, uint32_t n, uint8_t *d) { memcpy(d, disk + lba * 512, n * 512); return 0; }
 static int blk_write(void *, uint32_t lba, uint32_t n, const uint8_t *d) { memcpy(disk + lba * 512, d, n * 512); return 0; }
 static void on_post(void *, uint8_t code) {
     printf("  шаг %02X  (%.2f мс)\n", code, t / 1e9);
     fflush(stdout);
+    if (code == 0x1b) cad_received = true;
     if (code == 0xaa) result = 1;
     if (code == 0xee || code == 0xef) result = 2;
     if (code == 0x10) { const uint8_t a[] = {0x1c}; pc_kbc_key(&m.kbc, a, 1); }      // «нажать» A
@@ -440,6 +442,7 @@ static int m_list(void *, const char *path, const char *, uint32_t skip, pc_menu
 }
 static int m_set(void *, const char *) { return 0; }
 static void m_reset(void *) {}
+static int m_cad(void *) { return pc_kbc_ctrl_alt_del(&m.kbc); }
 static int m_scale(void *, int scale) {
     uint32_t v = 0x535A0000u | (uint32_t)scale, check = 0;
     io_write(nullptr, 0x21 * 4, &v, 1);
@@ -482,7 +485,7 @@ int main(int argc, char **argv) {
     advance(3000000000ull);                                     // 3 мс: сброс ядра после захвата ФАПЧ
     io_read(nullptr, 0, id, 2);
     printf("ядро: метка %08X, версия %08X\n", id[0], id[1]);
-    if (id[0] != 0x56444334 || id[1] != 0x080D0003) { printf("FAIL pc_model2: ядро не отвечает по LINK\n"); return 1; }
+    if (id[0] != 0x56444334 || id[1] != 0x080D0004) { printf("FAIL pc_model2: ядро не отвечает по LINK\n"); return 1; }
     if (pc_machine_init(&m, &io, 7680, nullptr, nullptr) != 0) { printf("FAIL pc_model2: сбой обмена\n"); return 1; }
     while (!pc_machine_ram_ready(&m)) {
         advance(2000000000ull);
@@ -518,6 +521,11 @@ int main(int argc, char **argv) {
     const pc_blk_t blk = {nullptr, 64, blk_read, blk_write};
     pc_ide_attach(&m.ide, 0, PC_IDE_DISK, &blk);
     pc_ide_reset(&m.ide);
+    static pc_menu_t menu;
+    const pc_menu_host_t host = {nullptr, m_row, m_show, m_list, m_set, m_set, m_reset, m_create, m_scale, m_cad};
+    pc_menu_init(&menu, &host, id[1]);
+    pc_menu_set_images(&menu, "/PC/HDD.IMG", "/PC/FREEDOS.ISO");
+    bool cad_sent = false;
     m.on_post = on_post;
     pc_snd_init(&snd);
     pc_machine_sound(&m, &snd);
@@ -530,6 +538,14 @@ int main(int argc, char **argv) {
     uint64_t polls = 0;
     while (!result && t < max_ms * 1e9) {
         pc_machine_poll(&m);
+        if (!cad_sent && m.post == 0x12) {
+            pc_menu_open(&menu);
+            pc_menu_key(&menu, PC_KEY_UP);
+            pc_menu_key(&menu, PC_KEY_UP);
+            pc_menu_key(&menu, PC_KEY_ENTER);
+            if (menu.open) { printf("FAIL CAD menu stayed open\n"); return 1; }
+            cad_sent = true;
+        }
         sound_tick();
         net_tick();
         polls++;
@@ -539,10 +555,9 @@ int main(int argc, char **argv) {
            (t - t_run) / 1e9, m.events, m.waits, m.unknown_waits, (unsigned long long)polls,
            (unsigned long long)(link_calls - calls_run), (unsigned long long)(link_words - words_run), m.error ? ", СБОЙ ОБМЕНА" : "");
 
-    // Настоящее меню ядра (esp/main/pc_menu.c) через LINK, как его ведёт слой I386.ELF: главный экран и список
-    // образов с подставной карты. Два кадра HDMI — посмотреть глазами, как меню выглядит поверх картинки ПК.
-    static pc_menu_t menu;
-    const pc_menu_host_t host = {nullptr, m_row, m_show, m_list, m_set, m_set, m_reset, m_create, m_scale};
+    if (!cad_sent || !cad_received) { printf("FAIL CAD via IRQ1, POST %02X\n", m.post); return 1; }
+    printf("Ctrl+Alt+Del: F11 -> LINK -> 8 IRQ1 OK\n");
+    // Главное меню и список образов с подставной карты поверх картинки ПК.
     pc_menu_init(&menu, &host, id[1]);
     pc_menu_set_images(&menu, "/PC/HDD.IMG", "/PC/FREEDOS.ISO");
     pc_menu_open(&menu);
@@ -569,6 +584,10 @@ int main(int argc, char **argv) {
         printf("FAIL pc_model2: frame monitor\n"); return 1;
     }
 
+    pc_menu_key(&menu, PC_KEY_ESC);
+    for (int i = 0; i < 3; ++i) pc_menu_key(&menu, PC_KEY_UP);
+    snap(argv[2], "send_cad", max_ms);
+    pc_menu_close(&menu);
     // LOCK ФАПЧ HDMI пропадает на 40 нс, 1 мкс и 100 мкс — такт при этом идёт. Развёртка не должна сбиться ни на точку,
     // а ядро обязано запомнить провал (слово 50h, бит 28: по нему ESP пишет в журнал).
     uint32_t ctl0 = 0, ctl1 = 0;

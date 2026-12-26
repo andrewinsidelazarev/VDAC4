@@ -69,7 +69,7 @@
 #include "pc_fat.h"
 #include "pc_cache.h"
 
-#define APP_VERSION "0.14"
+#define APP_VERSION "0.16"
 #define PC_PERSONALITY 0x08u
 #define SILENCE_MS 1500u            /* плагин молчит дольше — Evo сбросилась: назад в слот 0 */
 #define RAM_KB 7680u                /* память ПК: 7,5 МБ (ещё 0,5 МБ SDRAM — видеопамять) */
@@ -98,6 +98,7 @@ static pc_cache_t hdd_cache;                         /* кэш жёсткого 
 static uint8_t *cache_mem;
 static uint32_t cache_bytes;
 static pc_menu_t menu;
+static uint8_t menu_enter;
 static int screen_scale;
 #define CFG_PATH "/CORES/i386.cfg"
 static char hdd_path[PC_MENU_PATH] = "/PC/HDD.IMG";       /* что подключать; меняются из меню и из i386.cfg */
@@ -291,7 +292,7 @@ static int insert_cd(const char *path)
 /* --- настройки: /CORES/i386.cfg, строки «hdd=путь» и «cd=путь» (пустой путь — ничего не подключать) --- */
 static void cfg_load(void)
 {
-    // Для 0.13.3 без настройки стартуем в 95%, как в проверенной 0.13.2.
+    // Для 0.13.3 и новее (ветка 0.13) без настройки стартуем в 95%, как в проверенной 0.13.2.
     const int two_sizes = pc_menu_scale_count(core_version) == 2;
     screen_scale = two_sizes ? 1 : 0;
     uint8_t *data = NULL;
@@ -426,6 +427,7 @@ static int menu_set_cd(void *ctx, const char *path)
     cfg_save();
     return 0;
 }
+static int menu_cad(void *ctx) { (void)ctx; return pc_kbc_ctrl_alt_del(&machine.kbc); }
 static void menu_reset(void *ctx) { (void)ctx; restart_pc(); }
 
 /* Перед каждым файлом: показать имя, дать подышать остальным задачам, проверить, не пора ли выходить. */
@@ -541,7 +543,7 @@ static int load_core(void)
     net_start();
     {
         const pc_menu_host_t host = {NULL, osd_row, osd_show, menu_list, menu_set_hdd, menu_set_cd, menu_reset, menu_create,
-                                     menu_scale};
+                                     menu_scale, menu_cad};
         pc_menu_init(&menu, &host, core_version);
         if (menu.scale_count) {
             if (apply_scale(screen_scale) == 0) menu.scale = screen_scale;
@@ -551,7 +553,7 @@ static int load_core(void)
     }
 
     core->mutex_lock(lock);
-    ps2_head = ps2_tail = 0;
+    ps2_head = ps2_tail = menu_enter = 0;
     mouse_x = mouse_y = 0; mouse_base = 1; mouse_buttons = 0;
     alive_ms = core->millis();
     core->mutex_unlock(lock);
@@ -588,6 +590,16 @@ static void key_byte(uint8_t b)
     if (b == 0xF0) { released = 1; return; }
     const int ext = extended, up = released, n = len;
     extended = released = len = 0;
+    // После закрытия окна не передавать в гостевую ОС автоповтор
+    // и отпускание того Enter, которым вызвана команда меню.
+    if (b == 0x5A) {
+        const int bit = 1 << !!ext;
+        if (menu_enter & bit) {
+            if (up) menu_enter &= ~bit;
+            return;
+        }
+        if (menu.open && !up) menu_enter |= bit;
+    }
     if (b == 0x78 && !ext) {                         /* F11 */
         if (up) return;
         if (menu.open) pc_menu_key(&menu, PC_KEY_MENU);
