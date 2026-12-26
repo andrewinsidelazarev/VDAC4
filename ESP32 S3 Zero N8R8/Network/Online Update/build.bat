@@ -28,9 +28,9 @@ if not defined SJASM (
   exit /b 1
 )
 
-rem The plugin is built for the VDAC4 board only (SPI link, no DMA).
+rem The plugin is built for the VDAC4 board only: SPI link with the fast DMA exchange, as FTP and SMB (2.1).
 if not exist "%HERE%build\vdac4" mkdir "%HERE%build\vdac4"
-"%SJASM%" -DZIFI_SPI --inc="%SHARED_Z80%" --inc="%FTP_SRC%" --sym=..\build\vdac4\VDAC4UPD.sym --lst=..\build\vdac4\VDAC4UPD.lst main.asm
+"%SJASM%" -DZIFI_SPI -DZIFI_SPI_DMA --inc="%SHARED_Z80%" --inc="%FTP_SRC%" --sym=..\build\vdac4\VDAC4UPD.sym --lst=..\build\vdac4\VDAC4UPD.lst main.asm
 if errorlevel 1 exit /b 1
 
 echo Built: %HERE%build\vdac4\VDAC4UPD.WMF

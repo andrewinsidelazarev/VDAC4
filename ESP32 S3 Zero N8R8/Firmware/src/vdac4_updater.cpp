@@ -1081,6 +1081,8 @@ bool Vdac4Updater::check() {
     return passed;
   };
   const bool listed = fetchTree() && buildRows();
+  // запросы к API кончились: соединение, которое загрузчик держал ради них, больше не нужно (0.1.200)
+  fetcher_.release();
   times_.treeMs = lap();
   if (!listed) {
     return false;

@@ -17,6 +17,9 @@ class WcFetcher {
   virtual bool get(const char* host, const char* path, uint8_t* buffer,
                    size_t capacity, size_t& length, uint16_t& status,
                    char* error, size_t errorSize) = 0;
+  // Запросов пока не будет: загрузчик, который держит соединение ради следующего запроса (0.1.200),
+  // закрывает его и отдаёт память TLS. Остальным делать нечего.
+  virtual void release() {}
 };
 
 // Состояние файла WC. Значения идут в событии kEventWcuEntry как есть —

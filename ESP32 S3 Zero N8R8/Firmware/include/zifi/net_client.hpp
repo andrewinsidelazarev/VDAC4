@@ -30,6 +30,23 @@ class NetClient {
   // программ Z80, файлов raw.githubusercontent.com — запрос прежний, HTTP/1.0, байт в байт.
   // С HTTP/1.1 оборванное тело — отказ «connection lost», а не «конец тела».
   void setHttp11(bool on) { http11_ = on; }
+  // Не закрывать соединение после ответа, а следующий запрос к тому же серверу слать по нему же
+  // (0.1.200; только вместе с setHttp11). Проверка обновления шлёт GitHub 11 запросов подряд, и на
+  // каждый уходило ~3,9 с — почти всё на новое защищённое соединение (журнал платы 26.12.2026:
+  // «GitHub list 42965 ms (11 requests)»). По готовому соединению запрос — доли секунды.
+  // Соединение остаётся, только если конец тела известен: длина или куски. Сервер успел закрыть его,
+  // пока оно простаивало, — httpGet сам соединяется заново и повторяет запрос.
+  void setKeepAlive(bool on) {
+    keepAlive_ = on;
+    if (!on && idle_) {
+      close();
+    }
+  }
+  // Ответ получен целиком, соединение оставлено для следующего запроса.
+  bool idle() const { return idle_; }
+  // У тела текущего ответа есть явный конец (длина или куски): его можно дочитать, не дожидаясь
+  // закрытия соединения.
+  bool bodyFramed() const { return bodyActive_ && (bodyLengthKnown_ || chunked_); }
   bool probe(const char* host, uint16_t port, uint16_t& elapsedMs);
   void setProxy(const char* host, uint16_t port);
   void clearProxy();
@@ -47,6 +64,7 @@ class NetClient {
   bool readHttpHeader(uint16_t& statusCode, uint32_t& contentLength,
                       char* error, size_t errorSize);
   bool tlsPeerClosed() const;
+  void finishBody();
 
   WiFiClient client_;
   WiFiClientSecure secureClient_;
@@ -60,6 +78,11 @@ class NetClient {
   uint32_t bodyLastActivityMs_;
   bool http11_;                 // запросы — HTTP/1.1 (setHttp11)
   bool chunked_;                // тело этого ответа идёт кусками
+  bool keepAlive_;              // соединение оставлять для следующего запроса (setKeepAlive)
+  bool reusable_;               // это соединение после тела можно оставить
+  bool idle_;                   // тело получено, соединение ждёт следующего запроса
+  bool serverCloses_;           // сервер сказал «Connection: close»
+  uint16_t alivePort_;          // порт оставленного соединения (сервер — в httpHost_)
   HttpChunks chunks_;
   char proxyHost_[128];
   uint16_t proxyPort_;

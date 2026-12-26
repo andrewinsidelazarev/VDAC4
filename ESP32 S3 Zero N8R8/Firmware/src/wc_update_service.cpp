@@ -16,6 +16,8 @@ constexpr uint32_t kTaskStackBytes = 16384;
 constexpr UBaseType_t kTaskPriority = 2;
 constexpr BaseType_t kTaskCore = 0;
 constexpr uint32_t kHttpTimeoutMs = 60000;
+// Сколько ждать конец тела после последней скобки JSON (0.1.200): обычно он приходит тем же пакетом.
+constexpr uint32_t kTailTimeoutMs = 2000;
 
 }  // namespace
 
@@ -35,6 +37,9 @@ bool NetWcFetcher::get(const char* host, const char* path, uint8_t* buffer,
   // raw.githubusercontent.com — как прежде, HTTP/1.0: у них длина есть всегда.
   const bool api = strcmp(host, "api.github.com") == 0;
   client_.setHttp11(api);
+  // (0.1.200) Запросы к API идут по одному соединению: проверка обновления шлёт их 11 подряд, и
+  // новое защищённое соединение на каждый стоило ~3,9 с из ~4. Файлы — как прежде, по соединению на файл.
+  client_.setKeepAlive(api);
   uint32_t contentLength = 0;
   if (!client_.httpGet(host, 443, path, status, contentLength, error,
                        errorSize)) {
@@ -46,30 +51,48 @@ bool NetWcFetcher::get(const char* host, const char* path, uint8_t* buffer,
   // закрытия соединения (json_end.hpp). Файлы — по длине или до закрытия.
   JsonEnd jsonEnd;
   bool eof = false;
+  // (0.1.200) JSON кончился, а тело ответа — ещё нет: за ним идут перевод строки и конец кусков.
+  // Их надо дочитать, иначе по этому соединению нельзя слать следующий запрос. Они идут не в buffer.
+  bool tail = false;
+  uint32_t tailStarted = 0;
+  uint8_t rest[32];
   while (!eof) {
     if (cancelled()) {
       client_.close();
       snprintf(error, errorSize, "stopped");
       return false;
     }
-    if (length >= capacity) {
+    if (!tail && length >= capacity) {
       client_.close();
       snprintf(error, errorSize, "body too long");
       return false;
     }
     size_t received = 0;
-    if (!client_.receive(buffer + length, capacity - length, received, eof,
-                         error, errorSize)) {
+    if (!client_.receive(tail ? rest : buffer + length, tail ? sizeof(rest) : capacity - length,
+                         received, eof, error, errorSize)) {
       client_.close();
+      if (tail) {
+        break;                         // сам ответ уже получен целиком: потеряно только соединение
+      }
       return false;
     }
-    length += received;
-    size_t used = 0;
-    if (api && received != 0 && jsonEnd.feed(buffer + length - received, received, used)) {
-      length = length - received + used;
-      break;
+    if (!tail) {
+      length += received;
+      size_t used = 0;
+      if (api && received != 0 && jsonEnd.feed(buffer + length - received, received, used)) {
+        length = length - received + used;
+        if (!client_.bodyFramed()) {
+          break;                       // конца тела у ответа нет: ждать больше нечего
+        }
+        tail = true;
+        tailStarted = millis();
+      }
     }
     if (received == 0 && !eof) {
+      if (tail && static_cast<uint32_t>(millis() - tailStarted) >= kTailTimeoutMs) {
+        client_.close();               // хвост не пришёл: ответ есть, а соединение — не оставлять
+        break;
+      }
       if (static_cast<uint32_t>(millis() - started) >= kHttpTimeoutMs) {
         client_.close();
         snprintf(error, errorSize, "http timeout");
@@ -78,10 +101,13 @@ bool NetWcFetcher::get(const char* host, const char* path, uint8_t* buffer,
       vTaskDelay(pdMS_TO_TICKS(2));
     }
   }
-  client_.close();
+  if (!client_.idle()) {
+    client_.close();                   // соединение не оставлено для следующего запроса
+  }
   // Ответ API с кодом 200, а JSON не дошёл до последней скобки: его оборвали по дороге (0.1.199).
   // Это отказ связи, а не ответ: вызывающий спросит ещё раз, а не станет разбирать обрывок.
   if (api && status == 200 && !jsonEnd.done()) {
+    client_.close();
     snprintf(error, errorSize, "answer cut short");
     return false;
   }

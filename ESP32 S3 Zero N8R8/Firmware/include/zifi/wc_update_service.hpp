@@ -22,6 +22,7 @@ class NetWcFetcher : public WcFetcher {
   bool get(const char* host, const char* path, uint8_t* buffer,
            size_t capacity, size_t& length, uint16_t& status, char* error,
            size_t errorSize) override;
+  void release() override { client_.close(); }
 
  private:
   bool cancelled() const { return cancel_ != nullptr && *cancel_; }

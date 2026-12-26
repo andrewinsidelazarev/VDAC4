@@ -123,8 +123,10 @@ Vfs_Dispatch:
         jp z,Vfs_Delete
         cp VFS_MKDIR
         jp z,Vfs_Mkdir
+        IFNDEF VFS_NO_BLOCK
         cp VFS_BLOCK
         jp z,Vfs_Block
+        ENDIF
         cp VFS_WRITE_WINDOW
         jp z,Vfs_WriteWindow
         cp VFS_READ_WINDOW
@@ -171,6 +173,11 @@ Vfs_Refuse:
         ld c,VFS_FAIL
         jr Vfs_Reply1
 
+; VFS_NO_BLOCK (VDAC4 Online Update 2.1, 26.12.2026): запись блоками до 512 байт (#56 BLOCK) не собирается.
+; ESP шлёт её только плагину без окон записи (бит 0 возможностей), а окна у этих модулей есть всегда.
+; Вместе с ней уходят распаковщик LZ4, буфер блока и CRC16 — около 2 КиБ страницы кода: без них в
+; плагин обновления помещается быстрый обмен ZIFI_SPI_DMA. FTP и WC Update собираются как прежде.
+        IFNDEF VFS_NO_BLOCK
 ; Ответ на подтверждаемый фрагмент BLOCK:
 ; [статус][seq][число принятых stored-байтов LE16].
 ; Вход: A=статус, seq уже сохранён в VfsReplySeq.
@@ -197,6 +204,7 @@ Vfs_BlockFail:
         ld (VfsBlockActive),a
         pop af
         jp Vfs_BlockReply
+        ENDIF                           ; VFS_NO_BLOCK
 
 ; --- разбор пути -------------------------------------------------------------
 
@@ -1633,6 +1641,7 @@ Vfs_WriteWindowReply:
         scf
         ret
 
+        IFNDEF VFS_NO_BLOCK
 ; Принять первый либо очередной фрагмент независимого блока до 512 байт.
 ; Первый payload имеет поля:
 ;   [kind: 00 RAW/01 LZ4][seq][raw_len:2][stored_len:2][crc16:2][data...], формат блока
@@ -2076,7 +2085,11 @@ Vfs_LzCopyLiterals:
 .bad:
         scf
         ret
+        ENDIF                           ; VFS_NO_BLOCK
 
+; VFS_NO_CRC16: CRC16 не собирается. Задаёт его плагин вместе с VFS_NO_BLOCK и только в сборке
+; ZIFI_SPI_DMA: там окна идут без CRC16, и кроме записи блоками его никто не считает.
+        IFNDEF VFS_NO_CRC16
 ; CRC-16/CCITT-FALSE: poly #1021, init #FFFF. Вход HL/BC, выход DE.
 ;
 ; Считается по таблице, как в SMB-плагине. Побитовый вариант стоил около 500
@@ -2152,6 +2165,7 @@ Vfs_Crc16Init:
         inc b
         jr nz,.entry
         ret
+        ENDIF                           ; VFS_NO_CRC16
 
 ; Page1 всегда заново отображается перед записью: UI/API могли сменить #C000.
 Vfs_MapData:
@@ -2461,5 +2475,7 @@ VfsLzProduced:  dw 0
 VfsLzOffset:    dw 0
 VfsLzLength:    dw 0
 VfsLzToken:     db 0
+        IFNDEF VFS_NO_BLOCK
                 ALIGN 512
 VfsCompBuf:     ds VFS_BLOCK_SIZE        ; максимум одного RAW/LZ4 блока
+        ENDIF

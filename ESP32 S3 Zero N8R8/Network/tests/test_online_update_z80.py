@@ -12,6 +12,7 @@ Enter — VUP_APPLY с номерами отмеченных, после ито�
 """
 import struct
 import unittest
+from unittest import mock
 
 import test_ftp_plugin_z80 as base
 import test_spi_link_z80 as spi
@@ -228,7 +229,7 @@ class OnlineUpdatePluginTest(unittest.TestCase):
 
     def test_header(self) -> None:
         data = WMF.read_bytes()
-        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 Online Update v2.0")
+        self.assertEqual(data[165:197].rstrip(b" "), b"VDAC4 Online Update v2.1")
         self.assertEqual(data[34], 3, "страницы: код, окно записи, таблица")
 
     def run_session(self, esp: VupEsp, scenario) -> VupHarness:
@@ -339,6 +340,86 @@ class OnlineUpdatePluginTest(unittest.TestCase):
         reply = esp.vfs_replies[0]
         self.assertEqual(reply[0], 0, "файл найден")
         self.assertEqual(int.from_bytes(reply[2:6], "little"), 17408)
+
+
+class OnlineUpdateWindowTest(spi.WindowTest):
+    """Окна чтения и записи в плагине обновления 2.1 — те же проверки, что у FTP и SMB.
+
+    До 2.1 плагин собирался без быстрого обмена: сверка 30 файлов карты Evo (2,3 МБ) шла кадрами,
+    35 КБ/с — 83 секунды из 139 всей проверки (журнал платы, 26.12.2026). Теперь сборка — с ZIFI_SPI_DMA,
+    как у FTP: окно чтения уходит порциями raw media, окна записи — блоками DMA."""
+
+    PLUGINS = ((WMF, SYM, "VDAC4UPD"),)
+
+    def setUp(self) -> None:
+        # У FTP и SMB всё пришедшее разбирает Vfs_Serve, у этого плагина — Wcu_Serve: кроме
+        # файловых запросов, в том же потоке идут события списка.
+        original = spi.SpiHarness.call
+
+        def call(harness, name: str, **registers) -> None:
+            if name == "Vfs_Serve":
+                try:                        # часть проверок базового класса берёт SMB сама: у неё Vfs_Serve есть
+                    harness.symbol("Wcu_Serve")
+                    name = "Wcu_Serve"
+                except AssertionError:
+                    pass
+            original(harness, name, **registers)
+
+        patch = mock.patch.object(spi.SpiHarness, "call", call)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class OnlineUpdateLayoutTest(unittest.TestCase):
+    """Что вошло в страницу кода плагина 2.1 и чего в ней больше нет."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        spi.need(WMF, SYM)
+        cls.symbols = {}
+        for line in SYM.read_text(encoding="utf-8", errors="replace").splitlines():
+            name, _, value = line.partition(": EQU 0x")
+            if value:
+                cls.symbols[name.strip()] = int(value, 16)
+
+    def test_fits_the_code_page_with_room(self) -> None:
+        self.assertLessEqual(self.symbols["mainEnd"], 0xC000)
+        self.assertEqual(len(WMF.read_bytes()) % 512, 0, "WC грузит плагин целыми секторами")
+
+    def test_fast_exchange_is_built_in(self) -> None:
+        for name in ("Vfs_ReadMedia", "SpiLink_BulkOpen", "SpiBulkBuf"):
+            self.assertIn(name, self.symbols)
+
+    def test_block_write_and_crc_are_left_out(self) -> None:
+        # запись блоками по 512 байт ESP этому плагину не шлёт: окна записи у него есть
+        for name in ("Vfs_Block", "Vfs_Lz4Decode", "VfsCompBuf", "Vfs_Crc16", "VfsCrcHi", "VfsCrcLo"):
+            self.assertNotIn(name, self.symbols)
+
+    def test_ini_buffer_is_the_reply_buffer(self) -> None:
+        self.assertEqual(self.symbols["IniBuffer"], self.symbols["VfsBuf"])
+
+    def test_open_announces_fast_windows_and_block_is_refused(self) -> None:
+        h = spi.WindowHarness(WMF, SYM, LinkCore(16384, 4096))
+        h.call("ZiFi_Init")
+        self.assertEqual(h.symbol("VFS_CAP_WINDOWS") & 0x38, 0x38, "быстрые окна: чтение raw media, запись DMA и raw")
+        # #56 BLOCK: плагин отвечает отказом, как на любую незнакомую команду, и работает дальше
+        h.rx += spi.frame(0x56, bytes([0, 0, 4, 0, 4, 0, 0, 0]) + b"data")
+        h.link.pump()
+        h.tx.clear()
+        h.call("Wcu_Serve")
+        h.link.pump()
+        replies = h.frames()
+        self.assertTrue(all(command != 0x56 or payload[:1] != b"\0" for command, payload in replies), replies)
+        # и после неё плагин обслуживает запросы как прежде: окно чтения отдаёт файл
+        data = bytes(range(256)) * 20
+        h.file, h.file_pos = data, 0
+        h.set_word("FileRemaining", len(data), 4)
+        h.memory[h.symbol("VfsMode")] = 0
+        h.set_request(bytes([h.memory[h.symbol("VfsReadSeq")]]) + len(data).to_bytes(2, "little") + b"\1")
+        h.tx.clear()
+        h.call("Vfs_ReadWindow")
+        h.link.pump()
+        self.assertEqual(b"".join(payload[6:] for command, payload in h.frames() if command == 0x5F), data)
 
 
 if __name__ == "__main__":

@@ -782,6 +782,8 @@ bool WcUpdater::fetchRemote() {
     }
     ok = true;
   } while (false);
+  // запросы к API кончились: соединение, оставленное ради них, закрыть (0.1.200)
+  fetcher_.release();
   if (json != nullptr) {
     releaseLarge(json);
   }

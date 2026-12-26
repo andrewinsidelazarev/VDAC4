@@ -105,7 +105,9 @@ PLUGIN:
         ; событий переполнил бы очередь. При выходе частота возвращается.
         ld bc,#0002
         call WC_TURBOPL
+        IFNDEF VFS_NO_CRC16
         call Vfs_Crc16Init               ; таблицы CRC — до первого файлового обмена
+        ENDIF
         call Wcu_ClearTable
         call WC_GEDPL
         call Ui_Open

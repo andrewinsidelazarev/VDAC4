@@ -73,6 +73,11 @@ NetClient::NetClient()
       bodyLastActivityMs_(0),
       http11_(false),
       chunked_(false),
+      keepAlive_(false),
+      reusable_(false),
+      idle_(false),
+      serverCloses_(false),
+      alivePort_(0),
       chunks_(),
       proxyHost_{},
       proxyPort_(0),
@@ -99,6 +104,24 @@ void NetClient::close() {
   bodyReceived_ = 0;
   bodyLastActivityMs_ = 0;
   chunked_ = false;
+  reusable_ = false;
+  idle_ = false;
+}
+
+// Тело ответа получено целиком (0.1.200). Соединение, которое можно оставить, остаётся открытым и
+// ждёт следующего запроса к тому же серверу; иначе — закрывается, как прежде.
+void NetClient::finishBody() {
+  if (!reusable_ || transport_ == nullptr) {
+    close();
+    return;
+  }
+  bodyActive_ = false;
+  bodyLengthKnown_ = false;
+  bodyExpected_ = 0;
+  bodyReceived_ = 0;
+  chunked_ = false;
+  reusable_ = false;
+  idle_ = true;
 }
 
 bool NetClient::open(const char* host, uint16_t port,
@@ -205,14 +228,14 @@ bool NetClient::receive(uint8_t* output, size_t limit, size_t& received,
   // версий оставляет connected() истинным после close_notify.
   if (bodyActive_ && bodyLengthKnown_ && bodyReceived_ >= bodyExpected_) {
     eof = true;
-    close();
+    finishBody();
     setError(error, errorSize, "");
     return true;
   }
   // Тело кусками (0.1.199): последний кусок получен — это и есть конец тела.
   if (bodyActive_ && chunked_ && chunks_.done()) {
     eof = true;
-    close();
+    finishBody();
     setError(error, errorSize, "");
     return true;
   }
@@ -351,6 +374,7 @@ bool NetClient::readHttpHeader(uint16_t& statusCode, uint32_t& contentLength,
     statusCode = static_cast<uint16_t>(strtoul(firstSpace + 1, nullptr, 10));
   }
   bool chunked = false;
+  serverCloses_ = false;
   const char* line = header;
   while (line < header + bodyAt) {
     const char* next = strstr(line, "\r\n");
@@ -360,6 +384,7 @@ bool NetClient::readHttpHeader(uint16_t& statusCode, uint32_t& contentLength,
     constexpr char kLengthName[] = "content-length:";
     constexpr char kEncodingName[] = "transfer-encoding:";
     constexpr char kLocationName[] = "location:";
+    constexpr char kConnectionName[] = "connection:";
     if (startsWithIgnoreCase(line, next, kLengthName)) {
       const char* value = line + sizeof(kLengthName) - 1;
       while (value < next && (*value == ' ' || *value == '\t')) {
@@ -380,6 +405,9 @@ bool NetClient::readHttpHeader(uint16_t& statusCode, uint32_t& contentLength,
                containsIgnoreCase(line + sizeof(kEncodingName) - 1, next,
                                   "chunked")) {
       chunked = true;
+    } else if (startsWithIgnoreCase(line, next, kConnectionName) &&
+               containsIgnoreCase(line + sizeof(kConnectionName) - 1, next, "close")) {
+      serverCloses_ = true;            // это соединение сервер закроет сам: оставлять его нельзя
     } else if (startsWithIgnoreCase(line, next, kLocationName)) {
       const char* value = line + sizeof(kLocationName) - 1;
       while (value < next && (*value == ' ' || *value == '\t')) {
@@ -548,6 +576,12 @@ void NetClient::clearProxy() {
 bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
                         uint16_t& statusCode, uint32_t& contentLength,
                         char* error, size_t errorSize) {
+  // (0.1.200) Соединение, оставленное прошлым запросом (setKeepAlive), годится, если сервер и порт
+  // те же и оно ещё открыто. Сверка — до того, как httpHost_ получит новое имя.
+  bool reuse = keepAlive_ && http11_ && idle_ && transport_ != nullptr && transportTls_ &&
+               port == alivePort_ && host != nullptr && strcmp(host, httpHost_) == 0 &&
+               transport_->connected();
+  idle_ = false;
   if (host == nullptr || *host == 0 ||
       snprintf(httpHost_, sizeof(httpHost_), "%s", host) >=
           static_cast<int>(sizeof(httpHost_))) {
@@ -565,22 +599,23 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
 
   constexpr unsigned kMaxRedirects = 5;
   bool useTls = port == 443;
-  for (unsigned redirects = 0;; ++redirects) {
+  for (unsigned redirects = 0;;) {
     // Настроенный простой HTTP proxy не умеет дать WiFiClientSecure проверяемый
     // TLS-туннель. HTTPS поэтому всегда идёт с ESP прямо на целевой сервер.
     const bool useProxy = !useTls && proxyEnabled_ && proxyHost_[0] != 0;
     const char* connectHost = useProxy ? proxyHost_ : httpHost_;
     const uint16_t connectPort = useProxy ? proxyPort_ : port;
 
-    if (!(useTls ? openTls(connectHost, connectPort, error, errorSize)
-                 : open(connectHost, connectPort, error, errorSize))) {
+    if (!reuse && !(useTls ? openTls(connectHost, connectPort, error, errorSize)
+                           : open(connectHost, connectPort, error, errorSize))) {
       return false;
     }
 
     int length = -1;
     // HTTP/1.1 — только по setHttp11 (обновление, api.github.com); иначе запрос прежний, HTTP/1.0.
-    // «Connection: close» остаётся: соединение — на один запрос.
+    // «Connection: close» — соединение на один запрос; «keep-alive» — по setKeepAlive (0.1.200).
     const char* const version = http11_ ? "1.1" : "1.0";
+    const char* const connection = keepAlive_ && http11_ && useTls ? "keep-alive" : "close";
     if (useProxy && port != 80 && port != 0) {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
@@ -590,8 +625,8 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
-          "Connection: close\r\n\r\n",
-          httpHost_, port, httpPath_, version, httpHost_, port);
+          "Connection: %s\r\n\r\n",
+          httpHost_, port, httpPath_, version, httpHost_, port, connection);
     } else if (useProxy) {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
@@ -601,8 +636,8 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
-          "Connection: close\r\n\r\n",
-          httpHost_, httpPath_, version, httpHost_);
+          "Connection: %s\r\n\r\n",
+          httpHost_, httpPath_, version, httpHost_, connection);
     } else if (port != (useTls ? 443 : 80) && port != 0) {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
@@ -611,8 +646,8 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
-          "Connection: close\r\n\r\n",
-          httpPath_, version, httpHost_, port);
+          "Connection: %s\r\n\r\n",
+          httpPath_, version, httpHost_, port, connection);
     } else {
       length = snprintf(
           httpRequest_, sizeof(httpRequest_),
@@ -621,8 +656,8 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
           "User-Agent: ZiFi (ZX Evo)\r\n"
           "Accept: */*\r\n"
           "Accept-Encoding: identity\r\n"
-          "Connection: close\r\n\r\n",
-          httpPath_, version, httpHost_);
+          "Connection: %s\r\n\r\n",
+          httpPath_, version, httpHost_, connection);
     }
 
     if (length < 0 || static_cast<size_t>(length) >= sizeof(httpRequest_)) {
@@ -634,13 +669,24 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
                  static_cast<size_t>(length), error, errorSize) ||
         !readHttpHeader(statusCode, contentLength, error, errorSize)) {
       close();
+      if (reuse) {
+        // Оставленное соединение сервер успел закрыть: запрос до него не дошёл либо ответа не
+        // будет. GET можно повторить — тот же запрос уходит по новому соединению.
+        reuse = false;
+        continue;
+      }
       return false;
     }
+    reuse = false;
     if (!isRedirectStatus(statusCode)) {
       bodyActive_ = true;
       bodyExpected_ = contentLength;
       bodyReceived_ = 0;
       bodyLastActivityMs_ = millis();
+      // после тела соединение останется, если так просили, конец тела известен и сервер не против
+      alivePort_ = port;
+      reusable_ = keepAlive_ && http11_ && useTls && !serverCloses_ &&
+                  (bodyLengthKnown_ || chunked_);
       return true;
     }
     if (redirectLocation_[0] == 0) {
@@ -657,6 +703,7 @@ bool NetClient::httpGet(const char* host, uint16_t port, const char* path,
     if (!applyRedirect(port, useTls, error, errorSize)) {
       return false;
     }
+    ++redirects;
   }
 }
 
